@@ -22,7 +22,9 @@ flashed or sent to a device. It is display-rendering test tooling.
   `FUN_00475b14` does on the glasses; the `dmg` command reads the Damage extension's state from
   the context instead. `panel 0|1` models the display task's panel-on word (a refresh is skipped
   while it is 0) and `refresh` one stock type-3 refresh with no Damage job pending; the `crc`
-  line also counts calls into the stock BMP loader, which the host refuses.
+  line also counts calls into the stock BMP loader, which the host refuses. A command's hex is
+  read in one pass (2026-11-12; it was one `sscanf` per byte, ~15 s for a 154 KB message such as
+  Damage's `v1-batchmax`, now under a second); anything but hex digits is an `error … hex` line.
 - `run_vectors.py` builds the harness and runs the conformance vectors, one process per lens.
 - `test_damage_ext.py` checks `patches/damage_ext.c` (Damage `FIRMWARE.md` §0/§3: DamageCaps, the control
   ops, the telemetry record, flags cleared with the lease, the F1.3 transfer stamp and presented notify,

@@ -312,13 +312,26 @@ static void install(void) {
     memcpy(state + 0x40, &w, 2); memcpy(state + 0x42, &h, 2); memcpy(state + 0x44, &cap, 4);
 }
 
+/* One pass over the line (2026-11-12): a `sscanf(s + i, "%2x")` per byte measured the rest of the
+ * line on every call, so a 154 KB message (Damage's `v1-batchmax` vector) took seconds to read. Same
+ * bytes out for a line of hex digits; a character that is not a hex digit, an odd count or more bytes
+ * than `cap` is still an error line (the old reader also let a sign, a space or one digit before a
+ * non-digit through, as "0g" read 0x00). */
 static int unhex(const char *s, uint8_t *out, size_t cap, size_t *n) {
     size_t len = strlen(s), k = 0;
     while (len && (s[len - 1] == '\n' || s[len - 1] == '\r')) len--;
     if (len % 2) return 0;
     for (size_t i = 0; i < len; i += 2) {
-        unsigned v;
-        if (k >= cap || sscanf(s + i, "%2x", &v) != 1) return 0;
+        unsigned v = 0;
+        for (int j = 0; j < 2; j++) {
+            char c = s[i + j];
+            unsigned d = c >= '0' && c <= '9' ? (unsigned)(c - '0')
+                       : c >= 'a' && c <= 'f' ? (unsigned)(c - 'a' + 10)
+                       : c >= 'A' && c <= 'F' ? (unsigned)(c - 'A' + 10) : 16u;
+            if (d > 15) return 0;
+            v = v << 4 | d;
+        }
+        if (k >= cap) return 0;
         out[k++] = (uint8_t)v;
     }
     *n = k;
