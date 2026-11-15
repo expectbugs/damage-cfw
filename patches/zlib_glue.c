@@ -559,9 +559,10 @@ static int image_dispatch(uint8_t *state, const uint8_t *src, uint32_t srclen, i
         return damage_self_test(src, srclen);
     }
 
-    if (mode >= 17 && mode <= 24) {
+    if (mode >= 17 && mode <= 25) {
         /* The Damage drawing contract v2 (damage_draw.c): shadow ops that present at the top
-         * level and mutate only inside a batch, a cache write, and two batch-context ops. */
+         * level and mutate only inside a batch, a cache write, and two batch-context ops; and
+         * C1's deflated cache write, mode 25 (top level only, not gated, as 19). */
         return damage_dispatch_v2(state, src, srclen, present, rl);
     }
 

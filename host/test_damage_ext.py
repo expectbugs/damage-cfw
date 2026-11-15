@@ -510,11 +510,13 @@ def main():
     tel = lambda *a, **k: f"send 1 9 {telemetry(*a, **k).hex()}"
     lines = run(["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(),
                  "settings " + control(OP_FLAGS_SET, FLAG_ENGINE).hex(),
+                 "settings " + control(OP_FLAGS_SET, FLAG_ZWRITE).hex(),
                  "settings " + control(OP_FLAGS_SET, 0x0010).hex(),
                  "settings " + FC_RELEASE.hex(), "settings " + control(OP_TELEMETRY, 6).hex()])
-    check("FLAGS_SET ENGINE (bit 3) arms with status 0; bit 4 is not implemented (status 2, the set"
-          " stands); a release point clears it", sends(lines),
-          [tel(0, 1000, FLAG_ENGINE, 0, 90000, 1), tel(0, 1000, FLAG_ENGINE, 2, 90000, 1), tel(6, 1000, 0, 2, 0, 1)])
+    check("FLAGS_SET ENGINE (bit 3) and ZWRITE (bit 5) arm with status 0; bit 4 is not implemented (status 2, the set"
+          " stands); a release point clears them", sends(lines),
+          [tel(0, 1000, FLAG_ENGINE, 0, 90000, 1), tel(0, 1000, FLAG_ZWRITE, 0, 90000, 1),
+           tel(0, 1000, FLAG_ZWRITE, 2, 90000, 1), tel(6, 1000, 0, 2, 0, 1)])
     lines = run(["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_CACHE_SIZE, 256).hex(), "dmg",
                  "settings " + control(OP_FLAGS_SET, FLAG_DRAW2).hex(), "msg " + v2write(60000, rec), "dmg"])
     ds = [dmg(lines[:i + 1]) for i, l in enumerate(lines) if l.startswith("dmg ")]
@@ -529,16 +531,51 @@ def main():
     check("a package too long for its buffer is not sent and sets field 11 bit 5, sticky until mode 7 sub 0 (A.19)",
           sends(lines), [tel(2, 1000, 0, 0, 0, 1, diag=32), tel(3, 1000, 0, 0, 0, 1, diag=32), tel(4, 1000, 0, 0, 0, 1)])
 
-    lines = run(["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, FLAG_DRAW2).hex(),
-                 "msg 1000", "msg " + (bytes([16, 1]) + bytes([26, 2, 0])).hex(), "dmg"])
-    check("a self-test step may not carry mode 26 (8)", (rcs(lines), (dmg(lines)["refMode"], dmg(lines)["refReason"])), ([0, -1], (26, 8)))
+    print("-- C1: mode 25, the deflated cache write (FIRMWARE.md §5.9)")
+    def entries(*es): return b"".join(o.to_bytes(2, "little") + len(d).to_bytes(2, "little") + d for o, d in es)
+    def zw(lst, level=6): return (bytes([25]) + zlib.compress(lst, level)).hex()
+    def refs(lines): return [(x["refMode"], x["refReason"]) for x in (dmg(lines[:i + 1]) for i, l in enumerate(lines) if l.startswith("dmg "))]
+    def gens(lines): return [x["gen"] for x in (dmg(lines[:i + 1]) for i, l in enumerate(lines) if l.startswith("dmg "))]
+    lst = entries((4, bytes(range(100))), (200, bytes(range(37, 74))))
+    image = bytearray(CACHE_SIZE); image[16:116] = bytes(range(100)); image[800:837] = bytes(range(37, 74))
+    want = tel(7, 1000, FLAG_DRAW2 | FLAG_ZWRITE, 0, 90000, 1, gen=1, cache=True, crc=zlib.crc32(bytes(image)) & 0xFFFFFFFF)
+    arm = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ZWRITE).hex()]
+    a = run(arm + ["msg " + (bytes([19]) + lst).hex(), "settings " + control(OP_CACHE_INFO, 7).hex()])
+    b = run(arm + ["msg " + zw(lst), "settings " + control(OP_CACHE_INFO, 7).hex()])
+    check("mode 25 equals mode 19 on the same list: the same CACHE_INFO record — one bump, the cache's CRC over both entries",
+          (rcs(a), sends(a)[-1], rcs(b), sends(b)[-1]), ([0], want, [0], want))
+    lines = run(arm + ["msg " + zw(b""), "msg " + zw(entries((4, b""), (9, b""))), "dmg"])
+    check("mode 25 of an empty list, or of entries carrying no data: accepted, nothing written, no bump, no cache",
+          (rcs(lines), dmg(lines)["gen"], dmg(lines)["cache"]), ([0, 0], 0, 0))
+    ok16, over = entries((0, bytes([7]) * 16380)), entries((0, bytes([7]) * 16381))
+    lines = run(arm + ["msg " + zw(ok16), "dmg", "msg " + zw(ok16, 0), "dmg", "msg " + zw(over), "dmg", "msg " + zw(over, 0), "dmg"])
+    check("an inflate of exactly 16,384 B is written (deflated and stored streams, one bump each); 16,385 B is refused (13)"
+          " and writes nothing", (len(ok16), len(over), rcs(lines), gens(lines), refs(lines)[2:]),
+          (16384, 16385, [0, 0, -1, -1], [1, 2, 2, 2], [(25, 13), (25, 13)]))
+    z = zlib.compress(lst)
+    lines = run(arm + ["msg " + (bytes([25]) + z[:-6]).hex(), "dmg", "msg " + (bytes([25]) + z[:2] + bytes([0xFF]) + z[3:]).hex(), "dmg"])
+    check("a broken stream (cut short; a block of the reserved type) is refused (13) and writes nothing",
+          (rcs(lines), gens(lines), refs(lines)), ([-1, -1], [0, 0], [(25, 13), (25, 13)]))
+    lines = run(["lens R", "tick 1000", "msg " + zw(lst), "dmg",
+                 "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, FLAG_ZWRITE).hex(), "msg " + zw(lst), "dmg",
+                 "settings " + control(OP_FLAGS_SET, FLAG_DRAW2).hex(), "msg " + zw(lst), "dmg",
+                 "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ZWRITE).hex(), "msg 1978", "dmg",
+                 "msg " + zw(entries((0x4000, bytes(8)))), "dmg",
+                 "msg " + zw(lst[:3]), "dmg",
+                 "msg " + batch(bytes([25]) + z), "dmg"])
+    check("mode 25's order: no lease (3), DRAW2 off (9), ZWRITE off (15), two bytes (1); then mode 19's own checks on the"
+          " list: an entry past the 64 KiB cache (5), an entry header cut short (1); in a batch the batch refuses it (8,"
+          " its own mode byte, as for 19)",
+          (rcs(lines), refs(lines), gens(lines)[-1]),
+          ([-1] * 7, [(25, 3), (25, 9), (25, 15), (25, 1), (25, 5), (25, 1), (8, 8)], 0))
+    lines = run(arm + ["msg 1000", "msg " + (bytes([16, 1]) + bytes([25]) + z).hex(), "dmg",
+                       "msg " + (bytes([16, 1]) + bytes([26, 2, 0])).hex(), "dmg"])
+    check("a self-test step may carry neither mode 25 nor mode 26 (8)", (rcs(lines), refs(lines)), ([0, -1, -1], [(25, 8), (26, 8)]))
 
     print("-- C1: the engine's busy word and its release points (FIRMWARE.md §5.11 row 3)")
     def engs(lines): return [[int(v) for v in l.split()[1:]] for l in lines if l.startswith("eng ") and not l.startswith("eng claim")]
     def claimed(lines): return [int(l.split()[2]) for l in lines if l.startswith("eng claim ")]
     def frees(lines): return [int(l.split()[1]) for l in lines if l.startswith("heap ")]
-    def refs(lines): return [(x["refMode"], x["refReason"]) for x in (dmg(lines[:i + 1]) for i, l in enumerate(lines) if l.startswith("dmg "))]
-    def gens(lines): return [x["gen"] for x in (dmg(lines[:i + 1]) for i, l in enumerate(lines) if l.startswith("dmg "))]
     w19 = "msg " + v2write(16, rec)
     base = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, FLAG_DRAW2).hex(), w19]
     lines = run(base + ["eng plant", "heap", "eng claim", "settings " + FC_RELEASE.hex(), "eng", "heap",
@@ -564,10 +601,11 @@ def main():
           ([0, 0, 0, 0], 1, [0, 0, 0, 0], 1))
     lines = run(base + ["eng claim", "msg " + v2write(64, rec), "dmg",
                         "msg " + (bytes([12]) + (512).to_bytes(2, "little") + (4).to_bytes(2, "little") + bytes(4)).hex(), "dmg",
+                        "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ZWRITE).hex(), "msg " + zw(lst), "dmg",
                         "eng letdown", "msg " + v2write(64, rec), "dmg", "eng"])
-    check("a cache write (19, 12) that cannot claim the word is refused whole (14) and writes nothing; after the"
-          " let-down it lands", (rcs(lines), refs(lines)[:2], gens(lines), engs(lines)[-1][0]),
-          ([0, -1, -1, 0], [(19, 14), (12, 14)], [1, 1, 2], 0))
+    check("a cache write (19, 12, 25) that cannot claim the word is refused whole (14) and writes nothing; after the"
+          " let-down it lands", (rcs(lines), refs(lines)[:3], gens(lines), engs(lines)[-1][0]),
+          ([0, -1, -1, -1, 0], [(19, 14), (12, 14), (25, 14)], [1, 1, 1, 2], 0))
 
     print("-- C1: the context-survival check (FIRMWARE.md §5.9, A.18)")
     def alive(lines): return [int(v) for v in [l for l in lines if l.startswith("alive ")][-1].split()[1:]]

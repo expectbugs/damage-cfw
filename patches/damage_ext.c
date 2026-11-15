@@ -124,8 +124,8 @@
  * ---- C1 (Damage FIRMWARE.md §5): the riders, and the engine's bits ----------------------------
  * DamageCaps features bit 7 ENGINE (mode 26, notify 114, telemetry 30-34) and bit 8 the riders (op 5
  * to 256 KiB, telemetry 27-29, mode 25, the cache pointer by exchange, the context-survival check);
- * bit 9 (the link item of §5.9) is not in this build. Flag bit 3 ENGINE is implemented and clears
- * at every release point with the rest (bit 5 ZWRITE comes with mode 25). Fields 27/28/29: the largest free
+ * bit 9 (the link item of §5.9) is not in this build. Flags bit 3 ENGINE and bit 5 ZWRITE are
+ * implemented and clear at every release point with the rest. Fields 27/28/29: the largest free
  * block of arenas 13/20/27 in KiB, from the same walk as 7-9 (malloc.c tlsf_arena_walk), omitted when
  * an arena does not validate. Every release point now also goes through the engine's
  * (damage_motion.c): every instance ends, and the cache, when it goes, is withdrawn by one exchange
@@ -155,9 +155,10 @@
 #define DMG_FLAG_CACHE_KEEP   (1u << 1)
 #define DMG_FLAG_DRAW2        (1u << 2)      /* the v2 drawing ops answer */
 #define DMG_FLAG_ENGINE       (1u << 3)      /* C1: mode 26 answers (needs DRAW2 too, §5.8) */
+#define DMG_FLAG_ZWRITE       (1u << 5)      /* C1: mode 25 answers (§5.9) */
 #define DMG_FLAG_PROBE        (1u << 15)
 #define DMG_FLAGS_IMPLEMENTED (DMG_FLAG_PRESENTED | DMG_FLAG_CACHE_KEEP | DMG_FLAG_DRAW2 | DMG_FLAG_ENGINE | \
-                               DMG_FLAG_PROBE)
+                               DMG_FLAG_ZWRITE | DMG_FLAG_PROBE)
 #define DMG_OP_TELEMETRY      1u
 #define DMG_OP_FLAGS_SET      2u
 #define DMG_OP_FLAGS_CLEAR    3u

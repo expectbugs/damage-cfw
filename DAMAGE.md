@@ -130,6 +130,21 @@ commit.
   expectation) and `run_self_test.py` (a cache write sent live, the control ops before the begin, no PASS for a
   skipped vector) cover it; Damage's simulator matches the C on the 13 v2 vectors.
 
+- **Build C1, its first piece (F1, 2026-11-15; Damage `FIRMWARE.md` §5), not flashed — on the local branch
+  `c1`:** the context gains every C1 field (four motion-instance slots, the engine's busy word, its thread's
+  static blocks and 2 KiB stack, the notify records and counters, the survival record; 1,140 → 5,384 B, magic
+  `0xC0FFEE6D`); `patches/damage_motion.c` holds the busy word — claims by compare-exchange from IDLE, the
+  holder's settlement of PENDING, the release point — in one masked section (BASEPRI 0x30) with no call;
+  every lease release point and mode 11 go through it, and the cache's release is its cache branch; modes
+  12/19/25 write under the word; peek and its twin refuse a context whose record is ahead of the tick (the
+  survival check); op 5 takes 64..256 KiB; telemetry fields 27–29 (the largest free block per arena); the
+  reply buffers hold the record's worst case and a package that does not fit sets field 11 bit 5; mode 25,
+  the deflated cache write (flag bit 5 ZWRITE). DamageCaps features `0x1ff`. Mode 26 is the build's next
+  pieces. Pin **`661ab494…`** (32 entries, a 57,924-byte block, 21 Thumb branches, 366 KB below the OTA
+  flag; the installed image's sites, none new); `c08e8ebc…` was the same without mode 25. The host tests
+  (`test_damage_ext.py`, 95 checks) cover it; against the frozen vectors only `v2-cachesize` step 2 and
+  `v2-refusals` step 7 differ, the two inputs C1 changes.
+
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).
 

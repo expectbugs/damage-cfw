@@ -402,9 +402,9 @@ static int damage_op_string(customCfwContext *ctx, uint8_t *shadow, uint32_t str
 }
 
 /* Mode 19's checks and semantics on an entry list {[off4 u16][len u16][data]}… over the session's
- * cache size — mode 19's own list (gates = 1: the lease and DRAW2 checked here) and, from C1's mode 25,
- * its inflated one (gates = 0: checked before the inflate, Damage FIRMWARE.md §5.9). One function, not
- * a copy (§5.11 row "mode 25's inflate"). `msg` is the message whose mode byte a refusal records. Like mode 12 the
+ * cache size — mode 19's own list (gates = 1) and mode 25's inflated one (gates = 0: mode 25 checked
+ * the lease and DRAW2 before its inflate, Damage FIRMWARE.md §5.9). One function, not a copy (§5.11
+ * row "mode 25's inflate"). `msg` is the message whose mode byte a refusal records. Like mode 12 the
  * whole list is checked first and an all-empty list is a no-op; the cache is allocated at the
  * session's size on the first write that carries data. C1 (§5.6, §5.11 row 3): the writes run under
  * the engine's busy word — allocated before the claim (heap 13's lock is never taken while the word
@@ -477,6 +477,89 @@ static int damage_cache_write_list(customCfwContext *ctx, const uint8_t *msg, co
 /* Mode 19: [19]{[off4 u16][len u16][data]}… over the session's cache size. */
 static int damage_op_cache_write(customCfwContext *ctx, const uint8_t *src, uint32_t srclen) {
     return damage_cache_write_list(ctx, src, src + 1, srclen - 1u, 1);
+}
+
+/* ---- mode 25, the deflated cache write (Damage FIRMWARE.md §5.9, C1) ----------------------------
+ * [25][zlib stream], inflating to exactly a mode-19 entry list (no mode byte), at most 16,384 B.
+ * Order: length >= 3 (1) -> not in a batch or a step (8) -> the lease (3) -> DRAW2 (9) -> ZWRITE
+ * (15) -> the inflate: its state and the 16 KiB output from arena 13 (11), a stream that does not
+ * end cleanly or runs past 16,384 B (13) -> then mode 19's own checks and semantics on the list
+ * (damage_cache_write_list: an empty list writes nothing and does not bump; one bump per message).
+ * The top level only, not gated (a cache write, as 12 and 19). A batch or a self-test step refuses
+ * it before it gets here (their allow-lists, zlib_glue.c, record 8 as they do for 19, §4); the (8)
+ * below is the re-check on the byte that dispatches. Bytes after the stream's end are not read, as
+ * for modes 3 and 6. Everything is allocated and freed outside the engine's word. */
+#define DMG_MODE_ZWRITE  25u
+#define DMG_ZWRITE_MAX   16384u
+#define DMG_Z_OK          0
+#define DMG_Z_STREAM_END  1
+#define DMG_Z_MEM_ERROR  (-4)
+
+/* The inflate into a 16 KiB output from arena 13. Returns the output (the caller frees it) and its
+ * length, or 0 and the reason: 11 when the output or the inflate's state could not be allocated, 13
+ * when the stream does not end cleanly or would give more than 16,384 B. */
+static uint8_t *damage_zwrite_inflate(const uint8_t *z, uint32_t zlen, uint32_t *got, unsigned *why) {
+    uint8_t *out = (uint8_t *)cfw_heap13_malloc(DMG_ZWRITE_MAX);
+    if (out == 0) { *why = DMG_REF_NO_MEMORY; return 0; }
+    uint8_t strm[ZS_SIZE];
+    for (uint32_t i = 0; i < ZS_SIZE; i++) strm[i] = 0;
+    *(const uint8_t **)(strm + ZS_NEXT_IN) = z;
+    *(uint32_t *)(strm + ZS_AVAIL_IN) = zlen;
+    *(uint8_t **)(strm + ZS_NEXT_OUT) = out;
+    *(uint32_t *)(strm + ZS_AVAIL_OUT) = DMG_ZWRITE_MAX;
+    *(uint32_t *)(strm + ZS_ZALLOC) = (uint32_t)(uintptr_t)&zwrap_alloc;
+    *(uint32_t *)(strm + ZS_ZFREE) = (uint32_t)(uintptr_t)&zwrap_free;
+    *(uint32_t *)(strm + ZS_OPAQUE) = 0;
+    /* inflateInit2 with constant arguments fails only for its state (the firmware's zlib 1.1.4
+     * allocates the state and the window there) */
+    if (FW_INIT2(strm, 15, ZLIB_VER, ZS_SIZE) != DMG_Z_OK) {
+        FW_END(strm); cfw_heap13_free(out); *why = DMG_REF_NO_MEMORY; return 0;
+    }
+    unsigned reason = DMG_REF_STREAM;
+    int ok = 0;
+    for (;;) {
+        uint32_t in_before = *(uint32_t *)(strm + ZS_AVAIL_IN);
+        uint32_t out_before = *(uint32_t *)(strm + ZS_AVAIL_OUT);
+        int r = FW_INFLATE(strm, 0);                     /* Z_NO_FLUSH: the whole stream is present */
+        if (r == DMG_Z_STREAM_END) { ok = 1; break; }    /* ended cleanly inside 16,384 B */
+        if (r == DMG_Z_MEM_ERROR) { reason = DMG_REF_NO_MEMORY; break; }   /* a newer zlib's lazy window */
+        if (r != DMG_Z_OK) break;                        /* a data error, or no progress (a truncated stream) */
+        if (*(uint32_t *)(strm + ZS_AVAIL_OUT) == 0) {
+            /* the output is full: the stream must end here with nothing more to give. One more call
+             * into a 1-byte buffer tells the two apart (zlib 1.1.4 can report the end one call late) */
+            uint8_t extra;
+            *(uint8_t **)(strm + ZS_NEXT_OUT) = &extra;
+            *(uint32_t *)(strm + ZS_AVAIL_OUT) = 1u;
+            r = FW_INFLATE(strm, 0);
+            ok = r == DMG_Z_STREAM_END && *(uint32_t *)(strm + ZS_AVAIL_OUT) == 1u;
+            if (r == DMG_Z_MEM_ERROR) reason = DMG_REF_NO_MEMORY;
+            *(uint32_t *)(strm + ZS_AVAIL_OUT) = 0;      /* the output's own count: all 16,384 used */
+            break;
+        }
+        if (*(uint32_t *)(strm + ZS_AVAIL_IN) == in_before && *(uint32_t *)(strm + ZS_AVAIL_OUT) == out_before)
+            break;                                       /* no progress */
+    }
+    uint32_t left = *(uint32_t *)(strm + ZS_AVAIL_OUT);
+    FW_END(strm);
+    if (!ok) { cfw_heap13_free(out); *why = reason; return 0; }
+    *got = DMG_ZWRITE_MAX - left;
+    return out;
+}
+
+static int damage_op_zwrite(customCfwContext *ctx, const uint8_t *src, uint32_t srclen, int present) {
+    if (srclen < 3u) { damage_refuse(src, DMG_REF_LENGTH); return -1; }
+    if (!present || ctx->dmg_st_active) { damage_refuse(src, DMG_REF_MODE); return -1; }
+    if (!cfw_fb_lease_active()) { damage_refuse(src, DMG_REF_NO_LEASE); return -1; }
+    uint32_t flags = ctx->dmg_flags;                     /* read once per message (§5.8) */
+    if (!(flags & DMG_FLAG_DRAW2)) { damage_refuse(src, DMG_REF_DRAW2); return -1; }
+    if (!(flags & DMG_FLAG_ZWRITE)) { damage_refuse(src, DMG_REF_FLAG); return -1; }
+    uint32_t got = 0;
+    unsigned why = DMG_REF_STREAM;
+    uint8_t *list = damage_zwrite_inflate(src + 1, srclen - 1u, &got, &why);
+    if (list == 0) { damage_refuse(src, why); return -1; }
+    int r = damage_cache_write_list(ctx, src, list, got, 0);
+    cfw_heap13_free(list);                               /* after the let-down: outside the word */
+    return r;
 }
 
 /* Mode 20: [20|80][rect (or rectL · rectR)], inside a batch only. */
@@ -647,7 +730,7 @@ static int damage_op_hint(customCfwContext *ctx, uint32_t panel_h, const uint8_t
 
 /* ---- the dispatcher's door ------------------------------------------------------------------ */
 
-/* Modes 17–24 from image_dispatch (zlib_glue.c): `present` is 1 at the top level (present the
+/* Modes 17–25 from image_dispatch (zlib_glue.c): `present` is 1 at the top level (present the
  * shadow after a mutation), 0 inside a batch. Returns the firmware's 0 / -1. */
 int damage_dispatch_v2(uint8_t *state, const uint8_t *src, uint32_t srclen, int present, void *rl_) {
     cfw_rectlist *rl = (cfw_rectlist *)rl_;
@@ -657,6 +740,7 @@ int damage_dispatch_v2(uint8_t *state, const uint8_t *src, uint32_t srclen, int 
     uint32_t mode = src[0] & 0x7fu;
     uint32_t w = PANEL_W, h = PANEL_H;
     if (mode == DMG_MODE_CACHE2) return damage_op_cache_write(ctx, src, srclen);
+    if (mode == DMG_MODE_ZWRITE) return damage_op_zwrite(ctx, src, srclen, present);
     if (mode == DMG_MODE_CLIP) return damage_op_clip(ctx, w, h, src, srclen, present, rl, lenses_differ);
     if (mode == DMG_MODE_HINT) return damage_op_hint(ctx, h, src, srclen, present, rl);
     uint8_t *shadow = cfw_shadow_buffer(state);
