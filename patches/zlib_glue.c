@@ -1008,6 +1008,9 @@ void display_copy_hook(void) {
                  * direct frame whose own refresh was skipped (the panel off) covers that frame's
                  * rows only, so it goes and the refresh is full */
                 ctx->dmg_hint_r_on = 0;
+                /* Damage C1 (damage_motion.c, FIRMWARE.md §5.3): an engine refresh draws its due steps
+                 * over the preserved frame, and cleans the cache itself */
+                damage_engine_present(ctx, DMG_PATH_PRESERVE);
                 return;                                  /* preserve the physical direct frame */
             }
             ctx->direct_active = 0;                       /* fail open to the stock compositor */
@@ -1018,7 +1021,12 @@ void display_copy_hook(void) {
          * panel is about to show stock content, so the next Damage frame goes whole: a
          * partial refresh would leave stock pixels around its rows (2026-09-15, second
          * review — it did, on the host, after a BMP fallback). */
-        if (ctx) { ctx->dmg_direct_presented = 0; ctx->dmg_hint_r_on = 0; ctx->dmg_hint_q_on = 0; ctx->dmg_panel_stale = 1; }
+        if (ctx) {
+            ctx->dmg_direct_presented = 0; ctx->dmg_hint_r_on = 0; ctx->dmg_hint_q_on = 0; ctx->dmg_panel_stale = 1;
+            /* Damage C1 (FIRMWARE.md §5.3): no step can be drawn over stock content, so every drawing
+             * instance turns done, with no notify, before the stock copy (the tail call stays) */
+            damage_engine_present(ctx, DMG_PATH_STOCK);
+        }
         FW_DISPLAY_COPY();
         return;
     }
@@ -1032,8 +1040,12 @@ void display_copy_hook(void) {
      * (2026-09-15, second review). The one value decides the draw, the hint and the mark. */
     uint8_t hide = ctx->diag_hide;
     int ok = fb != 0;
+    uint32_t eng = 0;
     if (ok) {
         copy_panel(fb, shadow);
+        /* Damage C1 (damage_motion.c, FIRMWARE.md §5.3): every drawing instance's due step over the copied
+         * shadow, under the overlay; the FW_FLUSH below covers it */
+        eng = damage_engine_present(ctx, DMG_PATH_DIRECT);
         if (!hide) cfw_draw_flags(fb, PANEL_W, PANEL_H);
     }
 
@@ -1044,10 +1056,12 @@ void display_copy_hook(void) {
      * refresh skipped, the panel off — its mark still stands), when the shadow changed without
      * being presented or stock content reached the framebuffer (dmg_panel_stale), or when the
      * diagnostic overlay is drawn into the framebuffer, the refresh is full (2026-09-15 review,
-     * and its second pass). */
+     * and its second pass). Damage C1 (FIRMWARE.md §5.3): a present that drew a step goes whole too, and
+     * one that drew an instance's last step leaves the mark standing, so the next present goes whole as
+     * well (C1-decisions A.12) — the panel may hold step T where the shadow differs. */
     ctx->dmg_hint_r_on = (ctx->dmg_hint_q_on && !ctx->dmg_direct_presented && !ctx->dmg_panel_stale &&
-                          hide && !ctx->dmg_overlay_in_fb) ? 1u : 0u;
-    ctx->dmg_panel_stale = 0;                            /* this frame goes whole unless its own hint stands */
+                          hide && !ctx->dmg_overlay_in_fb && !(eng & DMG_PRESENT_DREW)) ? 1u : 0u;
+    ctx->dmg_panel_stale = (eng & DMG_PRESENT_LAST) ? 1u : 0u;   /* this frame goes whole unless its own hint stands */
     ctx->dmg_overlay_in_fb = hide ? 0u : 1u;             /* hidden now: once this full refresh sends the frame, the overlay is gone */
     ctx->dmg_hint_r_y0 = ctx->dmg_hint_q_y0;
     ctx->dmg_hint_r_y1 = ctx->dmg_hint_q_y1;
@@ -1071,6 +1085,7 @@ void display_copy_hook(void) {
          * damage_refresh_hook stamp this stock refresh and send a presented notify for a frame
          * that never went — the record Phase 2's test stop prices with (2026-09-16 review). */
         ctx->dmg_direct_presented = 0;
+        damage_engine_present(ctx, DMG_PATH_STOCK);  /* Damage C1: the fb == 0 copy is the stock path too (§5.3) */
         FW_DISPLAY_COPY();
     }
     ctx->last_present_us = cfw_time_end(&t);

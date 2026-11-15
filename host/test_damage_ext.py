@@ -44,7 +44,7 @@ CACHE_SIZE = 65536
 
 def telemetry(req, tick, flags, status, lease_left, lens, worker=0, transfer=0, presents=0, gen=0,
               cache=False, crc=None, st=None, size=CACHE_SIZE, ref=None, path=0, panel=0x70b024,
-              free=None, big=None, diag=0):
+              free=None, big=None, diag=0, eng=(0, 0, 0, 0), step_us=None):
     # §3: 1 id · 2 uptime · 3 flags · 4 the status register · 5 worker µs · 6 copy µs · 10 the panel
     # record (the host's modeled JBD4010 one) · 11 diagnostics ·
     # 12 lease ms left · (13 boot count: not sent by this build) · 14 lens · 15 last transfer µs ·
@@ -55,7 +55,10 @@ def telemetry(req, tick, flags, status, lease_left, lens, worker=0, transfer=0, 
     # (7-9 are not known on the host unless a test plants arenas (`arena`): the heap arenas are unmapped
     # there; 10 is the modeled JBD4010 record) · C1: 27/28/29 the largest free block of arenas 13/20/27
     # in KiB, from the same walk as 7-9 and omitted with them; 11 bit 5 a package that did not fit.
-    # `free` and `big` map an arena (13, 20, 27) to its KiB.
+    # `free` and `big` map an arena (13, 20, 27) to its KiB. C1 F2b (§5.8, A.11): 30 the open slots (bits
+    # 0-3), the drawing ones (4-7), the thread made (8) · 31 the last notify-114 sequence · 32 the thread's
+    # successful puts · 33 the steps folded — always sent; 34 the last drawing present's step µs, once a
+    # step was drawn this boot. `eng` = (30, 31, 32, 33).
     free, big = free or {}, big or {}
     body = (field(1, req) + field(2, tick) + field(3, flags) + field(4, status) + field(5, worker) + field(6, 0)
             + b"".join(field(7 + i, free[a]) for i, a in enumerate((13, 20, 27)) if a in free)
@@ -69,6 +72,8 @@ def telemetry(req, tick, flags, status, lease_left, lens, worker=0, transfer=0, 
     if ref: body += field(23, ref[0]) + field(24, ref[1]) + field(25, ref[2])
     body += field(26, path)
     body += b"".join(field(27 + i, big[a]) for i, a in enumerate((13, 20, 27)) if a in big)
+    body += b"".join(field(30 + i, v) for i, v in enumerate(eng))
+    if step_us is not None: body += field(34, step_us)
     return bytes([0x08, 3, 0x10, 0]) + ldelim(111, body)
 
 def presented(seq, worker, transfer, lens=1, path=0):
@@ -255,9 +260,9 @@ def motion_checks(check, kf):
     crc = zlib.crc32(packed(px[0], 20, 8) + packed(px[1], 16, 6))
     check("END is in the shadow at the PLAY: the FILL track's level, the DRAW track's record at its final x (12 + 4), clipped"
           " to its area", px[0], want_end)
-    check("the instance: drawing, T 8, d 0, ordinal 0, t0 this tick, the first range [16, 156) over its record and program,"
-          " no capture, the END CRC over its areas' packed rows in track order", ins[:13],
-          [1, 8, 0, 0, 1500, 16, 156, 0, 0, crc, 0x1234, 34, 16])
+    check("the instance: drawing, T 8, d 1 (step 1 drawn by the PLAY's own present, §5.3; F2b), ordinal 0, t0 this tick, the"
+          " first range [16, 156) over its record and program, no capture, the END CRC over its areas' packed rows in track order",
+          ins[:13], [1, 8, 1, 0, 1500, 16, 156, 0, 0, crc, 0x1234, 34, 16])
     check("the word is down, the PLAY presented, field 17 is unchanged, the flag set once, the thread and flags made once:"
           " the stack 8-byte aligned, 2,048 B, priority 44, a 0x80-byte control block, attr_bits 0",
           (engw(lines), presents(lines)[1] - presents(lines)[0], dmg(lines)["gen"], engos(lines)),
@@ -316,7 +321,7 @@ def motion_checks(check, kf):
     end_crc = insts(lines)[0][9]
     check("CLOSE of a drawing instance empties the slot and sends outcome 1 with fields 1-11 (its END CRC, ordinal 0); it"
           " does not present; a CLOSE of an empty slot sends nothing", (msends(lines), insts(lines)[1][0], presents(lines), rcs(lines)[-2:]),
-          ([motion(1, 1, 1600, slot=0, tag=0x1234, crc=end_crc)], 0, [presents(lines)[0]] * 2, [0, 0]))
+          ([motion(1, 1, 1600, slot=0, tag=0x1234, crc=end_crc, drawn=1)], 0, [presents(lines)[0]] * 2, [0, 0]))
     P2 = prog(track([seg(FILL, 2, kind=9)], 2, (25, 12, 10, 4)))
     P3 = prog(track([seg(FILL, 2, kind=9)], 2, (200, 200, 10, 10)))
     lines = run(arm + [m19(64, P2), m19(96, P3), "tick 2000", play(0, tag=1), play(1, prog4=96, tag=2), "tick 2001",
@@ -325,28 +330,29 @@ def motion_checks(check, kf):
     st = [i[0] for i in insts(lines)]
     check("a PLAY closes every open instance whose areas meet its own (slot 0 under slot 2's) and leaves the rest (slot 1);"
           " a PLAY into a slot closes the one there; CLOSE 0xFF closes all, one body each in slot order",
-          (st, msends(lines)), ([0, 1, 1, 0, 0], [motion(1, 1, 2001, slot=0, tag=1, crc=None or insts(run(arm + [m19(64, P2),
+          (st, msends(lines)), ([0, 1, 1, 0, 0], [motion(1, 1, 2001, slot=0, tag=1, drawn=1, crc=None or insts(run(arm + [m19(64, P2),
               m19(96, P3), "tick 2000", play(0, tag=1), "inst 0"]))[0][9]),
-              motion(2, 1, 2002, slot=1, tag=2, crc=insts(lines)[1][9]),
-              motion(3, 1, 2003, slot=1, tag=4, crc=insts(lines)[1][9]), motion(4, 1, 2003, slot=2, tag=3, crc=insts(lines)[2][9])]))
+              motion(2, 1, 2002, slot=1, tag=2, drawn=1, crc=insts(lines)[1][9]),
+              motion(3, 1, 2003, slot=1, tag=4, drawn=1, crc=insts(lines)[1][9]), motion(4, 1, 2003, slot=2, tag=3, drawn=1, crc=insts(lines)[2][9])]))
     lines = run(arm + [m19(96, P3), "tick 2400", play(0, prog4=96, tag=6), "inst 0", play(0), "inst 0"])
     check("a PLAY into a slot closes the instance there though nothing else of it meets (P3 at (200, 200), then P1)",
-          ([i[0] for i in insts(lines)], msends(lines)), ([1, 1], [motion(1, 1, 2400, slot=0, tag=6, crc=insts(lines)[0][9])]))
+          ([i[0] for i in insts(lines)], msends(lines)), ([1, 1], [motion(1, 1, 2400, slot=0, tag=6, drawn=1, crc=insts(lines)[0][9])]))
     PK = prog(track([seg(WAIT, 2)], SELF, (300, 300, 4, 4)))
     lines = run(arm + [m19(64, P3), m19(200, PK), "tick 2500", play(1, prog4=64, tag=5), "inst 1", play(0, prog4=200, cap4=64),
                        "inst 1", "inst 0"])
     check("a PLAY closes every open instance whose read ranges its capture range meets (slot 1's program at 256, under"
           " a capture at [256, 264))", ([i[0] for i in insts(lines)], msends(lines)),
-          ([1, 0, 1], [motion(1, 1, 2500, slot=1, tag=5, crc=insts(lines)[0][9])]))
-    lines = run(arm + ["msg 0701", "msg " + kf, play(0), "msg " + batch_hex(bytes([21]) + rect(0, 0, 8, 2) + bytes([3]),
-                       bytes([24, 0, 0, 1, 0])), "dmg", play(0),
+          ([1, 0, 1], [motion(1, 1, 2500, slot=1, tag=5, drawn=1, crc=insts(lines)[0][9])]))
+    hinted = "msg " + batch_hex(bytes([21]) + rect(0, 0, 8, 2) + bytes([3]), bytes([24, 0, 0, 1, 0]))
+    lines = run(arm + ["msg 0701", "msg " + kf, "tick 1000", play(0), "tick 2000", "wake", hinted, "dmg", hinted, "dmg",
                        "msg " + batch_hex(bytes([26, 2, 0]), bytes([21]) + rect(0, 0, 8, 2) + bytes([3]), bytes([24, 0, 0, 1, 0])), "dmg"])
     check("a CLOSE marks the panel stale, so the batch it rides in presents whole although it carries a hint (§5.5:"
-          " \"the next present shows the shadow ... whole\"); without it the hint stands",
-          [x["lastPath"] for x in (dmg([l]) for l in lines if l.startswith("dmg "))], [1, 0])
+          " \"the next present shows the shadow ... whole\"), here of an instance that is open and done (F2b: a present while"
+          " one draws goes whole anyway); without it the hint stands; the first hinted batch after the last step goes whole (A.12)",
+          [x["lastPath"] for x in (dmg([l]) for l in lines if l.startswith("dmg "))], [0, 1, 0])
     lines = run(arm + ["tick 3000", play(0), "msg " + batch_hex(bytes([26, 2, 0]), bytes([26, 0, 9]) + bytes(15)), "dmg"])
     check("in a batch: a CLOSE's body, then the refusal that ends the batch (12), in that order", msends(lines),
-          [motion(1, 1, 3000, slot=0, tag=0x1234, crc=insts(run(arm + ["tick 3000", play(0), "inst 0"]))[0][9]),
+          [motion(1, 1, 3000, slot=0, tag=0x1234, drawn=1, crc=insts(run(arm + ["tick 3000", play(0), "inst 0"]))[0][9]),
            motion(2, 2, 3000, slot=9, tag=0, reason=12)])
 
     print("-- C1 F2a: a cache write closes what it meets (§5.6), a live keyframe and mode 11 (A.7, A.8)")
@@ -371,8 +377,8 @@ def motion_checks(check, kf):
                        "inst 0", "inst 1"])
     i4 = insts(lines)
     check("a live keyframe closes every instance, one outcome-1 body per drawing one, in slot order",
-          ([i[0] for i in i4[2:]], msends(lines)), ([0, 0], [motion(1, 1, 5001, slot=0, tag=0x1234, crc=i4[0][9]),
-                                                            motion(2, 1, 5001, slot=1, tag=7, crc=i4[1][9])]))
+          ([i[0] for i in i4[2:]], msends(lines)), ([0, 0], [motion(1, 1, 5001, slot=0, tag=0x1234, crc=i4[0][9], drawn=1),
+                                                            motion(2, 1, 5001, slot=1, tag=7, crc=i4[1][9], drawn=1)]))
     lines = run(arm + [play(0), "msg 1000", "msg " + (bytes([16, 1]) + bytes.fromhex(kf)).hex(), "inst 0", "msg 0b", "inst 0"])
     check("a self-test step's keyframe closes nothing; mode 11 ends every instance with no notify (a release point)",
           ([i[0] for i in insts(lines)], msends(lines)), ([1, 0], []))
@@ -387,8 +393,8 @@ def motion_checks(check, kf):
                        "px 10 11 20 1", "inst 0", "engos", "crc"])
     px, ins = pxs(lines), insts(lines)[0]
     check("a RETARGET of a drawing instance (a leading WAIT, then one DRAW) writes END with its new P (x 12 + 8 = 20), ordinal 1,"
-          " T 11, t0 now, the flag set again; it presents", (px, ins[:5], engos(lines)[2], presents(lines)),
-          (["5" * 6 + "f" * 8 + "5" * 6, "5" * 10 + "f" * 8 + "5" * 2], [1, 11, 0, 1, 7100], 2, [3]))
+          " T 11, t0 now, the flag set again; it presents, and that present draws step 1 (d 1, F2b)", (px, ins[:5], engos(lines)[2], presents(lines)),
+          (["5" * 6 + "f" * 8 + "5" * 6, "5" * 10 + "f" * 8 + "5" * 2], [1, 11, 1, 1, 7100], 2, [3]))
     check("its END CRC follows the new END", ins[9], zlib.crc32(packed(px[1] if False else pxs(run(arm + [m19(16, PR), play(0, P=(8, 0, 0, 0)),
           "px 10 10 20 8"]))[0], 20, 8) + packed(pxs(run(arm + [m19(16, PR), play(0, P=(8, 0, 0, 0)), "px 12 11 16 6"]))[0], 16, 6)))
     one = prog(track([seg(DRAW, **dict(sd, pref0=pref(0)))], 2, (10, 10, 20, 8)))
@@ -402,6 +408,198 @@ def motion_checks(check, kf):
     got += refusals(arm + [play(0), close(0)], [retarget(0)])
     check("a RETARGET of a program with two moving segments, a trailing WAIT or two WAITs (12); after a CLOSE (16)", got,
           refused(12, 3) + refused(16))
+
+# ---- C1 F2b: the engine's clock (Damage FIRMWARE.md §5.2, §5.3, §5.8, §5.11; C1-decisions A.11, A.12) — from the text ----
+def engine_checks(check, kf):
+    REC = bytes([8, 0, 4, 0, 0xFF, 0xFF, 0x2F])                       # an 8x4 record of level 15 at off4 4
+    P1 = prog(track([seg(FILL, 4, kind=5)], 2, (10, 10, 20, 8)),     # T 8: the FILL track's area at level 5, and
+              track([seg(DRAW, 8, src=4, xL=12, y=11, dxL=4, lvl0=15, lvl1=15)], NONE, (12, 11, 16, 6)))   # the record 12 -> 16
+    P3 = prog(track([seg(FILL, 2, kind=9)], 2, (200, 200, 10, 10)))  # T 2, apart from P1
+    PT1 = prog(track([seg(FILL, 1, kind=9)], 2, (100, 100, 8, 4)))   # T 1: the PLAY's own present draws its last step
+    arm = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(),
+           "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE).hex(), "msg " + kf, m19(4, REC), m19(16, P1),
+           m19(96, P3), m19(200, PT1)]
+    def row(x):                                                       # P1's row y 11 over x 10..29 at the record's x
+        return "5" * (x - 10) + "f" * 8 + "5" * (20 - (x - 10) - 8)
+    # x at step j (§5.4, linear): 12 + ((4 * 4096 j / 8 + 2048) >> 12)
+    X = {j: 12 + ((4 * (4096 * j // 8) + 2048) >> 12) for j in range(1, 9)}
+    def val(lines, word): return [l.split()[1:] for l in lines if l.startswith(word + " ")]
+    def plans(lines): return [[int(v) for v in x] for x in val(lines, "plan")]
+    def wakes(lines): return [int(x[0]) for x in val(lines, "wake")]
+    def stat(lines):
+        e = [int(v) for v in val(lines, "engstat")[-1]]
+        return dict(zip(["out", "frames", "folds", "seq", "owed", "us", "usSeen", "stale", "hint", "tries", "tryWait"], e))
+    def cnt(lines): return [[int(v) for v in x[1:]] for x in val(lines, "cnt")]
+    def ppx(lines): return [x[0] for x in val(lines, "ppx")]
+    def insts(lines): return [[int(v) for v in l.split()[2:]] for l in lines if l.startswith("inst ")]
+    def msends(lines): return [l for l in sends(lines) if l.split()[3][8:12] == "9207"]
+    def gate(lines):
+        c = [l.split() for l in lines if l.startswith("crc ")][-1]
+        return tuple(int(v) for v in c[6].split("/"))
+    def endcrc(lines): return insts(lines)[-1][9]
+    hinted = "msg " + batch_hex(bytes([21]) + rect(0, 0, 8, 2) + bytes([3]), bytes([24, 0, 0, 1, 0]))
+    elsewhere = "msg " + batch_hex(bytes([21]) + rect(300, 300, 8, 2) + bytes([3]))
+
+    print("-- C1 F2b: the plan, a pure function (§5.2; A.21's reads cited in damage_motion.c)")
+    S = lambda n, st, t0, P, T, d: f"engslot {n} {st} {t0} {P} {T} {d}"
+    lines = run(["lens R", "tick 5000", "plan", S(0, 2, 1000, 34, 8, 8), S(1, 0, 1000, 34, 8, 1), "plan"])
+    check("nothing drawing waits without limit (-1), a done or an empty slot included", plans(lines), [[0, -1, 0], [0, -1, 0]])
+    lines = run(["lens R", "tick 1000", S(0, 1, 1000, 34, 8, 1), "tick 1034", "plan", S(0, 1, 1000, 34, 8, 2), "tick 1040", "plan",
+                 "tick 1067", "plan", "tick 1068", "plan", "tick 1200", "plan", "tick 99999", "plan"])
+    check("k > d is due now (act, one period); otherwise the next due time t0 + d·P less now (1068 - 1040 = 28, then 1); a due"
+          " time already passed is due now (k 6 > d 2 at 1200); k is held at T", plans(lines),
+          [[1, 34, 34], [0, 28, 0], [0, 1, 0], [1, 34, 34], [1, 34, 34], [1, 34, 34]])
+    lines = run(["lens R", "tick 1000", S(0, 1, 1000, 34, 8, 8), "tick 1500", "plan", S(0, 1, 1000, 34, 8, 7), "plan"])
+    check("d equal to T: nothing left to draw, no due time (a step past T is never planned): alone it waits without limit",
+          plans(lines), [[0, -1, 0], [1, 34, 34]])
+    lines = run(["lens R", "tick 1000", S(0, 1, 1000, 15, 8, 1), S(1, 1, 1000, 34, 8, 2), S(2, 1, 1000, 129, 8, 1), "tick 1040", "plan"])
+    check("a slot whose P reads outside 16..128 is skipped (15 and 129 would be due now)", plans(lines), [[0, 28, 0]])
+    lines = run(["lens R", "tick 1000", S(0, 1, 1000, 34, 8, 1), "engout 1", "tick 1034", "plan", S(1, 1, 1000, 20, 8, 1),
+                 S(0, 1, 1000, 40, 8, 1), "tick 1100", "plan", "engout 0", "plan"])
+    check("a refresh outstanding: no action, one period; the period is the smallest P among the due slots",
+          plans(lines), [[0, 34, 34], [0, 20, 20], [1, 20, 20]])
+    lines = run(["lens R", "tick 1000", S(0, 1, 1000, 34, 8, 2), S(1, 1, 1000, 50, 8, 1), "tick 1040", "plan"])
+    check("the earliest due time of several (slot 1's 1050 before slot 0's 1068)", plans(lines), [[0, 10, 0]])
+    walk = ["lens R", "tick 2147483000", "settings " + FC_RELEASE.hex(), "tick 4294967000", "settings " + FC_RELEASE.hex()]
+    t0 = 2 ** 32 - 96
+    lines = run(walk + [S(0, 1, t0, 34, 8, 3), "tick 4294967290", "plan", "tick 0", "plan", "tick 10", "plan"])
+    check("the tick across 2^32: t0 = 2^32 - 96, d 3, step 4 due at t0 + 102 = 6 after the wrap: 12 ticks on from 2^32 - 6,"
+          " 6 from 0; at 10 it is due; now - t0 unsigned, the wait signed", plans(lines), [[0, 12, 0], [0, 6, 0], [1, 34, 34]])
+
+    print("-- C1 F2b: the thread's wake — the gate try, the queue put, the plan again (§5.2, §5.11 rows 4-6)")
+    lines = run(arm + ["tick 1000", play(0), "ppx 10 11 20 1", "tick 1034", "dmg", "wake", "engstat", "dmg", "crc", "ppx 10 11 20 1",
+                       "fpx 10 11 20 1", "px 10 11 20 1", "inst 0", "cnt 0", "tick 1040", "wake", "engstat"])
+    d = [dmg(lines[:i + 1]) for i, l in enumerate(lines) if l.startswith("dmg ")]
+    st = stat(lines[:[i for i, l in enumerate(lines) if l.startswith("engstat")][0] + 1])
+    check("step 1 is drawn by the PLAY's own present (x 13 on the panel)", ppx(lines)[0], row(X[1]))
+    check("a wake with step 2 due tries the gate with a wait of 0, queues an engine refresh whose present draws step 2 on the"
+          " panel over the preserved frame (the shadow keeps END), counts it (field 32), and plans again: step 3 at 1068",
+          (wakes(lines)[0], st["tries"], st["tryWait"], st["frames"], st["out"], ppx(lines)[1], [x[0] for x in val(lines, "fpx")][0],
+           [x[0] for x in val(lines, "px")][0], insts(lines)[0][2], cnt(lines)[0]),
+          (34, 1, 0, 1, 0, row(X[2]), row(X[2]), row(16), 2, [2, 0]))
+    check("an engine refresh is not a Damage frame's transfer: fields 15/16 do not move; the gate taken by the try is given"
+          " back by the display task", ((d[0]["presents"], d[0]["transferUs"]), (d[1]["presents"], d[1]["transferUs"]), gate(lines)[0] == gate(lines)[1]),
+          ((d[0]["presents"], d[0]["transferUs"]), (d[0]["presents"], d[0]["transferUs"]), True))
+    check("a wake with nothing due plans the next due time and tries nothing (1068 - 1040)", (wakes(lines)[1], stat(lines)["tries"]), (28, 1))
+    lines = run(arm + ["tick 1000", play(0), "tick 1034", "gate busy 1", "wake", "engstat", "crc", "inst 0", "gate busy 0", "wake", "inst 0"])
+    check("a failed try is a fold (33), the next wait one period, nothing queued; the next wake draws the step",
+          (wakes(lines), stat(lines)["folds"], stat(lines)["frames"], stat(lines)["out"], [i[2] for i in insts(lines)]),
+          ([34, 34], 1, 0, 0, [1, 2]))
+    lines = run(arm + ["tick 1000", play(0), "tick 1034", "qfail 1", "wake", "engstat", "crc", "qfail 0"])
+    check("a failed put is a fold, the mark cleared, the gate given back (takes = gives), the next wait one period",
+          (wakes(lines), stat(lines)["folds"], stat(lines)["frames"], stat(lines)["out"], gate(lines)[0] == gate(lines)[1]),
+          ([34], 1, 0, 0, True))
+    lines = run(arm + ["tick 1000", play(0), "tick 1034", "gate null 1", "wake", "engstat", "gate null 0"])
+    check("a null gate handle is not tried (the try would stop the part): a fold, one period",
+          (wakes(lines), stat(lines)["tries"], stat(lines)["folds"]), ([34], 0, 1))
+    lines = run(arm + ["tick 1000", play(0), "tick 1034", "hold 1", "wake", "engstat", "plan", "inst 0", "hold 0", "engstat", "inst 0"])
+    st0 = stat(lines[:[i for i, l in enumerate(lines) if l.startswith("engstat")][0] + 1])
+    check("a refresh queued and not yet through the copy hook keeps the mark: the plan waits one period and does not act;"
+          " the copy hook clears it and draws the step", (wakes(lines), st0["out"], plans(lines), [i[2] for i in insts(lines)],
+                                                         stat(lines)["out"]), ([34], 1, [[0, 34, 34]], [1, 2], 0))
+    lines = run(arm + ["tick 1000", play(0), "tick 1034", "stalewake", "engstat"])
+    check("a thread whose context the survival check refuses waits without limit and tries nothing",
+          ([int(x[0]) for x in val(lines, "stalewake")], stat(lines)["tries"]), ([-1], 0))
+
+    print("-- C1 F2b: the copy hook's draw (§5.3) — folds, the last step, the paths, the word")
+    lines = run(arm + ["tick 1000", play(0), "tick 1170", "wake", "cnt 0", "engstat", "inst 0", "ppx 10 11 20 1"])
+    check("a late wake draws step 6 and folds the 4 passed over (notify field 7, field 33); d 6", (cnt(lines), stat(lines)["folds"],
+          insts(lines)[0][2], ppx(lines)), ([[2, 4]], 4, 6, [row(X[6])]))
+    lines = run(arm + ["tick 1000", play(0), "tick 1300", "wake", "engstat", "inst 0", "cnt 0", "ppx 10 11 20 1", "tick 1400", "wake"])
+    check("the last step: step T drawn whatever is passed over, the instance done, its notify (outcome 0, drawn + folded = T)"
+          " sent by the refresh hook after the refresh; the stale mark set; then nothing to plan",
+          (insts(lines)[0][:3], cnt(lines), ppx(lines), msends(lines), stat(lines)["stale"], wakes(lines)),
+          ([2, 8, 8], [[2, 6]], [row(X[8])], [motion(1, 0, 1300, slot=0, tag=0x1234, drawn=2, folded=6, crc=endcrc(lines))], 1, [-1, -1]))
+    lines = run(arm + ["tick 1000", play(0), "panel 0", "tick 1300", "wake", "engstat", "panel 1", "tick 1301", "refresh", "engstat"])
+    st0 = stat(lines[:[i for i, l in enumerate(lines) if l.startswith("engstat")][0] + 1])
+    check("a last step drawn with the panel off owes its notify (nothing is sent: the refresh is skipped, and the copy hook"
+          " never sends); the next refresh — a stock one, a pass-through — sends it",
+          (st0["owed"], len(msends(lines[:[i for i, l in enumerate(lines) if l.startswith("engstat")][0]])), msends(lines), stat(lines)["owed"]),
+          (1, 0, [motion(1, 0, 1300, slot=0, tag=0x1234, drawn=2, folded=6, crc=endcrc(run(arm + ["tick 1000", play(0), "inst 0"])))], 0))
+    lines = run(arm + ["tick 1000", play(2, prog4=96, tag=2), play(0, tag=1), "inst 0", "inst 2", "tick 1300", "wake"])
+    check("two last steps in one present: two bodies, in slot order, the sequence taken in that order",
+          msends(lines), [motion(1, 0, 1300, slot=0, tag=1, drawn=2, folded=6, crc=insts(lines)[0][9]),
+                          motion(2, 0, 1300, slot=2, tag=2, drawn=2, folded=0, crc=insts(lines)[1][9])])
+    lines = run(arm + ["panel 0", "tick 1000", play(0, tag=1), "inst 0", "tick 1300", "wake", play(0, tag=2), "inst 0", "panel 1",
+                       "tick 1301", "refresh"])
+    check("a slot played again before the refresh keeps the first body (the new PLAY closes a done instance: no notify)",
+          (msends(lines), insts(lines)[1][0], insts(lines)[1][10]),
+          ([motion(1, 0, 1300, slot=0, tag=1, drawn=2, folded=6, crc=insts(lines)[0][9])], 1, 2))
+    lines = run(arm + ["panel 0", "tick 1000", play(0, prog4=200, tag=1), "tick 1001", play(0, prog4=200, tag=2), "inst 0", "engstat",
+                       "panel 1", "refresh"])
+    check("a second owed body for one slot replaces the first (sequence 1 never reaches the phone: a gap); a one-step program's"
+          " last step is the PLAY's own present's", (msends(lines), stat(lines)["seq"], insts(lines)[0][:3]),
+          ([motion(2, 0, 1001, slot=0, tag=2, drawn=1, folded=0, crc=insts(lines)[0][9])], 2, [2, 1, 1]))
+    lines = run(arm + ["tick 1000", play(0), "tick 1034", "eng claim", "wake", "engstat", "inst 0", "eng letdown", "wake", "inst 0"])
+    st0 = stat(lines)
+    check("a copy hook that finds the word held folds (33), clears the outstanding mark, draws nothing and never waits; the"
+          " thread plans again (due, nothing outstanding: one period) and the next wake draws",
+          (wakes(lines), st0["folds"], st0["out"], st0["frames"], [i[2] for i in insts(lines)]), ([34, 34], 1, 0, 1, [1, 2]))
+    lines = run(arm + ["tick 1000", play(0), "ppx 10 11 20 1", elsewhere, "ppx 10 11 20 1", "dmg", "tick 1034", elsewhere, "ppx 10 11 20 1",
+                       "cnt 0"])
+    check("a phone frame's present draws the instance's step again over the copied shadow (step 1, not END), and the next step"
+          " when it is due", (ppx(lines), cnt(lines)), ([row(X[1]), row(X[1]), row(X[2])], [[2, 0]]))
+    lines = run(arm + ["msg 0701", "tick 1000", play(0), hinted, "dmg", "tick 1034", hinted, "dmg", "tick 1300", hinted, "dmg",
+                       hinted, "dmg", hinted, "dmg"])
+    check("a present that draws a step goes whole: the hint is ignored (step drawn again, a new step, the last step); after a"
+          " last step drawn by a phone frame the next present goes whole too (A.12), then the hint stands",
+          [x["lastPath"] for x in (dmg([l]) for l in lines if l.startswith("dmg "))], [0, 0, 0, 0, 1])
+    lines = run(arm + ["msg 0701", "tick 1000", play(0), "tick 1034", "eng claim", hinted, "dmg", "engstat", "eng letdown"])
+    check("a phone frame whose copy hook finds the word held goes whole too (the copy put END where the panel shows step d;"
+          " a partial refresh would send a mix), and folds", (dmg(lines)["lastPath"], stat(lines)["folds"]), (0, 1))
+    lines = run(arm + ["tick 1000", play(0, prog4=200, tag=9), "inst 0"])
+    check("a one-step PLAY: its own present draws the last step, and the notify follows that present's refresh (the refresh"
+          " hook's stamped branch)", (msends(lines), insts(lines)[0][:3]),
+          ([motion(1, 0, 1000, slot=0, tag=9, drawn=1, folded=0, crc=insts(lines)[0][9])], [2, 1, 1]))
+    lines = run(arm + ["tick 1000", play(3, prog4=96), "eng plant", play(0), "inst 1", "tick 1034", "wake", "inst 0"])
+    check("the copy hook skips a slot whose P reads outside 16..128 as the plan does (only a test door plants one: here P 0)",
+          [i[:3] for i in insts(lines)], [[1, 0, 0], [1, 8, 2]])
+    lines = run(arm + ["tick 1000", play(0), "tick 1034", "fb 0", elsewhere, "fb 1", "inst 0", "engstat", "tick 1068", "wake"])
+    check("the fb == 0 copy (the in-frame stock copy): every drawing instance turns done with no notify and nothing is drawn;"
+          " nothing is planned after", (insts(lines)[0][:3], msends(lines), wakes(lines)), ([2, 8, 1], [], [-1]))
+    lines = run(arm + ["tick 1000", play(0), "tick 91001", "wake", "inst 0", "engstat"])
+    check("a lapse nothing has noticed: the engine refresh takes the stock path, the instance turns done with no notify, no"
+          " wake follows (§5.6)", (wakes(lines), insts(lines)[0][:3], msends(lines)), ([-1], [2, 8, 1], []))
+    lines = run(arm + ["tick 1000", play(0), "tick 1034", "engout 1", "ctxslot 0", "refresh", "ctxslot 1", "engstat", "inst 0"])
+    check("with no context the hook's stock path touches nothing (the mark and the instance as they were)",
+          (stat(lines)["out"], insts(lines)[0][:3]), (1, [1, 8, 1]))
+    lines = run(["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "engout 1", "refresh", "engstat"])
+    check("with no PLAY accepted this boot (no thread) a present reads one word and writes nothing (the mark stands)",
+          stat(lines)["out"], 1)
+    t0 = 2 ** 32 - 50
+    lines = run(["lens R", "tick 2147483000", "settings " + FC_RELEASE.hex(), f"tick {t0}"] + arm[2:] + [play(0), "tick 20", "wake", "inst 0",
+                "ppx 10 11 20 1"])
+    check("across the tick's wrap the copy hook's k is unsigned too: 70 ticks after t0 = 2^32 - 50 it draws step 3",
+          (insts(lines)[0][2], ppx(lines)), (3, [row(X[3])]))
+
+    print("-- C1 F2b: telemetry 30-34 (§5.8, A.11)")
+    def tel(lines, nums):
+        pkg = bytes.fromhex([l for l in sends(lines) if "fa06" in l][-1].split()[3])
+        def varint_at(b, i):
+            v = sh = 0
+            while True:
+                x, i = b[i], i + 1
+                v |= (x & 0x7F) << sh; sh += 7
+                if not x & 0x80: return v, i
+        n, i = varint_at(pkg, 6)
+        body, i, out = pkg[i:i + n], 0, {}
+        while i < len(body):
+            tag, i = varint_at(body, i)
+            v, i = varint_at(body, i)
+            out[tag >> 3] = v
+        return [out.get(k) for k in nums]
+    F = list(range(30, 35))
+    lines = run(arm[:3] + ["settings " + control(OP_TELEMETRY, 1).hex()])
+    a = tel(lines, F)
+    lines = run(arm + ["tick 1000", play(0), "tick 1170", "wake", "settings " + control(OP_TELEMETRY, 2).hex()])
+    b = tel(lines, F)
+    lines += []
+    lines = run(arm + ["tick 1000", play(0), "tick 1170", "wake", "tick 1300", "gate busy 1", "wake", "gate busy 0", "wake",
+                       "settings " + control(OP_TELEMETRY, 3).hex()])
+    c = tel(lines, F)
+    check("30 the open (0-3) and drawing (4-7) slots and the thread (8) · 31 the last sequence · 32 the thread's puts · 33 the"
+          " folds · 34 the last step µs, sent only once a step was drawn this boot (0 here: the host's cycle counter moves only"
+          " in the panel transfer)", [a, b, c], [[0, 0, 0, 0, None], [0x111, 0, 1, 4, 0], [0x101, 1, 2, 4 + 1 + 1, 0]])
 
 def main():
     run_vectors.build()
@@ -664,7 +862,7 @@ def main():
     check("on an A6N-G record, or none, the hint is accepted and the full refresh runs (the record's partial entry is never called)",
           [(x["lastPath"], x["partials"], x["transferUs"]) for x in d[3:5]], [(0, 1, 1234), (0, 1, 1234)])
     check("the presented notify carries the path as field 6; TELEMETRY the last one as field 26",
-          (p[1], p[2], sends(lines)[-1].endswith(field(26, 0).hex())),
+          (p[1], p[2], sends(lines)[-1].endswith((field(26, 0) + b"".join(field(30 + i, 0) for i in range(4))).hex())),
           (f"send 1 9 {presented(2, 1234, 4300, path=1).hex()}", f"send 1 9 {presented(3, 4300, 1234).hex()}", True))
     lines = run(["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, FLAG_DRAW2).hex(),
                  "msg " + kf, "msg " + (bytes([23, 0, 0]) + bytes([0, 0, 100, 0, 0x80, 2, 40, 0])).hex(), "dmg",   # capture slot 0
@@ -934,6 +1132,7 @@ def main():
           (dmg(lines)["flags"], alive(lines)[:3]), (FLAG_DRAW2, [1, 1, 1]))
 
     motion_checks(check, kf)
+    engine_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

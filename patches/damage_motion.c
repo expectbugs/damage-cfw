@@ -12,9 +12,10 @@
  * Built so far: F1 the engine's busy word, its release points and the two hooks the cache writes
  * call; F2a mode 26 itself — the record walk and its validator (§5.5's order), PLAY / RETARGET / CLOSE,
  * the `self` captures into the cache, END written into the shadow and its CRC, close-on-meet, the
- * ui_task's notify captures and their send, a live mode 6's closes — and the paint every step uses.
- * The engine's thread, its plan and the copy hook's drawing are the build's next piece (F2b): until
- * then an instance opens, holds END in the shadow and stays drawing.
+ * ui_task's notify captures and their send, a live mode 6's closes — and the paint every step uses;
+ * F2b the engine's clock: the thread and its plan (a pure function), the gate try and the queue put,
+ * the copy hook's draw on its three paths (damage_engine_present), the owed notifies the refresh hook
+ * sends, and telemetry 30-34 (damage_ext.c).
  *
  * ---- The busy word (§5.11 row 3) ---------------------------------------------------------------
  * The display gate does not exclude the copy hook (the type-6 recovery redraw runs it with nobody
@@ -187,11 +188,49 @@ typedef uint32_t (*dmg_flags_wait_fn)(uint32_t id, uint32_t flags, uint32_t opti
 
 static const char damage_engine_name[] = "dmg_engine";
 
-/* The thread's body is the build's next piece (F2b: the plan, the gate try, the queue). Until then it
- * waits on its flag and does nothing with it. */
+/* The reads C1-decisions A.21 asks for, at instruction level with research/fwread.py dis (2026-11-15,
+ * C1 F2b), each by the address it was read at:
+ *   - the context block's alignment: cfw_malloc is FUN_00474CD2 malloc, which calls tlsf_malloc
+ *     FUN_004D0722 (0x00474CEE), and that adjusts every request with ALIGN_SIZE 4 (`movs r1, #4` at
+ *     0x004D0728 into FUN_004CFF42): the block, so eng_stack, is 4-aligned and not necessarily 8;
+ *   - the stack inside it: xTaskCreateStatic FUN_00454820 (osThreadNew's static path, 0x00449180) hands
+ *     stack_mem to prvInitialiseNewTask FUN_00454938, which fills depth*4 bytes with 0xA5 (0x0045494A ..
+ *     0x00454950) and takes the top as (stack + depth*4 - 4) & ~7 (0x00454954 .. 0x0045495E), asserting
+ *     the 8-alignment (0x00454960). The stack below is started 8-aligned inside its 8 spare bytes anyway,
+ *     so the whole 2,048 B lies inside eng_stack and none of it is lost to the round-down; the name is
+ *     copied into the control block (0x0045497E .. 0x00454996, up to 32 bytes);
+ *   - osThreadNew FUN_004490E2's attribute offsets (F2a's read, checked again): +0x00 name (0x0044910E),
+ *     +0x18 priority (0x00449116; 0 takes 0x18, >= 0x39 returns 0 at 0x00449122), +0x04 attr_bits bit 0
+ *     returns 0 (0x00449126), +0x14 stack_size in bytes, passed on >> 2 (0x00449130 .. 0x00449138), +0x08
+ *     cb_mem (0x0044913A), +0x0C cb_size >= 0x70 (0x00449140), +0x10 stack_mem (0x00449146);
+ *   - osEventFlagsWait FUN_0044969C: r3, the fourth argument, is kept in r4 (0x004496A4) and passed as
+ *     xEventGroupWaitBits' wait in ticks (`str r4, [sp]` 0x004496E2, the call at 0x004496E8); options bit 0
+ *     clear is wait-any, bit 1 clear clears the bits on exit (0x004496CE .. 0x004496E0); with no bit set
+ *     at the end it returns -2 when the wait was not 0 (0x004496FC / 0x00449710), the bits otherwise. A
+ *     null id or a flag above bit 23 returns -4 at once (0x004496A6 .. 0x004496B0);
+ *   - osEventFlagsSet FUN_004495E4 from a task (FUN_0044900E returns 0 there, 0x004495FA): xEventGroupSetBits
+ *     FUN_0047ED76 directly (0x00449638), no queue; only the ISR form posts through the timer task's queue
+ *     (FUN_0047EE4A at 0x0044960C);
+ *   - the gate try FUN_00441C44 (xQueueSemaphoreTake): with the handle non-null (a null one raises BASEPRI and
+ *     stops at 0x00441C52 .. 0x00441C5E) and a semaphore's count at +0x38 above 0 it takes one and returns 1
+ *     (0x00441D3C .. 0x00441D66); with the count 0 and a wait of 0 it returns 0 at once (0x00441CB0 ..
+ *     0x00441CB4, 0x00441D6A .. 0x00441D6E). The handle is the word at 0x200746BC, which the gate's only
+ *     literal names (0x0047390C; FUN_0047381E loads it at 0x00473820 / 0x00473822, the creation stores it at
+ *     0x004738B6); the give FUN_0047386A sends with a wait of 0 from a task (0x0047389A .. 0x004738A2). */
+static uint32_t damage_engine_wake(customCfwContext *ctx);
+
+/* The engine thread (§5.2): its own tick, no osTimer. Each iteration plans from every drawing instance's
+ * t0, P, T and d, tries the gate and queues one engine refresh when a step is due, then waits on its own
+ * flag for the planned w. The wait is pacing — its expiry is the scheduled step and gives up on nothing; a
+ * set (a PLAY or RETARGET) ends it early and the thread plans again. The result is not read: -2 (the
+ * expiry) and the bits (a set) both mean "plan again", and -4 cannot happen (the flags exist before the
+ * thread, and bit 0 is below bit 24). The only timed wait in the engine. */
 static void damage_engine_thread(void *arg) {
     customCfwContext *ctx = (customCfwContext *)arg;
-    for (;;) DMG_OS_FLAGS_WAIT(ctx->eng_flags, DMG_ENG_FLAG_BIT, 0u, DMG_OS_WAIT_FOREVER);
+    for (;;) {
+        uint32_t w = damage_engine_wake(ctx);
+        (void)DMG_OS_FLAGS_WAIT(ctx->eng_flags, DMG_ENG_FLAG_BIT, 0u, w);
+    }
 }
 
 /* The thread and its flags at first use, flags first, both from static memory in the context (§5.2).
@@ -973,4 +1012,243 @@ static int damage_op_motion(uint8_t *state, const uint8_t *src, uint32_t srclen,
     DMG_OS_FLAGS_SET(ctx->eng_flags, DMG_ENG_FLAG_BIT);
     if (present) present_shadow(state, PANEL_W, PANEL_H, rl);
     return 0;
+}
+
+
+/* ==== F2b: the engine's clock — the plan, the thread's wake, the copy hook's draw, the owed notifies ====
+ * (Damage FIRMWARE.md §5.2, §5.3, §5.8, §5.11 rows 1, 4-6, 8, 10; C1-decisions A.11, A.12)
+ *
+ * Who touches what:
+ *   - the thread (priority 44) plans from each slot's state, t0, P, T and d, read WITHOUT the word (a torn
+ *     read costs one early or late wake), and the outstanding mark; it tries the gate with a wait of 0 and
+ *     queues a type-3 refresh with no direct job. It never takes the word and never draws.
+ *   - the copy hook (the display task, priority 45) runs damage_engine_present on every present: it clears
+ *     the outstanding mark, and, when it wins the word, draws each drawing instance's due step into the
+ *     framebuffer (its direct and preserve paths) or turns every drawing instance done (its stock path).
+ *     Losing the claim it folds (field 33) and never waits; holding the word it never sends, allocates or
+ *     frees, and it lets the word down on every exit (a settlement's free comes after the word is IDLE).
+ *   - a last step's notify is built by the copy hook into the slot's owed record and sent by the refresh
+ *     hook after the refresh, outside the word (damage_ext.c damage_refresh_hook); both run on the display
+ *     task, one after the other, so the owed records are that task's alone. */
+
+/* The display gate's handle: the word at 0x200746BC, named by the gate's only literal (0x0047390C), read
+ * through the literal as FUN_0047381E reads it (0x00473820 / 0x00473822; the reads above). */
+#define DMG_GATE_LITERAL  0x0047390Cu
+typedef uint32_t (*dmg_gate_try_fn)(uint32_t handle, uint32_t ticks);
+#define DMG_GATE_TRY ((dmg_gate_try_fn)0x00441C45u)  /* FUN_00441C44 xQueueSemaphoreTake: 1 taken, 0 not (above) */
+#define DMG_DWT_CYCCNT (*(volatile uint32_t *)0xE0001004u)   /* DWT->CYCCNT, the counter debug.c times with */
+
+static uint32_t damage_gate_handle(void) {
+    return *(volatile uint32_t *)(uintptr_t)(*(const volatile uint32_t *)(uintptr_t)DMG_GATE_LITERAL);
+}
+
+/* ---- the plan, a pure function (§5.2) ------------------------------------------------------------------
+ * For each drawing slot whose P reads inside 16..128 (else skipped), with T 1..255 and d below T (else it
+ * has nothing left to draw): k = min(T, 1 + (now - t0) / P), `now - t0` unsigned (the tick wraps after
+ * ~48.5 days). k > d: due now. Otherwise its next due time is t0 + d·P, the time of step d + 1, never past
+ * step T. Due now with nothing outstanding: act (try the gate and queue); due now with a refresh
+ * outstanding, or after a failed try or put: one period, the smallest P among the due slots. Otherwise
+ * max(1, (int32_t)(due - now)) over the earliest due time, signed, so a time already passed waits one tick
+ * and never 0 or ~2^32. Nothing drawing: forever. `wait` is the wait to use whatever the action's result:
+ * when `act` is set it is the one period. */
+typedef struct {
+    uint32_t t0;
+    uint8_t  state, period, T, d;
+} damage_plan_slot;
+
+typedef struct {
+    damage_plan_slot slot[DMG_ENG_SLOTS];
+    uint8_t outstanding;
+} damage_plan_in;
+
+typedef struct {
+    uint32_t wait;           /* OS ticks; DMG_OS_WAIT_FOREVER with nothing drawing */
+    uint32_t period;         /* the smallest P among the due slots (0 when none is due) */
+    uint8_t  act;            /* a step is due and no engine refresh is outstanding */
+} damage_plan_out;
+
+static void damage_engine_plan(const damage_plan_in *in, uint32_t now, damage_plan_out *out) {
+    uint32_t period = 0;
+    int32_t best = 0;
+    int have = 0;
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
+        const damage_plan_slot *s = &in->slot[i];
+        if (s->state != DMG_INST_DRAWING) continue;
+        uint32_t P = s->period, T = s->T, d = s->d;
+        if (P < DMG_PERIOD_MIN || P > DMG_PERIOD_MAX) continue;      /* a torn or foreign read: skipped */
+        if (T == 0u || d >= T) continue;                             /* nothing left to draw */
+        uint32_t k = 1u + (now - s->t0) / P;
+        if (k > T) k = T;
+        if (k > d) {                                                 /* due now */
+            if (period == 0u || P < period) period = P;
+            continue;
+        }
+        int32_t r = (int32_t)(s->t0 + d * P - now);                  /* step d + 1 */
+        if (!have || r < best) { best = r; have = 1; }
+    }
+    out->period = period;
+    out->act = 0;
+    if (period != 0u) {
+        out->act = in->outstanding ? 0u : 1u;
+        out->wait = period;
+    } else if (have) {
+        out->wait = best < 1 ? 1u : (uint32_t)best;
+    } else {
+        out->wait = DMG_OS_WAIT_FOREVER;
+    }
+}
+
+/* Each slot's state, t0, P, T and d read once, and the outstanding mark, without the word (§5.11 row 1). */
+static void damage_engine_snapshot(const customCfwContext *ctx, damage_plan_in *in) {
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
+        const damage_instance *s = &ctx->eng_inst[i];
+        damage_plan_slot *p = &in->slot[i];
+        p->state = s->state; p->t0 = s->t0; p->period = s->period; p->T = s->T; p->d = s->d;
+    }
+    in->outstanding = ctx->eng_outstanding;
+}
+
+/* One iteration of the thread (§5.2, §5.11 rows 4-6): plan; with a step due and nothing outstanding, the
+ * gate handle checked non-null, the try with a wait of 0 and its result read, the mark set BEFORE the put
+ * (the display task runs at a higher priority and may clear it before the put returns), a type-3 refresh
+ * with no direct job queued through FUN_00474066 (its 1,000-tick put is stock's, as the worker's is), then
+ * plan again. A null handle, a failed try or a failed put (the mark cleared, the gate given back) is a
+ * fold (33) and the wait is one period. One refresh per iteration: a second plan that is due again with
+ * nothing outstanding waits one period too. A context that is no longer the live one (the survival check
+ * refused it, §5.9) is not this thread's to drive: its flag is never set again, so it waits for ever. */
+static uint32_t damage_engine_wake(customCfwContext *ctx) {
+    if (peekCustomCfwContext() != ctx) return DMG_OS_WAIT_FOREVER;
+    damage_plan_in in;
+    damage_plan_out out;
+    damage_engine_snapshot(ctx, &in);
+    damage_engine_plan(&in, FW_MS_TICK, &out);
+    if (!out.act) return out.wait;
+    uint32_t h = damage_gate_handle();
+    if (h == 0u) { __atomic_add_fetch(&ctx->eng_folds, 1u, __ATOMIC_SEQ_CST); return out.wait; }
+    if (DMG_GATE_TRY(h, 0u) == 0u) { __atomic_add_fetch(&ctx->eng_folds, 1u, __ATOMIC_SEQ_CST); return out.wait; }
+    ctx->eng_outstanding = 1;
+    if (FW_DISPLAY_QUEUE(0, 0, 0, 0, PANEL_W, PANEL_H) != 0) {
+        ctx->eng_outstanding = 0;
+        FW_DISPLAY_SIGNAL();
+        __atomic_add_fetch(&ctx->eng_folds, 1u, __ATOMIC_SEQ_CST);
+        return out.wait;
+    }
+    __atomic_add_fetch(&ctx->eng_frames, 1u, __ATOMIC_SEQ_CST);   /* field 32: the thread's successful puts (A.11) */
+    damage_engine_snapshot(ctx, &in);
+    damage_engine_plan(&in, FW_MS_TICK, &out);
+    return out.wait;
+}
+
+/* ---- the copy hook's draw (§5.3) ------------------------------------------------------------------- */
+
+/* Microseconds since the DWT stamp c0, with the calibration the copy hook's own stamp already made
+ * (cfw_time_end's conversion, without its context fetch: nothing here may create a context). */
+static uint32_t damage_engine_us(const customCfwContext *ctx, uint32_t c0) {
+    uint32_t cpm = ctx->cyc_per_ms;
+    uint32_t per_us = cpm ? cpm / 1000u : 250u;
+    if (per_us == 0u) per_us = 1u;
+    return (DMG_DWT_CYCCNT - c0) / per_us;
+}
+
+/* A last step drawn (outcome 0, fields 1-11): the body built now, under the word, into the slot's owed
+ * record, which a later PLAY into the slot cannot change; a second one before the refresh hook has sent
+ * the first replaces it (the phone sees a sequence gap, §5.8). The sequence is taken here. */
+static void damage_engine_note_done(customCfwContext *ctx, uint32_t slot, const damage_instance *in) {
+    damage_motion_note *n = &ctx->eng_owed[slot];
+    n->seq = __atomic_add_fetch(&ctx->eng_seq, 1u, __ATOMIC_SEQ_CST);
+    n->slot = (uint8_t)slot; n->tag = in->tag; n->outcome = 0u; n->ordinal = in->ordinal;
+    n->drawn = in->drawn; n->folded = in->folded; n->crc = in->end_crc; n->us = in->step_us_max;
+    n->reason = 0u; n->uptime = FW_MS_TICK; n->has = 3u;
+    ctx->eng_owed_mask = (uint8_t)(ctx->eng_owed_mask | (1u << slot));
+}
+
+/* The engine's draw, from display_copy_hook (zlib_glue.c) on each of its paths, before the stock copy:
+ *   DMG_PATH_DIRECT    after the phone frame's copy into the framebuffer and before the overlay: every
+ *                      drawing instance's step k is drawn over the copied shadow (again when k is the
+ *                      step already drawn: the copy just covered it); the hook's FW_FLUSH follows;
+ *   DMG_PATH_PRESERVE  the framebuffer still holds the last Damage frame and its last steps: a step is
+ *                      drawn only when k > d; then the overlay is drawn again when shown, and the
+ *                      framebuffer's data cache is cleaned here (the hook returns without a flush);
+ *   DMG_PATH_STOCK     stock content goes to the panel (no live lease, direct_active 0, a failed copy):
+ *                      nothing is drawn and every drawing instance turns done, with no notify, so
+ *                      nothing plans a step that cannot be drawn — the tail call and the fb == 0 copy.
+ * k = min(T, 1 + (now - t0) / P). Steps passed over are folded (notify field 7, telemetry 33); step T is
+ * always drawn (a fold of step T leaves it due); d records the last step drawn, which the thread plans
+ * from. A present that draws a step returns DMG_PRESENT_DREW: its refresh goes whole. A last step turns
+ * the instance done, owes its notify and sets the stale mark (DMG_PRESENT_LAST): the next present goes
+ * whole (A.12). The outstanding mark is cleared on every run, claimed or not. With no PLAY accepted this
+ * boot (no thread) nothing can be drawing: one load and compare. */
+static __attribute__((noinline)) uint32_t damage_engine_present(customCfwContext *ctx, uint32_t path) {
+    if (ctx->eng_thread == 0u) return 0;
+    ctx->eng_outstanding = 0;
+    uint32_t drawing = 0;
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) drawing |= ctx->eng_inst[i].state == DMG_INST_DRAWING;
+    if (!drawing) return 0;                               /* a hint read without the word; re-read under it */
+    uint32_t lens = damage_lens();
+    uint8_t *fb = FW_DISPLAY_FB;
+    if (!damage_engine_claim(ctx)) {                      /* held: the step is folded, nothing waits (§5.11 row 3) */
+        __atomic_add_fetch(&ctx->eng_folds, 1u, __ATOMIC_SEQ_CST);
+        /* on the direct path the copy just put END where the panel shows step d: a partial refresh would
+         * send a mix of the two, so this one goes whole as a drawing present does */
+        return path == DMG_PATH_DIRECT ? DMG_PRESENT_DREW : 0u;
+    }
+    uint32_t r = 0;
+    if (path == DMG_PATH_STOCK || fb == 0 || ctx->texture_cache == 0) {
+        /* the stock path; a framebuffer or a cache that is not there cannot be drawn into or from either
+         * (a drawing instance always has its cache: every release point that takes it ends them all) */
+        for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++)
+            if (ctx->eng_inst[i].state == DMG_INST_DRAWING) ctx->eng_inst[i].state = DMG_INST_DONE;
+    } else {
+        uint32_t now = FW_MS_TICK, c_all = DMG_DWT_CYCCNT;
+        for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
+            damage_instance *in = &ctx->eng_inst[i];
+            if (in->state != DMG_INST_DRAWING) continue;          /* read once */
+            uint32_t P = in->period, T = in->T, d = in->d;
+            if (P < DMG_PERIOD_MIN || P > DMG_PERIOD_MAX || T == 0u) continue;   /* only a test door plants one */
+            uint32_t k = 1u + (now - in->t0) / P;
+            if (k > T) k = T;
+            if (k <= d) {
+                if (path == DMG_PATH_PRESERVE) continue;         /* the framebuffer already holds step d */
+                k = d;
+            }
+            uint32_t c0 = DMG_DWT_CYCCNT;
+            damage_motion_paint(ctx, in, fb, k, lens, 1);
+            uint32_t us = damage_engine_us(ctx, c0);
+            if (us > in->step_us_max) in->step_us_max = us;
+            r |= DMG_PRESENT_DREW;
+            if (k > d) {
+                uint32_t passed = k - d - 1u;                     /* steps passed over: folded */
+                in->folded = (uint16_t)(in->folded + passed);
+                in->drawn = (uint16_t)(in->drawn + 1u);
+                in->d = (uint8_t)k;
+                if (passed) __atomic_add_fetch(&ctx->eng_folds, passed, __ATOMIC_SEQ_CST);
+                if (k == T) {
+                    damage_engine_note_done(ctx, i, in);
+                    in->state = DMG_INST_DONE;
+                    r |= DMG_PRESENT_LAST;
+                }
+            }
+        }
+        if (r & DMG_PRESENT_DREW) {
+            ctx->eng_last_step_us = damage_engine_us(ctx, c_all);   /* field 34 */
+            ctx->eng_step_us_seen = 1;
+        }
+        if (r & DMG_PRESENT_LAST) ctx->dmg_panel_stale = 1;
+    }
+    damage_engine_letdown(ctx);                           /* every exit; a settlement frees after IDLE */
+    if (path == DMG_PATH_PRESERVE && (r & DMG_PRESENT_DREW)) {
+        if (!ctx->diag_hide) { cfw_draw_flags(fb, PANEL_W, PANEL_H); ctx->dmg_overlay_in_fb = 1; }
+        uint32_t desc[2] = {(uint32_t)(uintptr_t)fb, PANEL_BYTES};
+        FW_FLUSH(desc);
+    }
+    return r;
+}
+
+/* The owed last-step notifies, from damage_refresh_hook after the refresh (the gate given back, outside the
+ * word, §5.8): `owed` is the mask it read before its pass-through test; slot order. On LEFT the sender
+ * sends nothing (damage_send_package), and the records clear alike. */
+static void damage_engine_send_owed(customCfwContext *ctx, uint32_t owed) {
+    ctx->eng_owed_mask = (uint8_t)(ctx->eng_owed_mask & ~owed);
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++)
+        if (owed & (1u << i)) damage_motion_send(ctx->eng_hook_buf, sizeof ctx->eng_hook_buf, &ctx->eng_owed[i]);
 }

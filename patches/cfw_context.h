@@ -400,3 +400,13 @@ static int  damage_op_motion(uint8_t *state, const uint8_t *src, uint32_t srclen
 static int  damage_motion_keyframe(const uint8_t *src);      /* a live mode 6 closes every instance (A.8) */
 static void damage_motion_refused(customCfwContext *ctx, const uint8_t *src, uint32_t srclen);   /* outcome 2 */
 static void damage_motion_send_ui(customCfwContext *ctx);    /* the ui_task's notifies, after its let-down (A.2) */
+/* damage_motion.c, F2b: the engine's draw in the copy hook (zlib_glue.c display_copy_hook) and the owed
+ * notifies the refresh hook sends (damage_ext.c damage_refresh_hook), Damage FIRMWARE.md §5.2, §5.3, §5.8 */
+#define DMG_PATH_DIRECT   0u     /* a phone frame was just copied into the framebuffer */
+#define DMG_PATH_PRESERVE 1u     /* the framebuffer still holds the last Damage frame (an engine refresh, a stock repaint) */
+#define DMG_PATH_STOCK    2u     /* stock content goes to the panel: no step can be drawn */
+#define DMG_PRESENT_DREW  1u     /* the present drew a step (or, on the direct path, lost the word with one due): its
+                                  * refresh goes whole (a mode-24 hint is ignored) */
+#define DMG_PRESENT_LAST  2u     /* it drew an instance's last step: the next present goes whole (C1-decisions A.12) */
+static uint32_t damage_engine_present(customCfwContext *ctx, uint32_t path);
+static void damage_engine_send_owed(customCfwContext *ctx, uint32_t owed);

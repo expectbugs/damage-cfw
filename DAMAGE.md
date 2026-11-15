@@ -156,6 +156,21 @@ commit.
   record at its creation. Pin **`be849713…`** (32 entries, a 74,520-byte block, 25 Thumb branches, 350 KB
   below the OTA flag; the installed image's sites, none new). The context grows to 6,152 B (the track
   states are 32-bit). `test_damage_ext.py` 143 checks; the frozen vectors differ only in the same two steps.
+- **Build C1, its third piece (F2b, 2026-11-15), not flashed — on `c1`:** the engine's clock (Damage
+  `FIRMWARE.md` §5.2, §5.3, §5.8). The engine thread plans from each drawing instance's t0, P, T and d (a pure
+  function: `max(1, signed due − now)`, one period while a refresh is outstanding or after a failed try or put,
+  for ever with nothing drawing), tries the display gate with a wait of 0 (`FUN_00441C44`; the handle checked
+  non-null first) and queues one type-3 refresh with no direct job; its wait on its own flag is the only timed
+  wait, pacing. `damage_engine_present` runs on the copy hook's three paths: it draws each drawing instance's
+  due step into the framebuffer (direct and preserve paths; folds what was passed over, always draws step T),
+  turns every drawing instance done on the stock path (the tail call and the `fb == 0` copy), clears the
+  outstanding mark on every run and folds when the engine's word is held. A present that draws goes whole; one
+  that draws a last step sets the stale mark for the next. A last step's notify 114 is built into the slot's
+  owed record and sent by `damage_refresh_hook` after the refresh. Telemetry 30–34. The reads it rests on
+  (the stack inside the context, the gate try's result, the RTOS wrappers) are cited by address in
+  `damage_motion.c`. Pin **`40315503…`** (32 entries, a 77,440-byte block, 26 Thumb branches — the gate try
+  added — 347 KB below the OTA flag; the installed image's 25 sites, none new). `test_damage_ext.py` 177
+  checks; the frozen vectors differ only in the same two steps.
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).

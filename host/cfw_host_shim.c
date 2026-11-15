@@ -77,6 +77,25 @@
  *   px X Y W H       answers "px HEX": the shadow's pixels of that rect, one hex digit each, row by row
  *   cachehex OFF LEN answers "cachehex HEX": the texture cache's bytes (empty with no cache)
  *   shadow 0|1       0: the modeled container has no display allocation (the no-shadow refusal, 4); 1: back
+ *   wake             C1 (F2b): one iteration of the engine thread (its plan, the gate try, the queue put, the plan
+ *                    again; the put runs the display task synchronously); answers "wake W", the wait it planned
+ *                    in ticks, -1 for ever (the thread's own wait is not run here)
+ *   plan             answers "plan ACT WAIT PERIOD": the pure plan over the context's slots and outstanding mark
+ *                    at the current tick (WAIT -1 for ever)
+ *   engslot N STATE T0 P T D   plants engine slot N as the thread reads it (nothing else of the slot)
+ *   engout 0|1       plants the outstanding-refresh mark
+ *   gate busy 0|1    1: the gate try FUN_00441C44 answers 0 (not taken), as when another task holds the gate
+ *   gate null 0|1    1: the gate's handle word (0x200746BC, named by the literal at 0x0047390C) reads 0
+ *   qfail 0|1        1: FUN_00474066's put fails (-1) and nothing is queued, as with a full display queue
+ *   engstat          answers "engstat OUTSTANDING FRAMES FOLDS SEQ OWEDMASK STEPUS USSEEN STALE HINT TRIES
+ *                    TRYWAIT": the engine's counters (fields 32/33/34), the stale mark and the latched hint,
+ *                    the gate tries and the last try's wait
+ *   cnt N            answers "cnt N DRAWN FOLDED": slot N's notify fields 6 and 7 as they stand
+ *   fpx X Y W H      answers "fpx HEX": the framebuffer's pixels (what the copy hook and the engine drew)
+ *   ppx X Y W H      answers "ppx HEX": the panel's (what the last refresh sent)
+ *   ctxslot 0|1      0: the context's slot word hidden (peek answers 0, the hook's no-context path); 1: restored
+ *   stalewake        one engine wake on a context the survival check refuses (its record put ahead for the
+ *                    call); answers "stalewake W"
  * Every message the patch code sends answers "send TYPE SID HEX" — from the RIGHT lens
  * only: the stock senders refuse on the left lens (FUN_00475b14 -> FUN_0046f258 -> 8), and
  * so does h_send, so a test sees what the phone would.
@@ -114,6 +133,14 @@ int host_survival(uint32_t rec, uint32_t *out);
 void host_send_toolong(void);
 uint32_t host_motion_inst(uint32_t n, uint32_t *out);
 const uint8_t *host_cache(uint32_t *size);
+uint32_t host_engine_wake(void);
+int host_engine_plan(uint32_t now, uint32_t *out);
+void host_engine_slot(uint32_t n, uint32_t state, uint32_t t0, uint32_t period, uint32_t T, uint32_t d);
+void host_engine_outstanding(uint32_t v);
+void host_engine_stat(uint32_t *out);
+void host_engine_counts(uint32_t n, uint32_t *out);
+void host_ctx_slot(int show);
+uint32_t host_engine_wake_stale(void);
 
 /* ---- fixed regions (addresses from the patch sources) ---- */
 #define CODE_BASE   0x00438000u   /* stock main app load address */
@@ -139,6 +166,7 @@ const uint8_t *host_cache(uint32_t *size);
 static uint32_t lens_side = 1;          /* FW_SIDE(): 1 right, 2 left */
 static int panel_on = 1;                /* the display task's panel-on word (0x004744a8) */
 static int hold_jobs = 0, held_job = 0;
+static int queue_fail = 0;               /* C1 (F2b) `qfail`: FUN_00474066's put fails */
 static int split_jobs = 0, refresh_pending = 0;   /* the copy and the refresh of one job, apart */
 static uint32_t pending_refresh[6];
 static uint32_t held_args[6];
@@ -227,6 +255,7 @@ static int h_panel_partial_a6ng(uint32_t a, uint32_t b, uint32_t c, uint32_t d, 
 static int h_display_queue(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t w, uint32_t hh) {
     /* the display task: FUN_00473c44 type 3 runs the copy hook, gives the gate, then
      * (panel on) calls the refresh — through damage_refresh_hook since the F1.3 site */
+    if (queue_fail) return -1;            /* C1 (F2b): a full display queue (FUN_00474066 returns -1) */
     if (hold_jobs || refresh_pending) {   /* the task is busy: this job waits its turn */
         held_job = 1;
         held_args[0] = a; held_args[1] = b; held_args[2] = c; held_args[3] = d; held_args[4] = w; held_args[5] = hh;
@@ -303,6 +332,23 @@ static uint32_t h_thread_new(void *fn, void *arg, const uint32_t *attr) {
     return (os_null & 2u) ? 0u : 0x0E000002u;
 }
 static uint32_t h_flags_set(uint32_t id, uint32_t f) { (void)id; os_flags_set++; return f; }
+/* C1 (F2b): the gate try FUN_00441C44 (xQueueSemaphoreTake: 1 taken, 0 not) and FUN_00474066's put failing.
+ * A take is counted with the worker's takes, so a vector's gate stays balanced (the put's job gives it back,
+ * a failed put's FUN_0047386A gives it too). */
+#define GATE_LITERAL 0x0047390Cu
+#define GATE_WORD    0x200746BCu
+#define GATE_HANDLE  0x0E000003u
+static int gate_busy;
+static unsigned gate_tries;
+static uint32_t gate_try_wait = 0xFFFFFFFFu;
+static uint32_t h_gate_try(uint32_t h, uint32_t ticks) {
+    gate_tries++;
+    gate_try_wait = ticks;
+    if (h == 0) { fprintf(stderr, "cfw_host: the gate try was called with a null handle\n"); exit(3); }
+    if (gate_busy) return 0;
+    gate_takes++;
+    return 1;
+}
 static uint32_t h_flags_wait(uint32_t id, uint32_t f, uint32_t o, uint32_t t) {
     (void)id; (void)f; (void)o; (void)t;
     fprintf(stderr, "cfw_host: the engine thread's wait was called; the thread does not run on the host\n");
@@ -327,6 +373,7 @@ static const struct jump jumps[] = {
     {0x0058f69bu, h_mic_sel}, {0x0058f74bu, h_void}, {0x0058f7b1u, h_mic_sel}, {0x0058f807u, h_void},
     {0x0057ab79u, h_pcm_register}, {0x0057acd1u, h_pcm_unregister}, {0x00591bfdu, h_algo}, {0x00475d79u, h_audio_notify},
     {0x004490e3u, h_thread_new}, {0x00449591u, h_flags_new}, {0x004495e5u, h_flags_set}, {0x0044969du, h_flags_wait},
+    {0x00441c45u, h_gate_try},
 };
 
 static void install(void) {
@@ -352,6 +399,8 @@ static void install(void) {
     *(uint32_t *)(uintptr_t)FW_DISPLAY_FB_PTR = HOST_FB;
     *(uint8_t **)(uintptr_t)0x200744d0u = (uint8_t *)(uintptr_t)0x20000100u;   /* UI_CTX: any non-null */
     *(uint8_t *)(uintptr_t)0x2034dc30u = 4;                                    /* EVT_SRC: the ring */
+    *(uint32_t *)(uintptr_t)GATE_LITERAL = GATE_WORD;                          /* the gate's literal (C1 F2b) */
+    *(uint32_t *)(uintptr_t)GATE_WORD = GATE_HANDLE;                           /* and its handle, created */
     /* the modeled image container (zlib_glue.c: state+0x8 A, +0xc B, +0x18 CompressMode,
      * +0x20 length, +0x40/+0x42 carrier size, +0x44 capacity) */
     uint32_t a = BUF_A, b = BUF_B, cap = CARRIER_BYTES;
@@ -478,6 +527,48 @@ int main(void) {
                    d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19]);
         } else if (!strncmp(line, "heap", 4)) {
             printf("heap %u\n", heap_frees);
+        } else if (!strncmp(line, "stalewake", 9)) {
+            printf("stalewake %d\n", (int32_t)host_engine_wake_stale());
+        } else if (!strncmp(line, "ctxslot ", 8)) {
+            host_ctx_slot(line[8] != '0');
+        } else if (!strncmp(line, "wake", 4)) {
+            printf("wake %d\n", (int32_t)host_engine_wake());
+        } else if (!strncmp(line, "plan", 4)) {
+            uint32_t o[3] = {0};
+            if (!host_engine_plan(*(volatile uint32_t *)(uintptr_t)FW_MS_TICK_ADDR, o)) { printf("error plan no context\n"); continue; }
+            printf("plan %u %d %u\n", o[0], (int32_t)o[1], o[2]);
+        } else if (!strncmp(line, "engslot ", 8)) {
+            unsigned v[6];
+            if (sscanf(line + 8, "%u %u %u %u %u %u", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != 6) { printf("error engslot\n"); continue; }
+            host_engine_slot(v[0], v[1], v[2], v[3], v[4], v[5]);
+        } else if (!strncmp(line, "engout ", 7)) {
+            host_engine_outstanding(line[7] != '0');
+        } else if (!strncmp(line, "gate busy ", 10)) {
+            gate_busy = line[10] != '0';
+        } else if (!strncmp(line, "gate null ", 10)) {
+            *(uint32_t *)(uintptr_t)GATE_WORD = line[10] != '0' ? 0u : GATE_HANDLE;
+        } else if (!strncmp(line, "qfail ", 6)) {
+            queue_fail = line[6] != '0';
+        } else if (!strncmp(line, "engstat", 7)) {
+            uint32_t e[9] = {0};
+            host_engine_stat(e);
+            printf("engstat %u %u %u %u %u %u %u %u %u %u %d\n", e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8],
+                   gate_tries, (int32_t)gate_try_wait);
+        } else if (!strncmp(line, "cnt ", 4)) {
+            uint32_t c[2] = {0}, slot = (uint32_t)strtoul(line + 4, 0, 10);
+            host_engine_counts(slot, c);
+            printf("cnt %u %u %u\n", slot, c[0], c[1]);
+        } else if (!strncmp(line, "fpx ", 4) || !strncmp(line, "ppx ", 4)) {
+            unsigned x0, y0, w, hh;
+            uint32_t base = line[0] == 'f' ? HOST_FB : HOST_PANEL;
+            if (sscanf(line + 4, "%u %u %u %u", &x0, &y0, &w, &hh) != 4 || x0 + w > 640u || y0 + hh > 480u) { printf("error %cpx\n", line[0]); continue; }
+            printf("%cpx ", line[0]);
+            for (unsigned y = y0; y < y0 + hh; y++)
+                for (unsigned x = x0; x < x0 + w; x++) {
+                    uint8_t b = ((uint8_t *)(uintptr_t)base)[y * 320u + (x >> 1)];
+                    printf("%x", (x & 1u) ? (b & 15u) : (b >> 4));
+                }
+            printf("\n");
         } else if (!strncmp(line, "engnull ", 8)) {
             os_null = (unsigned)strtoul(line + 8, 0, 10);
         } else if (!strncmp(line, "engos", 5)) {

@@ -41,6 +41,14 @@ flashed or sent to a device. It is display-rendering test tooling.
   close-on-meet, RETARGET. The engine's RTOS entry points are modeled: creation answers a handle, or a null
   one under `engnull N`; `engos` reports the calls and the thread's attribute block; the thread never runs
   here (its wait is an error). `shadow 0` takes the container's display allocation away (reason 4).
+- C1 F2b: the engine's clock — the plan as a pure function (`plan` over slots planted with `engslot` and `engout`),
+  one iteration of the engine thread (`wake`: the plan, the gate try, the queue put, the plan again; the thread's
+  own wait never runs here), the gate try `FUN_00441C44` modeled with `gate busy` and `gate null` (the handle word
+  `0x200746BC`, named by the literal at `0x0047390C`, is planted at start), a failing put (`qfail`), the copy hook's
+  draw on its three paths (`fpx` / `ppx` read the framebuffer and the panel), the owed notifies the refresh hook
+  sends, telemetry 30–34, `engstat` / `cnt` for the counters, `ctxslot` (the no-context path) and `stalewake` (a
+  thread whose context the survival check refuses). A successful try counts as a gate take, so a vector's gate
+  stays balanced.
 - `run_self_test.py` runs the drawing vectors through the self-test path (mode 16) and checks that every
   step's scratch CRC and return code equal the normal path's expectations, on both lenses, with the live
   shadow untouched and nothing presented.

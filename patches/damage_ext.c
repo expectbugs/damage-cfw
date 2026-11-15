@@ -471,6 +471,23 @@ static void damage_send_telemetry(customCfwContext *ctx, unsigned request_id, in
     if (free13 != TLSF_FREE_INVALID) n += damage_put_varint_field(body + n, 27, big13 >> 10);
     if (free20 != TLSF_FREE_INVALID) n += damage_put_varint_field(body + n, 28, big20 >> 10);
     if (free27 != TLSF_FREE_INVALID) n += damage_put_varint_field(body + n, 29, big27 >> 10);
+    /* C1, the engine (FIRMWARE.md §5.8, C1-decisions A.11): 30 the open slots (bits 0-3), the drawing ones
+     * (4-7) and the thread made (8), each state read once; 31 the last notify-114 sequence; 32 the thread's
+     * successful puts; 33 the steps folded (passed over at a drawing present, a failed gate try or put, a
+     * lost claim); 34 the last drawing present's step µs, sent once a step was drawn this boot. Read without
+     * the word: counters, not a record (a step between two fields shows in the next reply). */
+    uint32_t slots = 0;
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
+        uint8_t st = ctx->eng_inst[i].state;
+        if (st != DMG_INST_EMPTY) slots |= 1u << i;
+        if (st == DMG_INST_DRAWING) slots |= 1u << (4u + i);
+    }
+    if (ctx->eng_thread) slots |= 1u << 8;
+    n += damage_put_varint_field(body + n, 30, slots);
+    n += damage_put_varint_field(body + n, 31, ctx->eng_seq);
+    n += damage_put_varint_field(body + n, 32, ctx->eng_frames);
+    n += damage_put_varint_field(body + n, 33, ctx->eng_folds);
+    if (ctx->eng_step_us_seen) n += damage_put_varint_field(body + n, 34, ctx->eng_last_step_us);
     damage_send_package(ctx->dmg_reply_buf, sizeof(ctx->dmg_reply_buf), DMG_TELEMETRY_FIELD, body, n);
 }
 
@@ -535,7 +552,17 @@ static void damage_send_presented(customCfwContext *ctx) {
  * (the copy hook already did, for this same frame). */
 int damage_refresh_hook(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f) {
     customCfwContext *ctx = peekCustomCfwContext();
-    if (ctx == 0 || !ctx->dmg_direct_presented) return FW_PANEL_REFRESH(a, b, c, d, e, f);
+    /* C1 (damage_motion.c, FIRMWARE.md §5.8): the engine's owed last-step notifies are read before the
+     * pass-through test — an engine refresh is not a Damage frame's transfer — and sent after the refresh,
+     * the gate given back and outside the engine word. The refresh runs only with the panel on, so a last
+     * step drawn with the panel off is sent at the next one. Both hooks run on the display task. */
+    uint32_t owed = ctx ? ctx->eng_owed_mask : 0u;
+    if (ctx == 0 || !ctx->dmg_direct_presented) {
+        if (owed == 0u) return FW_PANEL_REFRESH(a, b, c, d, e, f);
+        int rp = FW_PANEL_REFRESH(a, b, c, d, e, f);
+        damage_engine_send_owed(ctx, owed);
+        return rp;
+    }
     ctx->dmg_direct_presented = 0;
     /* Mode 24 (F1.7): the hint the copy hook latched for this frame sends rows y0..y1 through
      * the JBD4010's per-row partial entry; any other panel, or no hint, the full refresh. The
@@ -563,6 +590,7 @@ int damage_refresh_hook(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t
     ctx->dmg_last_path = partial ? 1u : 0u;
     ctx->dmg_frame_gen++;
     if (ctx->dmg_flags & DMG_FLAG_PRESENTED) damage_send_presented(ctx);
+    if (owed) damage_engine_send_owed(ctx, owed);   /* C1: after the presented notify, as above */
     return r;
 }
 

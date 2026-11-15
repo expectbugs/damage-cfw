@@ -142,3 +142,77 @@ const uint8_t *host_cache(uint32_t *size) {
     *size = damage_cache_size(ctx);
     return ctx->texture_cache;
 }
+
+/* ---- C1 F2b: the engine's clock (Damage FIRMWARE.md §5.2, §5.3, §5.8) ---------------------------------- */
+
+/* One iteration of the engine thread (its wait is not run: the shim prints the planned wait instead).
+ * Returns the wait in ticks (0xFFFFFFFF for ever); 0xFFFFFFFE with no context. */
+uint32_t host_engine_wake(void) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    return ctx ? damage_engine_wake(ctx) : 0xFFFFFFFEu;
+}
+
+/* The plan, a pure function, over the context's slots and outstanding mark at `now`: out = act, wait,
+ * period. Returns 0 with no context. */
+int host_engine_plan(uint32_t now, uint32_t *out) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (!ctx) return 0;
+    damage_plan_in in;
+    damage_plan_out o;
+    damage_engine_snapshot(ctx, &in);
+    damage_engine_plan(&in, now, &o);
+    out[0] = o.act; out[1] = o.wait; out[2] = o.period;
+    return 1;
+}
+
+/* A slot planted as the thread reads it (state, t0, P, T, d), for the plan's table; nothing else of the
+ * slot is written. */
+void host_engine_slot(uint32_t n, uint32_t state, uint32_t t0, uint32_t period, uint32_t T, uint32_t d) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (!ctx || n >= DMG_ENG_SLOTS) return;
+    damage_instance *in = &ctx->eng_inst[n];
+    in->state = (uint8_t)state; in->t0 = t0; in->period = (uint8_t)period; in->T = (uint8_t)T; in->d = (uint8_t)d;
+}
+
+void host_engine_outstanding(uint32_t v) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (ctx) ctx->eng_outstanding = (uint8_t)v;
+}
+
+/* out: the outstanding mark, field 32, field 33, the notify sequence, the owed mask, field 34 and whether
+ * it is sent, the stale mark, the hint latched for the next refresh. */
+void host_engine_stat(uint32_t *out) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (!ctx) return;
+    out[0] = ctx->eng_outstanding; out[1] = ctx->eng_frames; out[2] = ctx->eng_folds; out[3] = ctx->eng_seq;
+    out[4] = ctx->eng_owed_mask; out[5] = ctx->eng_last_step_us; out[6] = ctx->eng_step_us_seen;
+    out[7] = ctx->dmg_panel_stale; out[8] = ctx->dmg_hint_r_on;
+}
+
+/* Instance n's drawn and folded steps (notify fields 6 and 7), for `inst` tests of a step's count. */
+void host_engine_counts(uint32_t n, uint32_t *out) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (!ctx || n >= DMG_ENG_SLOTS) return;
+    out[0] = ctx->eng_inst[n].drawn; out[1] = ctx->eng_inst[n].folded;
+}
+
+/* The slot word hidden (0) and restored (1): with it hidden peek answers 0, as with no context at all, so a
+ * stock refresh takes the hook's no-context path; the context's own bytes stay as they were. */
+static customCfwContext *host_hidden_ctx;
+void host_ctx_slot(int show) {
+    customCfwContext **slot = (customCfwContext **)CFW_CTX_SLOT;
+    if (!show) { if (*slot) { host_hidden_ctx = *slot; *slot = 0; } }
+    else if (host_hidden_ctx) { *slot = host_hidden_ctx; host_hidden_ctx = 0; }
+}
+
+/* One wake of the thread whose context the survival check now refuses (its record planted ahead of the
+ * tick for the call, then put back): the thread a later boot's context replaced. */
+uint32_t host_engine_wake_stale(void) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (!ctx) return 0xFFFFFFFEu;
+    uint32_t rec = ctx->dmg_alive_tick;
+    ctx->dmg_alive_tick = FW_MS_TICK + 1000u;
+    uint32_t w = damage_engine_wake(ctx);
+    ctx->dmg_alive_tick = rec;
+    return w;
+}
