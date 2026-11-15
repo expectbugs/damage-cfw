@@ -44,6 +44,9 @@ static __attribute__((noinline)) customCfwContext *cfw_context_create(void) {
     if (ctx) {
         bzero((uint8_t *)ctx, sizeof(customCfwContext));
         ctx->magic = CFW_CTX_MAGIC;
+        ctx->dmg_alive_tick = FW_MS_TICK;   /* this boot's record from the start: with 0 a context made at an
+                                             * uptime of 2^31 ticks or more read as ahead at the next peek, and
+                                             * every get made another (C1 F2a, the correction of F1's create) */
         ctx->diag_hide = 1;    /* overlay off by default; mode 7 sub 2 turns it on */
         for (uint32_t i = 0; i < CFW_FID_RING; i++) ctx->recent_fids[i] = 0xffff;  /* sentinel */
     }
@@ -53,7 +56,7 @@ static __attribute__((noinline)) customCfwContext *cfw_context_create(void) {
 
 /* A live context gets this boot's record (§5.9); a refused one is left as it is — a new context is
  * created and the slot word repointed, and nothing is written into the old block, nor is it freed
- * (it may be stock's by now). A new context's record is 0 until the next get. */
+ * (it may be stock's by now). A new context gets its record at its creation (cfw_context_create). */
 static customCfwContext *getCustomCfwContext(void) {
     customCfwContext *ctx = peekCustomCfwContext();
     if (ctx == 0) return cfw_context_create();
