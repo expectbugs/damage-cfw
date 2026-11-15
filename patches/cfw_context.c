@@ -1,14 +1,32 @@
 #include "cfw_context.h"
 
-/* Return the singleton only if it already exists and passes the slot/magic checks.
+/* Is the slot's pointer a context of THIS boot? The range and the magic as before, then the
+ * context-survival check (Damage FIRMWARE.md §5.9, C1): getCustomCfwContext records the OS tick in
+ * the context, and a context whose record is ahead of the tick was written by a boot that has since
+ * restarted (the tick restarts at 0; the reserved slot word and the old block keep their bytes). Such
+ * a context is refused: it would hand the engine a thread handle, a cache and flags from the last
+ * boot. The record is read BEFORE the tick (both volatile, so the order holds), so a later record
+ * written by another task in between cannot make a live context look stale. Reads only: peek runs
+ * from boot on every stock refresh (the copy hook), and after a restart the old block may already
+ * belong to stock's allocator. The miss, as §5.9 states it: a context survives when the new boot's
+ * first check comes later than the previous boot's last record (a short previous boot). A live
+ * context whose last get is 2^31 ticks (~24 days) back would also read as ahead. Shared by peek and
+ * by settings_ext.c's faceclaw_context_if_valid, its twin. */
+static inline int cfw_context_live(const customCfwContext *ctx) {
+    if (((uintptr_t)ctx & 3) != 0 || (uintptr_t)ctx - 0x20000000u >= 0x00800000u ||
+        ctx->magic != CFW_CTX_MAGIC)
+        return 0;
+    uint32_t rec = ctx->dmg_alive_tick;          /* the record first ... */
+    uint32_t now = FW_MS_TICK;                   /* ... then the tick */
+    return (int32_t)(rec - now) <= 0;
+}
+
+/* Return the singleton only if it already exists and passes the slot/magic and survival checks.
  * Ordinary stock refreshes pass through display_copy_hook, so that hook must never
- * allocate CFW state. */
+ * allocate CFW state, and never writes it here. */
 static customCfwContext *peekCustomCfwContext(void) {
     customCfwContext *ctx = *(customCfwContext **)CFW_CTX_SLOT;
-    if (((uintptr_t)ctx & 3) == 0 && (uintptr_t)ctx - 0x20000000u < 0x00800000u &&
-        ctx->magic == CFW_CTX_MAGIC)
-        return ctx;
-    return 0;
+    return cfw_context_live(ctx) ? ctx : 0;
 }
 
 /* Fetch (or lazily create) the CFW singleton context. Its pointer lives in the
@@ -33,7 +51,12 @@ static __attribute__((noinline)) customCfwContext *cfw_context_create(void) {
     return ctx;
 }
 
+/* A live context gets this boot's record (§5.9); a refused one is left as it is — a new context is
+ * created and the slot word repointed, and nothing is written into the old block, nor is it freed
+ * (it may be stock's by now). A new context's record is 0 until the next get. */
 static customCfwContext *getCustomCfwContext(void) {
     customCfwContext *ctx = peekCustomCfwContext();
-    return ctx ? ctx : cfw_context_create();
+    if (ctx == 0) return cfw_context_create();
+    ctx->dmg_alive_tick = FW_MS_TICK;
+    return ctx;
 }

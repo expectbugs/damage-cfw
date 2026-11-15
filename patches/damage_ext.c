@@ -27,9 +27,9 @@
  *   modes 17-24 (image lane) the drawing contract v2 (damage_draw.c), behind flag bit 2 DRAW2
  *   op 5 CACHE_SIZE          the session's texture-cache size in KiB, set before the first
  *                            write: status 3 with no lease, 4 once the cache is allocated,
- *                            5 outside 64..160 KiB (modes 12/13/14 bound their records by the
- *                            first 64 KiB, so a smaller cache would put those bounds past its
- *                            end); field 18 reports the size the allocation took
+ *                            5 outside 64..256 KiB (C1; 64..160 before it — modes 12/13/14 bound
+ *                            their records by the first 64 KiB, so a smaller cache would put those
+ *                            bounds past its end); field 18 reports the size the allocation took
  *
  * Phase 2 (contract 2, Damage FIRMWARE.md §4): a FLAGS_SET with no lease held is refused with
  * status 3 (Adam's ruling, 2026-09-15); every image-lane refusal records its mode byte, a
@@ -120,6 +120,19 @@
  * Both lenses run every step; only RIGHT can report. Mode 23 inside a step takes the self-test's
  * save-under slots (damage_draw.c picks the set by the active mark; nothing is swapped), so a
  * release point on another task frees the live set at once and defers only the self-test's.
+ *
+ * ---- C1 (Damage FIRMWARE.md §5): the riders, and the engine's bits ----------------------------
+ * DamageCaps features bit 7 ENGINE (mode 26, notify 114, telemetry 30-34) and bit 8 the riders (op 5
+ * to 256 KiB, telemetry 27-29, mode 25, the cache pointer by exchange, the context-survival check);
+ * bit 9 (the link item of §5.9) is not in this build. Flag bit 3 ENGINE is implemented and clears
+ * at every release point with the rest (bit 5 ZWRITE comes with mode 25). Fields 27/28/29: the largest free
+ * block of arenas 13/20/27 in KiB, from the same walk as 7-9 (malloc.c tlsf_arena_walk), omitted when
+ * an arena does not validate. Every release point now also goes through the engine's
+ * (damage_motion.c): every instance ends, and the cache, when it goes, is withdrawn by one exchange
+ * inside that point's masked section or by the holder of the engine's busy word. The reply buffers
+ * hold the record's worst case (cfw_context.h DMG_TELEMETRY_BODY_MAX, checked below at compile
+ * time); a package that still does not fit is not sent and sets field 11 bit 5, sticky until mode 7
+ * sub 0 clears the diagnostics.
  */
 
 #define DMG_CAPS_FIELD        110u
@@ -133,13 +146,18 @@
 #define DMG_FEATURE_SELFTEST  (1u << 4)
 #define DMG_FEATURE_DRAW2     (1u << 5)      /* modes 17-24, op 5, fields 23-26 (damage_draw.c) */
 #define DMG_FEATURE_LINK      (1u << 6)      /* the three link edits (patch_compress.py): LE 2M, 7.5 ms, no slow set */
+#define DMG_FEATURE_ENGINE    (1u << 7)      /* C1: mode 26, notify 114, telemetry 30-34 (FIRMWARE.md §5.8) */
+#define DMG_FEATURE_RIDERS    (1u << 8)      /* C1: op 5 to 256 KiB, fields 27-29, mode 25, the survival check (§5.9) */
 #define DMG_FEATURES (DMG_FEATURE_TELEMETRY | DMG_FEATURE_FLAGS | DMG_FEATURE_PRESENTED | \
-                      DMG_FEATURE_CACHEKEEP | DMG_FEATURE_SELFTEST | DMG_FEATURE_DRAW2 | DMG_FEATURE_LINK)
+                      DMG_FEATURE_CACHEKEEP | DMG_FEATURE_SELFTEST | DMG_FEATURE_DRAW2 | DMG_FEATURE_LINK | \
+                      DMG_FEATURE_ENGINE | DMG_FEATURE_RIDERS)
 #define DMG_FLAG_PRESENTED    (1u << 0)
 #define DMG_FLAG_CACHE_KEEP   (1u << 1)
 #define DMG_FLAG_DRAW2        (1u << 2)      /* the v2 drawing ops answer */
+#define DMG_FLAG_ENGINE       (1u << 3)      /* C1: mode 26 answers (needs DRAW2 too, §5.8) */
 #define DMG_FLAG_PROBE        (1u << 15)
-#define DMG_FLAGS_IMPLEMENTED (DMG_FLAG_PRESENTED | DMG_FLAG_CACHE_KEEP | DMG_FLAG_DRAW2 | DMG_FLAG_PROBE)
+#define DMG_FLAGS_IMPLEMENTED (DMG_FLAG_PRESENTED | DMG_FLAG_CACHE_KEEP | DMG_FLAG_DRAW2 | DMG_FLAG_ENGINE | \
+                               DMG_FLAG_PROBE)
 #define DMG_OP_TELEMETRY      1u
 #define DMG_OP_FLAGS_SET      2u
 #define DMG_OP_FLAGS_CLEAR    3u
@@ -150,8 +168,8 @@
 #define DMG_STATUS_UNSUPPORTED 2u
 #define DMG_STATUS_NO_LEASE   3u
 #define DMG_STATUS_ALLOCATED  4u             /* CACHE_SIZE while the cache is up: the size stands */
-#define DMG_STATUS_BUDGET     5u             /* CACHE_SIZE outside 64..160 KiB */
-#define DMG_CACHE_BUDGET_KIB  160u           /* budget A (Damage FIRMWARE.md §4) */
+#define DMG_STATUS_BUDGET     5u             /* CACHE_SIZE outside 64..256 KiB */
+#define DMG_CACHE_BUDGET_KIB  256u           /* a bit-8 build (Damage FIRMWARE.md §5.9; budget A's 160 before C1) */
 #define DMG_CACHE_MIN_KIB     64u            /* modes 12/13/14 bound their records by the first 64 KiB */
 #define DMG_ST_BEGIN          0u
 #define DMG_ST_STEP           1u
@@ -277,14 +295,16 @@ void damage_lease_ended(customCfwContext *ctx) {
          * survive the FB_RELEASE (2026-09-14, second review). The slots, the size asked for
          * and the panel mark go here too: this is a release point like any other, and leaving
          * it out made the partial-refresh rule depend on three coincidences holding rather
-         * than on the rule itself (2026-09-16 review). */
+         * than on the rule itself (2026-09-16 review). So do the engine's instances (C1),
+         * with the cache kept: the latch already decided it. */
+        damage_engine_release_point(ctx, 0);
         damage_live_slots_release(ctx);
         ctx->dmg_flags = 0;
         return;
     }
     ctx->dmg_lease_settled = 1;
     ctx->dmg_cache_keep_latched = (ctx->dmg_flags & DMG_FLAG_CACHE_KEEP) ? 1u : 0u;
-    if (!ctx->dmg_cache_keep_latched) cfw_texture_cache_release(ctx);
+    damage_engine_release_point(ctx, !ctx->dmg_cache_keep_latched);   /* instances end; the cache unless kept */
     damage_live_slots_release(ctx);                 /* save-under: freed at every release point */
     ctx->dmg_flags = 0;
 }
@@ -296,16 +316,18 @@ void damage_lease_fresh_acquire(customCfwContext *ctx) {
     if (ctx == 0) return;
     if (!ctx->dmg_lease_settled) damage_lease_ended(ctx);   /* an unsettled lapse */
     damage_self_test_release(ctx);
-    if (!ctx->dmg_cache_keep_latched) cfw_texture_cache_release(ctx);
+    damage_engine_release_point(ctx, !ctx->dmg_cache_keep_latched);   /* instances end; the cache unless carried over */
     damage_live_slots_release(ctx);
     ctx->dmg_cache_keep_latched = 0;
     ctx->dmg_lease_settled = 0;
     ctx->dmg_flags = 0;
 }
 
-/* Mode 11: the session hands the display back to stock. Nothing Damage owns survives. */
+/* Mode 11: the session hands the display back to stock. Nothing Damage owns survives: a release
+ * point (C1-decisions A.7) — every instance ends with no notify, and the cache goes. */
 void damage_session_cleanup(customCfwContext *ctx) {
     if (ctx == 0) return;
+    damage_engine_release_point(ctx, 1);
     damage_self_test_release(ctx);
     damage_live_slots_release(ctx);
     ctx->dmg_cache_keep_latched = 0;
@@ -338,12 +360,20 @@ static void damage_send_package(unsigned char *buf, unsigned capacity, unsigned 
     buf[m++] = 0x08; buf[m++] = 0x03;
     buf[m++] = 0x10; buf[m++] = 0x00;
     m = pb_append_bytes_field(buf, m, capacity, field, body, n);
-    if (m == 4u) return;                         /* did not fit: nothing half-built is sent */
+    if (m == 4u) {                               /* did not fit: nothing half-built is sent, and the */
+        customCfwContext *ctx = peekCustomCfwContext();   /* next reply says so (field 11 bit 5, C1) */
+        if (ctx) ctx->dmg_reply_dropped = 1;
+        return;
+    }
     ((send_fn)FW_SEND)(1, 9, buf, m);
 }
 
+/* Both buffers hold the record's worst case (C1-decisions A.19; cfw_context.h). */
+_Static_assert(sizeof(((customCfwContext *)0)->dmg_reply_buf) >= DMG_TELEMETRY_BODY_MAX + DMG_PACKAGE_OVERHEAD,
+               "the telemetry reply buffer must hold the record's worst case");
+
 static void damage_send_telemetry(customCfwContext *ctx, unsigned request_id, int with_cache_crc) {
-    unsigned char body[176];          /* 25 fields, worst case 161 B if every value were 5 bytes */
+    unsigned char body[DMG_TELEMETRY_BODY_MAX];   /* every field at its largest (cfw_context.h) */
     unsigned n = 0;
     int leased = cfw_fb_lease_active();          /* notices a lapse first: flags then read 0 */
     uint32_t tick = FW_MS_TICK;
@@ -368,10 +398,12 @@ static void damage_send_telemetry(customCfwContext *ctx, unsigned request_id, in
     n += damage_put_varint_field(body + n, 4, ctx->dmg_status);
     n += damage_put_varint_field(body + n, 5, ctx->last_worker_us);
     n += damage_put_varint_field(body + n, 6, ctx->last_present_us);
-    uint32_t free13 = heap_object_free(0x20000354u, 0x2013be70u, 0x000cd000u);
+    /* one walk per arena gives both the free bytes (7-9) and the largest free block (27-29, C1) */
+    uint32_t big13 = 0, big20 = 0, big27 = 0;
+    uint32_t free13 = heap_object_walk(0x20000354u, 0x2013be70u, 0x000cd000u, &big13);
     uint32_t free20 = *(volatile uint32_t *)0x20074abcu == 0x20208e70u
-                          ? tlsf_arena_free(0x20208e70u, 0x00070800u) : TLSF_FREE_INVALID;
-    uint32_t free27 = heap_object_free(0x20000338u, 0x20279670u, 0x0002cc00u);
+                          ? tlsf_arena_walk(0x20208e70u, 0x00070800u, &big20) : TLSF_FREE_INVALID;
+    uint32_t free27 = heap_object_walk(0x20000338u, 0x20279670u, 0x0002cc00u, &big27);
     if (free13 != TLSF_FREE_INVALID) n += damage_put_varint_field(body + n, 7, free13 >> 10);
     if (free20 != TLSF_FREE_INVALID) n += damage_put_varint_field(body + n, 8, free20 >> 10);
     if (free27 != TLSF_FREE_INVALID) n += damage_put_varint_field(body + n, 9, free27 >> 10);
@@ -379,7 +411,7 @@ static void damage_send_telemetry(customCfwContext *ctx, unsigned request_id, in
     if (panel) n += damage_put_varint_field(body + n, 10, panel);
     unsigned diag = (unsigned)(ctx->f_reorder ? 1u : 0u) | (ctx->f_skip ? 2u : 0u) |
                     (ctx->f_dup ? 4u : 0u) | (ctx->f_snap_of ? 8u : 0u) |
-                    ((cfw_alloc_diag() & 1u) ? 16u : 0u);
+                    ((cfw_alloc_diag() & 1u) ? 16u : 0u) | (ctx->dmg_reply_dropped ? 32u : 0u);
     n += damage_put_varint_field(body + n, 11, diag);
     /* the deadline can pass between the lease check and the tick read, and an unsigned subtract
      * would then report ~4.29e9 ticks left (2026-09-15, the third review) */
@@ -435,6 +467,9 @@ static void damage_send_telemetry(customCfwContext *ctx, unsigned request_id, in
         break;
     }
     n += damage_put_varint_field(body + n, 26, last_path);
+    if (free13 != TLSF_FREE_INVALID) n += damage_put_varint_field(body + n, 27, big13 >> 10);
+    if (free20 != TLSF_FREE_INVALID) n += damage_put_varint_field(body + n, 28, big20 >> 10);
+    if (free27 != TLSF_FREE_INVALID) n += damage_put_varint_field(body + n, 29, big27 >> 10);
     damage_send_package(ctx->dmg_reply_buf, sizeof(ctx->dmg_reply_buf), DMG_TELEMETRY_FIELD, body, n);
 }
 
@@ -602,10 +637,8 @@ int damage_self_test(const uint8_t *src, uint32_t srclen) {
     uint32_t msglen = srclen - 2u;
     unsigned mode = msg[0] & 0x7fu;
     /* what a step may carry: the shadow messages and the v2 ops that draw or set batch context;
-     * a cache write (12, 19) and every non-drawing mode are refused */
-    int drawing = mode == 3u || mode == 6u || mode == 8u || mode == 9u ||
-                  mode == 13u || mode == 14u || mode == 15u ||
-                  (mode >= 17u && mode <= 24u && mode != 19u);
+     * a cache write (12, 19, 25), a motion program (26) and every non-drawing mode are refused */
+    int drawing = damage_step_mode_ok(mode) || mode == 8u;   /* zlib_glue.c: the batch's list without 26 */
     int rc = -1;
     if (!drawing) damage_refuse(msg, DMG_REF_MODE);
     if (drawing) {

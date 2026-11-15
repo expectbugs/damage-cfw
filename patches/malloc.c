@@ -43,13 +43,17 @@ __attribute__((noinline)) static void cfw_heap13_free(void *ptr) {
 }
 
 
-static uint32_t tlsf_arena_free(uint32_t arena, uint32_t arena_size) {
+/* The bounded, validated walk of one arena's physical block chain (malloc.h): returns the free
+ * bytes and, when `largest` is given, the largest free block's payload in the same pass (Damage
+ * FIRMWARE.md §5.9, telemetry fields 27-29: a texture cache must be one block). TLSF_FREE_INVALID
+ * when the chain does not validate; `largest` is then left as it was. */
+static uint32_t tlsf_arena_walk(uint32_t arena, uint32_t arena_size, uint32_t *largest) {
     uint32_t arena_end = arena + arena_size;
     if ((arena & 3u) || arena_end < arena || arena_size < TLSF_CONTROL_BYTES + 8u)
         return TLSF_FREE_INVALID;
 
     uint32_t size_word = arena + TLSF_CONTROL_BYTES;
-    uint32_t free_bytes = 0;
+    uint32_t free_bytes = 0, big = 0;
     uint32_t max_blocks = (arena_size - TLSF_CONTROL_BYTES - 4u) / 16u + 1u;
     for (uint32_t n = 0; n < max_blocks; n++) {
         if ((size_word & 3u) || size_word > arena_end - 4u)
@@ -57,25 +61,40 @@ static uint32_t tlsf_arena_free(uint32_t arena, uint32_t arena_size) {
 
         uint32_t size_flags = *(volatile uint32_t *)(uintptr_t)size_word;
         uint32_t block_size = size_flags & ~3u;
-        if (block_size == 0)
-            return size_word == arena_end - 4u ? free_bytes : TLSF_FREE_INVALID;
+        if (block_size == 0) {
+            if (size_word != arena_end - 4u) return TLSF_FREE_INVALID;
+            if (largest) *largest = big;
+            return free_bytes;
+        }
         if (size_word > arena_end - 8u || block_size < TLSF_BLOCK_MIN ||
             block_size > arena_end - size_word - 8u)
             return TLSF_FREE_INVALID;
 
-        if (size_flags & 1u) free_bytes += block_size;
+        if (size_flags & 1u) {
+            free_bytes += block_size;
+            if (block_size > big) big = block_size;
+        }
         size_word += block_size + 4u;
     }
     return TLSF_FREE_INVALID;
 }
 
+static uint32_t tlsf_arena_free(uint32_t arena, uint32_t arena_size) {
+    return tlsf_arena_walk(arena, arena_size, 0);
+}
+
 /* Generic heap descriptors made by FUN_0048413c contain their TLSF pointer at
  * +4, arena size at +0x10, and arena base at +0x14. Check all three before
  * trusting the pool. The policy byte at +0x18 belongs to the higher selector. */
-static uint32_t heap_object_free(uint32_t descriptor, uint32_t arena,
-                                 uint32_t arena_size) {
+static uint32_t heap_object_walk(uint32_t descriptor, uint32_t arena,
+                                 uint32_t arena_size, uint32_t *largest) {
     volatile uint32_t *heap = (volatile uint32_t *)(uintptr_t)descriptor;
     if (heap[1] != arena || heap[4] != arena_size || heap[5] != arena)
         return TLSF_FREE_INVALID;
-    return tlsf_arena_free(arena, arena_size);
+    return tlsf_arena_walk(arena, arena_size, largest);
+}
+
+static uint32_t heap_object_free(uint32_t descriptor, uint32_t arena,
+                                 uint32_t arena_size) {
+    return heap_object_walk(descriptor, arena, arena_size, 0);
 }

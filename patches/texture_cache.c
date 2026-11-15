@@ -210,20 +210,17 @@ static void cfw_texture_add_rect(cfw_rectlist *rl, int32_t x, int32_t y,
                (uint32_t)(right - left), (uint32_t)(bottom - top));
 }
 
-/* Clear the published pointer before freeing so repeated release/cleanup is
- * harmless. The heap coordinator serializes against other heap-13 users. */
-static void cfw_texture_cache_release(customCfwContext *ctx) {
-    if (ctx && ctx->texture_cache) {
-        uint8_t *cache = ctx->texture_cache;
-        ctx->texture_cache = 0;
-        cfw_heap13_free(cache);
-    }
-    if (ctx) ctx->dmg_cache_bytes = 0;     /* after the pointer is withdrawn (Damage op 5: damage_draw.c) */
-}
+/* The cache's release is the engine's release point's cache branch (Damage FIRMWARE.md §5.9, C1;
+ * damage_motion.c damage_engine_release_point): the pointer is withdrawn by one exchange inside
+ * the release point's masked section, or by the holder of the engine's busy word when a release
+ * point finds it held, and freed after; the size goes to 0 after the pointer. */
 
 /* Mode 12 payload: a list of [offset:u16][length:u16][data...] entries. Validate
  * the complete list before allocating or writing, then lazily allocate and zero
- * the 64 KiB phone-owned region on the first nonempty write. */
+ * the 64 KiB phone-owned region on the first nonempty write. C1 (Damage FIRMWARE.md §5.6,
+ * §5.11 row 3): the writes run under the engine's busy word — allocated before the claim (heap
+ * 13's lock is never taken while the word is held), each entry closes the open instances whose
+ * read ranges it meets before it lands, and every exit after the claim lets the word down. */
 static int cfw_texture_cache_update(const uint8_t *src, uint32_t len) {
     if (src == 0) return -1;
     const uint8_t *msg = src - 1;                     /* the mode byte, for the refusal record */
@@ -254,6 +251,9 @@ static int cfw_texture_cache_update(const uint8_t *src, uint32_t len) {
         ctx->dmg_cache_bytes = size;                  /* before the pointer: a reader that sees it sees its size */
         ctx->texture_cache = cache;
     }
+    /* the ui_task's claim cannot fail on the glasses (the copy hook, the only other holder, runs at a
+     * higher priority and never blocks while it holds the word); refused whole if it ever does */
+    if (!damage_engine_claim(ctx)) { damage_refuse(msg, DMG_REF_BUSY); return -1; }
 
     pos = 0;
     while (pos < len) {
@@ -262,22 +262,24 @@ static int cfw_texture_cache_update(const uint8_t *src, uint32_t len) {
          * message can reach that buffer (the snapshot tail) — so the bytes it indexes with must be
          * the bytes it checked. Mode 19 was given this in the second review (damage_draw.c); mode
          * 12 writes through the same pointer and had not (2026-09-15, the third review). */
-        if (len - pos < 4u) { damage_refuse(msg, DMG_REF_LENGTH); return -1; }
+        if (len - pos < 4u) { damage_engine_letdown(ctx); damage_refuse(msg, DMG_REF_LENGTH); return -1; }
         uint32_t offset = rd16(src + pos);
         uint32_t entry_len = rd16(src + pos + 2u);
         pos += 4u;
-        if (entry_len > len - pos) { damage_refuse(msg, DMG_REF_LENGTH); return -1; }
-        if (offset + entry_len > CFW_TEXTURE_CACHE_SIZE) { damage_refuse(msg, DMG_REF_RECORD); return -1; }
-        /* the pointer is re-read here too, and TESTED: a release point on the settings task or the
-         * input thread frees the cache and stores 0 while this loop runs, and the compiler reloads
-         * the pointer for every store — the next one would then be a write at the offset itself,
-         * low in the address space (2026-09-16 review; the read paths got this in the third) */
+        if (entry_len > len - pos) { damage_engine_letdown(ctx); damage_refuse(msg, DMG_REF_LENGTH); return -1; }
+        if (offset + entry_len > CFW_TEXTURE_CACHE_SIZE) { damage_engine_letdown(ctx); damage_refuse(msg, DMG_REF_RECORD); return -1; }
+        /* the pointer is re-read here too, and TESTED: a release point frees the cache while this
+         * loop runs (2026-09-16 review). Under the engine's word (C1) a release point no longer
+         * frees under it — it marks the word PENDING and the let-down settles — so the test now
+         * catches a release point that took the pointer before the claim */
         uint8_t *cache = ctx->texture_cache;
-        if (cache == 0) { damage_refuse(msg, DMG_REF_RECORD); return -1; }
+        if (cache == 0) { damage_engine_letdown(ctx); damage_refuse(msg, DMG_REF_RECORD); return -1; }
+        damage_motion_close_meeting_range(ctx, offset, offset + entry_len);   /* the same bytes it writes with */
         for (uint32_t i = 0; i < entry_len; i++) cache[offset + i] = src[pos + i];
         pos += entry_len;
     }
     ctx->dmg_cache_gen++;                      /* Damage F1.5: the cache's generation */
+    damage_engine_letdown(ctx);
     return 0;
 }
 

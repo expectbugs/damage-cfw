@@ -81,11 +81,12 @@ typedef unsigned (*wear_status_fn)(void);
 #define FACECLAW_FALLBACK_MS   400u
 #define FACECLAW_CLAIMED_MS    5000u
 
+/* peek's twin, with the same checks (cfw_context.c cfw_context_live: the range, the magic and the
+ * context-survival check of Damage FIRMWARE.md §5.9 — a context from a boot that has since
+ * restarted is refused here too, and nothing is written). */
 static customCfwContext *faceclaw_context_if_valid(void) {
     customCfwContext *ctx = *(customCfwContext **)CFW_CTX_SLOT;
-    if (((uintptr_t)ctx & 3u) != 0 ||
-        (uintptr_t)ctx - 0x20000000u >= 0x00800000u) return 0;
-    return ctx->magic == CFW_CTX_MAGIC ? ctx : 0;
+    return cfw_context_live(ctx) ? ctx : 0;
 }
 
 /* Signed subtraction makes the comparison safe across the 32-bit millisecond

@@ -401,64 +401,82 @@ static int damage_op_string(customCfwContext *ctx, uint8_t *shadow, uint32_t str
     return 0;
 }
 
-/* Mode 19: [19]{[off4 u16][len u16][data]}… over the session's cache size. Like mode 12 the
- * whole list is checked first and an all-empty list is a no-op; the cache is allocated at
- * the session's size on the first write that carries data. */
-static int damage_op_cache_write(customCfwContext *ctx, const uint8_t *src, uint32_t srclen) {
+/* Mode 19's checks and semantics on an entry list {[off4 u16][len u16][data]}… over the session's
+ * cache size — mode 19's own list (gates = 1: the lease and DRAW2 checked here) and, from C1's mode 25,
+ * its inflated one (gates = 0: checked before the inflate, Damage FIRMWARE.md §5.9). One function, not
+ * a copy (§5.11 row "mode 25's inflate"). `msg` is the message whose mode byte a refusal records. Like mode 12 the
+ * whole list is checked first and an all-empty list is a no-op; the cache is allocated at the
+ * session's size on the first write that carries data. C1 (§5.6, §5.11 row 3): the writes run under
+ * the engine's busy word — allocated before the claim (heap 13's lock is never taken while the word
+ * is held), each entry closes the open instances whose read ranges it meets before it lands, one
+ * bump per message, and every exit after the claim lets the word down. */
+static int damage_cache_write_list(customCfwContext *ctx, const uint8_t *msg, const uint8_t *list, uint32_t listlen,
+                                   int gates) {
     /* the contract's order: every entry's shape (1), the lease (3), DRAW2 (9), every entry inside the
      * session's cache (5); a list with no data is then accepted and writes nothing */
-    uint32_t pos = 1;
-    while (pos < srclen) {
-        if (srclen - pos < 4u) { damage_refuse(src, DMG_REF_LENGTH); return -1; }
-        uint32_t len = rd16(src + pos + 2u);
+    uint32_t pos = 0;
+    while (pos < listlen) {
+        if (listlen - pos < 4u) { damage_refuse(msg, DMG_REF_LENGTH); return -1; }
+        uint32_t len = rd16(list + pos + 2u);
         pos += 4u;
-        if (len > srclen - pos) { damage_refuse(src, DMG_REF_LENGTH); return -1; }
+        if (len > listlen - pos) { damage_refuse(msg, DMG_REF_LENGTH); return -1; }
         pos += len;
     }
-    if (!cfw_fb_lease_active()) { damage_refuse(src, DMG_REF_NO_LEASE); return -1; }
-    if (!damage_draw2_armed(ctx)) { damage_refuse(src, DMG_REF_DRAW2); return -1; }
+    if (gates && !cfw_fb_lease_active()) { damage_refuse(msg, DMG_REF_NO_LEASE); return -1; }
+    if (gates && !damage_draw2_armed(ctx)) { damage_refuse(msg, DMG_REF_DRAW2); return -1; }
     uint32_t size = damage_cache_size(ctx);      /* read after the lease check: a lapse it settled took the size */
     int has_data = 0;
-    pos = 1;
-    while (pos < srclen) {
-        uint32_t off = rd16(src + pos) * 4u;
-        uint32_t len = rd16(src + pos + 2u);
+    pos = 0;
+    while (pos < listlen) {
+        uint32_t off = rd16(list + pos) * 4u;
+        uint32_t len = rd16(list + pos + 2u);
         pos += 4u;
-        if (off > size || len > size - off) { damage_refuse(src, DMG_REF_RECORD); return -1; }
+        if (off > size || len > size - off) { damage_refuse(msg, DMG_REF_RECORD); return -1; }
         if (len) has_data = 1;
         pos += len;
     }
     if (!has_data) return 0;
     if (ctx->texture_cache == 0) {
         uint8_t *cache = (uint8_t *)cfw_heap13_malloc(size);
-        if (cache == 0) { damage_refuse(src, DMG_REF_NO_MEMORY); return -1; }
+        if (cache == 0) { damage_refuse(msg, DMG_REF_NO_MEMORY); return -1; }
         bzero(cache, size);
         ctx->dmg_cache_bytes = size;             /* the allocated size (field 18), before the pointer is published */
         ctx->texture_cache = cache;
     }
-    pos = 1;
-    while (pos < srclen) {
-        if (srclen - pos < 4u) { damage_refuse(src, DMG_REF_LENGTH); return -1; }
-        uint32_t off = rd16(src + pos) * 4u;
-        uint32_t len = rd16(src + pos + 2u);
+    /* the ui_task's claim cannot fail on the glasses (the copy hook, the only other holder, runs at a
+     * higher priority and never blocks while it holds the word); refused whole if it ever does */
+    if (!damage_engine_claim(ctx)) { damage_refuse(msg, DMG_REF_BUSY); return -1; }
+    pos = 0;
+    while (pos < listlen) {
+        if (listlen - pos < 4u) { damage_engine_letdown(ctx); damage_refuse(msg, DMG_REF_LENGTH); return -1; }
+        uint32_t off = rd16(list + pos) * 4u;
+        uint32_t len = rd16(list + pos + 2u);
         pos += 4u;
-        /* the bounds are re-read here, not carried from the pass above: the message sits in the
-         * receiver's buffer, which a later message can reach (the snapshot tail), so the bytes
-         * this loop indexes with are the bytes it writes with. The SOURCE bound goes with the
-         * cache bound (2026-09-15, the third review): without it a len that grew under the loop
-         * kept the write inside the cache but read past the end of the message. */
-        if (len > srclen - pos) { damage_refuse(src, DMG_REF_LENGTH); return -1; }
-        if (off > size || len > size - off) { damage_refuse(src, DMG_REF_RECORD); return -1; }
-        /* and the pointer, tested rather than dereferenced through: a release point on another
-         * task frees the cache and stores 0 mid-chunk, and the stores would follow it to low
-         * memory (2026-09-16 review; the draw paths got this in the third) */
+        /* the bounds are re-read here, not carried from the pass above: mode 19's list sits in the
+         * receiver's buffer, which a later message can reach (the snapshot tail), so the bytes this
+         * loop indexes with are the bytes it writes with. The SOURCE bound goes with the cache bound
+         * (2026-09-15, the third review): without it a len that grew under the loop kept the write
+         * inside the cache but read past the end of the message. */
+        if (len > listlen - pos) { damage_engine_letdown(ctx); damage_refuse(msg, DMG_REF_LENGTH); return -1; }
+        if (off > size || len > size - off) { damage_engine_letdown(ctx); damage_refuse(msg, DMG_REF_RECORD); return -1; }
+        /* and the pointer, tested rather than dereferenced through (2026-09-16 review). Under the
+         * engine's word (C1) a release point no longer frees under the loop — it marks the word
+         * PENDING and the let-down settles — so the test now catches one that took the pointer
+         * before the claim */
         uint8_t *cache = ctx->texture_cache;
-        if (cache == 0) { damage_refuse(src, DMG_REF_RECORD); return -1; }
-        for (uint32_t i = 0; i < len; i++) cache[off + i] = src[pos + i];
+        if (cache == 0) { damage_engine_letdown(ctx); damage_refuse(msg, DMG_REF_RECORD); return -1; }
+        damage_motion_close_meeting_range(ctx, off, off + len);   /* the same bytes it writes with */
+        for (uint32_t i = 0; i < len; i++) cache[off + i] = list[pos + i];
         pos += len;
     }
     ctx->dmg_cache_gen++;
+    damage_engine_letdown(ctx);
     return 0;
+}
+
+/* Mode 19: [19]{[off4 u16][len u16][data]}… over the session's cache size. */
+static int damage_op_cache_write(customCfwContext *ctx, const uint8_t *src, uint32_t srclen) {
+    return damage_cache_write_list(ctx, src, src + 1, srclen - 1u, 1);
 }
 
 /* Mode 20: [20|80][rect (or rectL · rectR)], inside a batch only. */

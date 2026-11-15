@@ -61,3 +61,60 @@ void host_damage_state(uint32_t *out) {
     out[18] = ctx->dmg_slot_bytes;
     out[19] = ctx->dmg_direct_presented;   /* the F1.3 mark: whose frame the next refresh stamps */
 }
+
+/* ---- C1 (Damage FIRMWARE.md §5) ---------------------------------------------------------------- */
+
+/* The engine's busy word (§5.11 row 3), held and let down by a test as the copy hook or the ui_task
+ * holds it. Returns 1 when the claim won, 0 when it lost, -1 with no context. */
+int host_engine_claim(void) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    return ctx ? damage_engine_claim(ctx) : -1;
+}
+
+void host_engine_letdown(void) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (ctx) damage_engine_letdown(ctx);
+}
+
+/* Every slot set DRAWING, as open instances would be (no mode 26 in this piece of the build): what a
+ * release point and a settlement must end. */
+void host_engine_plant(void) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (ctx) for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) ctx->eng_inst[i].state = DMG_INST_DRAWING;
+}
+
+/* out: the word, the owed byte, a cache allocated, how many slots are not EMPTY. */
+void host_engine_state(uint32_t *out) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (!ctx) return;
+    out[0] = ctx->eng_busy; out[1] = ctx->eng_cache_owed; out[2] = ctx->texture_cache != 0;
+    uint32_t open = 0;
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) open += ctx->eng_inst[i].state != DMG_INST_EMPTY;
+    out[3] = open;
+}
+
+/* The context-survival check (§5.9): plant `rec` as the live context's record, then ask peek, its
+ * twin and get. out: peek answered, the twin answered, get returned the same block, the old block's
+ * bytes unchanged by the get, the record of the context get returned. A new context is primed as
+ * host_context_prime primes the first. Returns 0 with no context. */
+int host_survival(uint32_t rec, uint32_t *out) {
+    customCfwContext *old = *(customCfwContext **)CFW_CTX_SLOT;   /* the slot's block, whatever peek says of it */
+    if (!old || old->magic != CFW_CTX_MAGIC) return 0;
+    old->dmg_alive_tick = rec;
+    uint32_t before = damage_crc32((const uint8_t *)old, sizeof *old);
+    out[0] = peekCustomCfwContext() != 0;
+    out[1] = faceclaw_context_if_valid() != 0;
+    customCfwContext *now = getCustomCfwContext();
+    out[2] = now == old;
+    out[3] = damage_crc32((const uint8_t *)old, sizeof *old) == before;
+    out[4] = now ? now->dmg_alive_tick : 0xFFFFFFFFu;
+    if (now && now != old) now->cyc_per_ms = 250000u;
+    return 1;
+}
+
+/* A package that cannot fit its buffer (A.19): what the sticky field-11 bit 5 records. */
+void host_send_toolong(void) {
+    unsigned char buf[8], body[16];
+    for (unsigned i = 0; i < sizeof body; i++) body[i] = 0;
+    damage_send_package(buf, sizeof buf, 111u, body, sizeof body);
+}

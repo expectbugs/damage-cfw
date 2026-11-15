@@ -14,7 +14,9 @@ typedef void (*heap_free_fn)(uint32_t descriptor, void *ptr);
 static void *cfw_malloc(uint32_t size);
 static void *cfw_heap13_malloc(uint32_t size);
 static void cfw_heap13_free(void *ptr);
+static uint32_t tlsf_arena_walk(uint32_t arena, uint32_t arena_size, uint32_t *largest);
 static uint32_t tlsf_arena_free(uint32_t arena, uint32_t arena_size);
+static uint32_t heap_object_walk(uint32_t descriptor, uint32_t arena, uint32_t arena_size, uint32_t *largest);
 static uint32_t heap_object_free(uint32_t descriptor, uint32_t arena, uint32_t arena_size);
 
 /* The stock TLSF build is the 32-bit, 4-byte-aligned configuration. A pool made

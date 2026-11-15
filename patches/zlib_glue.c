@@ -296,12 +296,20 @@ static void mic_cleanup_session(void);   /* mic_control.c (same TU): mic hw + le
 
 static int inflate_rle(uint8_t *strm, uint8_t *base, uint32_t stride, uint32_t rowbytes, uint32_t rows);
 
-/* What a mode-8 batch's sub-message, and what a self-test step, may carry (Damage FIRMWARE.md
- * §4 and §3). Checked where the message is accepted AND again on the byte that dispatches. */
+/* What a mode-8 batch's sub-message may carry (Damage FIRMWARE.md §4; mode 26, C1: §5.5 allows it
+ * alone or in a batch). Checked where the message is accepted AND again on the byte that
+ * dispatches. Mode 25 (the deflated cache write) is the top level's only, as 19 is (§5.9). */
 static int damage_submode_ok(unsigned mode) {
     return mode == 3u || mode == 6u || mode == 9u ||
            mode == 13u || mode == 14u || mode == 15u ||
-           (mode >= 17u && mode <= 24u && mode != 19u);
+           (mode >= 17u && mode <= 24u && mode != 19u) || mode == 26u;
+}
+/* What a self-test step may carry besides a batch (Damage FIRMWARE.md §3): a batch's list without
+ * mode 26 — a motion program in a step is refused (8, §5.5): a step presents nothing. A separate
+ * list since C1: the step check used the batch's, and 26 joined the batch's. Used by both of the
+ * step's checks (image_dispatch below, damage_ext.c damage_self_test). */
+static int damage_step_mode_ok(unsigned mode) {
+    return damage_submode_ok(mode) && mode != 26u;
 }
 static void present_shadow(uint8_t *state, uint32_t w, uint32_t h, cfw_rectlist *rl);
 static int image_dispatch(uint8_t *state, const uint8_t *src, uint32_t srclen, int present, cfw_rectlist *rl);
@@ -315,7 +323,8 @@ static int is_shadow_message(const uint8_t *src, uint32_t srclen) {
     uint8_t mode = src[0] & 0x7fu;
     return mode == 3 || mode == 6 || mode == 8 || mode == 9 || mode == 11 ||
            mode == 13 || mode == 14 || mode == 15 ||
-           mode == 17 || mode == 18 || mode == 21 || mode == 22 || mode == 23;   /* Damage v2 (damage_draw.c) */
+           mode == 17 || mode == 18 || mode == 21 || mode == 22 || mode == 23 ||   /* Damage v2 (damage_draw.c) */
+           mode == 26;                                    /* Damage C1, motion (damage_motion.c): takes the gate, §5.5 */
 }
 
 /* The image worker: static, called from image_deferred (the deferred consumer, which
@@ -402,7 +411,7 @@ static int image_dispatch(uint8_t *state, const uint8_t *src, uint32_t srclen, i
     {
         customCfwContext *sctx = peekCustomCfwContext();
         if (sctx && sctx->dmg_st_active &&
-            !(damage_submode_ok(mode) || (present && mode == 8u))) {
+            !(damage_step_mode_ok(mode) || (present && mode == 8u))) {
             /* a step may carry only what FIRMWARE.md §3 lists; mode 16 nested inside itself
              * would clear the running step's mark, mode 11 would free the session's cache and
              * slots, and a cache write would reach the LIVE cache from a step */
@@ -491,6 +500,7 @@ static int image_dispatch(uint8_t *state, const uint8_t *src, uint32_t srclen, i
                 for (uint32_t i = 0; i < CFW_FID_RING; i++) ctx->recent_fids[i] = 0xffff;
                 ctx->recent_pos = 0;
                 damage_clear_refusal(ctx);                 /* Damage fields 23-25 (damage_draw.c) */
+                ctx->dmg_reply_dropped = 0;                /* Damage field 11 bit 5 (damage_ext.c, C1) */
             } else if (sub == 1) {
                 ctx->diag_hide = 1;
             } else if (sub == 2) {
@@ -553,6 +563,11 @@ static int image_dispatch(uint8_t *state, const uint8_t *src, uint32_t srclen, i
         /* The Damage drawing contract v2 (damage_draw.c): shadow ops that present at the top
          * level and mutate only inside a batch, a cache write, and two batch-context ops. */
         return damage_dispatch_v2(state, src, srclen, present, rl);
+    }
+
+    if (mode == 26) {
+        /* Damage C1, motion programs (damage_motion.c; Damage FIRMWARE.md §5.5) */
+        return damage_op_motion(state, src, srclen, present, rl);
     }
 
     /* Custom shadow geometry is deliberately independent from the EvenHub carrier. */
@@ -914,8 +929,7 @@ static int cfw_cleanup_session(void) {
     ctx->direct_pending = 0;
     ctx->direct_shadow = 0;
     ctx->direct_failed = 0;
-    cfw_texture_cache_release(ctx);
-    damage_session_cleanup(ctx);
+    damage_session_cleanup(ctx);                     /* a release point: the instances and the cache go (C1) */
 
     /* Suppress callbacks before asking the timer service to stop/delete them;
      * a callback already dispatched on the timer thread will then be harmless. */

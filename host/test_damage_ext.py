@@ -36,12 +36,15 @@ FC_ACQUIRE = bytes([0x08, 1, 0x10, 0]) + ldelim(101, b"FC" + bytes([1, 5, 1, 0])
 FC_RELEASE = bytes([0x08, 1, 0x10, 0]) + ldelim(101, b"FC" + bytes([1, 6, 1, 0]))
 OP_TELEMETRY, OP_FLAGS_SET, OP_FLAGS_CLEAR, OP_CACHE_INFO, OP_CACHE_SIZE = 1, 2, 3, 4, 5
 FLAG_PRESENTED, FLAG_CACHE_KEEP, FLAG_DRAW2, FLAG_PROBE = 0x0001, 0x0002, 0x0004, 0x8000
-FEATURES = 0b1111111                                    # telemetry, flags, presented, cache-keep, self-test, v2 drawing, the link
+FLAG_ENGINE, FLAG_ZWRITE = 0x0008, 0x0020               # C1 (FIRMWARE.md §5.8)
+FEATURES = 0x1FF                                        # telemetry, flags, presented, cache-keep, self-test, v2 drawing, the link,
+                                                        # C1's engine (bit 7) and riders (bit 8); bit 9 (the link item) is not in C1
 CONTRACT = 2
 CACHE_SIZE = 65536
 
 def telemetry(req, tick, flags, status, lease_left, lens, worker=0, transfer=0, presents=0, gen=0,
-              cache=False, crc=None, st=None, size=CACHE_SIZE, ref=None, path=0, panel=0x70b024):
+              cache=False, crc=None, st=None, size=CACHE_SIZE, ref=None, path=0, panel=0x70b024,
+              free=None, big=None, diag=0):
     # §3: 1 id · 2 uptime · 3 flags · 4 the status register · 5 worker µs · 6 copy µs · 10 the panel
     # record (the host's modeled JBD4010 one) · 11 diagnostics ·
     # 12 lease ms left · (13 boot count: not sent by this build) · 14 lens · 15 last transfer µs ·
@@ -49,10 +52,15 @@ def telemetry(req, tick, flags, status, lease_left, lens, worker=0, transfer=0, 
     # (CACHE_INFO only, when allocated) · 20 self-test steps · 21/22 the last step's refusal and
     # scratch CRC-32 (after a step) · 23/24/25 the last image-lane refusal's mode byte, reason and copy
     # sequence (once one was recorded) · 26 the last Damage transfer's path (0 full, 1 the partial rows)
-    # (7-9 are not known on the host: the heap arenas are unmapped there; 10 is the modeled JBD4010 record)
+    # (7-9 are not known on the host unless a test plants arenas (`arena`): the heap arenas are unmapped
+    # there; 10 is the modeled JBD4010 record) · C1: 27/28/29 the largest free block of arenas 13/20/27
+    # in KiB, from the same walk as 7-9 and omitted with them; 11 bit 5 a package that did not fit.
+    # `free` and `big` map an arena (13, 20, 27) to its KiB.
+    free, big = free or {}, big or {}
     body = (field(1, req) + field(2, tick) + field(3, flags) + field(4, status) + field(5, worker) + field(6, 0)
+            + b"".join(field(7 + i, free[a]) for i, a in enumerate((13, 20, 27)) if a in free)
             + (field(10, panel) if panel else b"")
-            + field(11, 0) + field(12, lease_left) + field(14, lens) + field(15, transfer) + field(16, presents)
+            + field(11, diag) + field(12, lease_left) + field(14, lens) + field(15, transfer) + field(16, presents)
             + field(17, gen))
     if cache: body += field(18, size)
     if cache and crc is not None: body += field(19, crc)
@@ -60,6 +68,7 @@ def telemetry(req, tick, flags, status, lease_left, lens, worker=0, transfer=0, 
     if st: body += field(21, st[1]) + field(22, st[2])
     if ref: body += field(23, ref[0]) + field(24, ref[1]) + field(25, ref[2])
     body += field(26, path)
+    body += b"".join(field(27 + i, big[a]) for i, a in enumerate((13, 20, 27)) if a in big)
     return bytes([0x08, 3, 0x10, 0]) + ldelim(111, body)
 
 def presented(seq, worker, transfer, lens=1, path=0):
@@ -98,7 +107,7 @@ def main():
     print("-- §0 the capability field")
     caps = ldelim(110, b"\x0a\x03DMG" + field(2, CONTRACT) + field(3, FEATURES))
     out = sends(run(["lens R", "respond 08021005"]))
-    check("a settings READ response ends with field 110 DamageCaps (contract 2, seven features)",
+    check("a settings READ response ends with field 110 DamageCaps (contract 2, nine features: C1's bits 7 and 8)",
           len(out) == 1 and out[0].split()[3].endswith(caps.hex()), True)
     check("the left lens appends the field too, but its response does not leave the glasses",
           sends(run(["lens L", "respond 08021005"])), [])
@@ -295,7 +304,8 @@ def main():
     rec = bytes([8, 0, 4, 0]) + bytes([0xFF, 0xFF, 0x2F])            # 15 + 15 + 2 = 32 pixels of level 15
     lines = run(["lens R", "tick 1000", "settings " + control(OP_CACHE_SIZE, 128).hex(), "dmg",   # no lease: 3
                  "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_CACHE_SIZE, 0).hex(), "dmg",   # zero: 5
-                 "settings " + control(OP_CACHE_SIZE, 161).hex(), "dmg",                           # over budget: 5
+                 "settings " + control(OP_CACHE_SIZE, 161).hex(), "dmg",                           # C1: inside 64..256: 0
+                 "settings " + control(OP_CACHE_SIZE, 257).hex(), "dmg",                           # over budget: 5
                  "settings " + control(OP_CACHE_SIZE, 128).hex(), "dmg",                           # ok
                  "settings " + control(OP_FLAGS_SET, FLAG_DRAW2).hex(),
                  "msg " + v2write(20000, rec), "dmg",                                              # 80,000: inside the 128 KiB
@@ -304,12 +314,12 @@ def main():
                  "settings " + control(OP_CACHE_INFO, 41).hex()])
     out = sends(lines); ds = [dmg(lines[:i + 1]) for i, l in enumerate(lines) if l.startswith("dmg ")]; d = ds[-1]
     crc128 = zlib.crc32(bytes(80000) + rec + bytes(128 * 1024 - 80000 - len(rec))) & 0xFFFFFFFF
-    check("CACHE_SIZE: status 3 with no lease, 5 for zero and for 161 KiB, 0 for 128 KiB",
-          [x["status"] for x in ds[:4]], [3, 5, 5, 0])
+    check("CACHE_SIZE: status 3 with no lease, 5 for zero, 0 for 161 KiB (C1: the bound is 256), 5 for 257, 0 for 128 KiB",
+          [x["status"] for x in ds[:5]], [3, 5, 0, 5, 0])
     check("the first v2 write allocates the 128 KiB and lands at 80,000: TELEMETRY reports the size in field 18",
-          (rcs(lines), d["cacheBytes"], d["gen"], out[5]), ([0], 131072, 1, f"send 1 9 {telemetry(40, 1000, FLAG_DRAW2, 0, 90000, 1, gen=1, cache=True, size=131072).hex()}"))
+          (rcs(lines), d["cacheBytes"], d["gen"], out[6]), ([0], 131072, 1, f"send 1 9 {telemetry(40, 1000, FLAG_DRAW2, 0, 90000, 1, gen=1, cache=True, size=131072).hex()}"))
     check("CACHE_SIZE once allocated: status 4, the size stands; CACHE_INFO's CRC covers the whole 128 KiB",
-          out[7], f"send 1 9 {telemetry(41, 1000, FLAG_DRAW2, 4, 90000, 1, gen=1, cache=True, size=131072, crc=crc128).hex()}")
+          out[8], f"send 1 9 {telemetry(41, 1000, FLAG_DRAW2, 4, 90000, 1, gen=1, cache=True, size=131072, crc=crc128).hex()}")
     lines = run(["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, FLAG_DRAW2).hex(),
                  "msg " + v2write(20000, rec), "dmg"])
     check("without op 5 the first write allocates the 64 KiB and a write at 80,000 is refused (reason 5)",
@@ -494,6 +504,82 @@ def main():
                  "fb 1"])
     check("a copy with no framebuffer gives the panel back to stock: no presented notify, and the"
           " next frame is not priced from it", (notifies(lines), dmg(lines)["lastPath"]), (1, 0))
+
+    # ---- C1 (FIRMWARE.md §5.8, §5.9, §5.11 row 3; C1-decisions A.1, A.7, A.18, A.19) --------------------
+    print("-- C1: the flags, op 5 at 256, fields 27-29, the sticky reply bit")
+    tel = lambda *a, **k: f"send 1 9 {telemetry(*a, **k).hex()}"
+    lines = run(["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(),
+                 "settings " + control(OP_FLAGS_SET, FLAG_ENGINE).hex(),
+                 "settings " + control(OP_FLAGS_SET, 0x0010).hex(),
+                 "settings " + FC_RELEASE.hex(), "settings " + control(OP_TELEMETRY, 6).hex()])
+    check("FLAGS_SET ENGINE (bit 3) arms with status 0; bit 4 is not implemented (status 2, the set"
+          " stands); a release point clears it", sends(lines),
+          [tel(0, 1000, FLAG_ENGINE, 0, 90000, 1), tel(0, 1000, FLAG_ENGINE, 2, 90000, 1), tel(6, 1000, 0, 2, 0, 1)])
+    lines = run(["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_CACHE_SIZE, 256).hex(), "dmg",
+                 "settings " + control(OP_FLAGS_SET, FLAG_DRAW2).hex(), "msg " + v2write(60000, rec), "dmg"])
+    ds = [dmg(lines[:i + 1]) for i, l in enumerate(lines) if l.startswith("dmg ")]
+    check("op 5 at 256 KiB: status 0; the first write allocates 262,144 B and lands at 240,000 (past 160 KiB)",
+          (ds[0]["status"], rcs(lines), ds[1]["cacheBytes"], ds[1]["gen"]), (0, [0], 262144, 1))
+    lines = run(["lens R", "tick 1000", "arena", "settings " + control(OP_TELEMETRY, 5).hex()])
+    check("fields 27-29 are each arena's largest free block in KiB from the walk that gives 7-9 (arenas 20 and 27"
+          " planted: 434 of 438 free, 163 of 167; arena 13 does not validate here, so 7 and 27 are omitted)",
+          sends(lines), [tel(5, 1000, 0, 0, 0, 1, free={20: 438, 27: 167}, big={20: 434, 27: 163})])
+    lines = run(["lens R", "tick 1000", "toolong", "settings " + control(OP_TELEMETRY, 2).hex(),
+                 "settings " + control(OP_TELEMETRY, 3).hex(), "msg 0700", "settings " + control(OP_TELEMETRY, 4).hex()])
+    check("a package too long for its buffer is not sent and sets field 11 bit 5, sticky until mode 7 sub 0 (A.19)",
+          sends(lines), [tel(2, 1000, 0, 0, 0, 1, diag=32), tel(3, 1000, 0, 0, 0, 1, diag=32), tel(4, 1000, 0, 0, 0, 1)])
+
+    lines = run(["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, FLAG_DRAW2).hex(),
+                 "msg 1000", "msg " + (bytes([16, 1]) + bytes([26, 2, 0])).hex(), "dmg"])
+    check("a self-test step may not carry mode 26 (8)", (rcs(lines), (dmg(lines)["refMode"], dmg(lines)["refReason"])), ([0, -1], (26, 8)))
+
+    print("-- C1: the engine's busy word and its release points (FIRMWARE.md §5.11 row 3)")
+    def engs(lines): return [[int(v) for v in l.split()[1:]] for l in lines if l.startswith("eng ") and not l.startswith("eng claim")]
+    def claimed(lines): return [int(l.split()[2]) for l in lines if l.startswith("eng claim ")]
+    def frees(lines): return [int(l.split()[1]) for l in lines if l.startswith("heap ")]
+    def refs(lines): return [(x["refMode"], x["refReason"]) for x in (dmg(lines[:i + 1]) for i, l in enumerate(lines) if l.startswith("dmg "))]
+    def gens(lines): return [x["gen"] for x in (dmg(lines[:i + 1]) for i, l in enumerate(lines) if l.startswith("dmg "))]
+    w19 = "msg " + v2write(16, rec)
+    base = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, FLAG_DRAW2).hex(), w19]
+    lines = run(base + ["eng plant", "heap", "eng claim", "settings " + FC_RELEASE.hex(), "eng", "heap",
+                        "eng claim", "eng", "eng letdown", "eng", "heap"])
+    e, h, c = engs(lines), frees(lines), claimed(lines)
+    check("a release point that finds the word held marks it PENDING with the cache owed, and ends and frees nothing under it",
+          (c[0], e[0], h[1] - h[0]), (1, [2, 1, 1, 4], 0))
+    check("a claim while PENDING fails and leaves the word PENDING (a compare-exchange from IDLE, never an exchange)",
+          (c[1], e[1]), (0, [2, 1, 1, 4]))
+    check("the holder's let-down settles: every instance ends, the cache is taken and freed once, the word goes IDLE",
+          (e[2], h[2] - h[0]), ([0, 0, 0, 0], 1))
+    lines = run(["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(),
+                 "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_CACHE_KEEP).hex(), w19,
+                 "eng plant", "heap", "eng claim", "settings " + FC_RELEASE.hex(), "eng", "eng letdown", "eng", "heap"])
+    e, h = engs(lines), frees(lines)
+    check("with CACHE_KEEP latched the held release point owes no cache: the settlement ends the instances, keeps the cache",
+          (e[0], e[1], h[1] - h[0]), ([2, 0, 1, 4], [0, 0, 1, 0], 0))
+    lines = run(base + ["eng plant", "heap", "tick 200000", "settings " + control(OP_TELEMETRY, 1).hex(), "eng", "heap",
+                        "settings " + FC_RELEASE.hex(), "settings " + FC_ACQUIRE.hex(), "msg 0b", "eng", "heap"])
+    e, h = engs(lines), frees(lines)
+    check("with the word IDLE a release point (a lapse noticed) ends every instance and frees the cache at once; three more"
+          " (FB_RELEASE, a fresh acquire, mode 11) free nothing more", (e[0], h[1] - h[0], e[1], h[2] - h[0]),
+          ([0, 0, 0, 0], 1, [0, 0, 0, 0], 1))
+    lines = run(base + ["eng claim", "msg " + v2write(64, rec), "dmg",
+                        "msg " + (bytes([12]) + (512).to_bytes(2, "little") + (4).to_bytes(2, "little") + bytes(4)).hex(), "dmg",
+                        "eng letdown", "msg " + v2write(64, rec), "dmg", "eng"])
+    check("a cache write (19, 12) that cannot claim the word is refused whole (14) and writes nothing; after the"
+          " let-down it lands", (rcs(lines), refs(lines)[:2], gens(lines), engs(lines)[-1][0]),
+          ([0, -1, -1, 0], [(19, 14), (12, 14)], [1, 1, 2], 0))
+
+    print("-- C1: the context-survival check (FIRMWARE.md §5.9, A.18)")
+    def alive(lines): return [int(v) for v in [l for l in lines if l.startswith("alive ")][-1].split()[1:]]
+    lines = run(["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, FLAG_DRAW2).hex(),
+                 "msg " + kf, w19, "tick 500", "alive 1000", "settings " + control(OP_TELEMETRY, 9).hex()])
+    check("a context whose record is ahead of the tick (a boot since restarted) is refused by peek and its twin; get makes"
+          " a new one and writes nothing into the old block", alive(lines), [0, 0, 0, 1, 0])
+    check("and the new context starts clean: no lease, no flags, no presents, no cache generation, no cache",
+          sends(lines)[-1], tel(9, 500, 0, 0, 0, 1))
+    lines = run(["lens R", "tick 5000", "alive 1000", "tick 7000", "alive 7000"])
+    check("a record behind the tick, or at it, is a live context: kept, and get writes this boot's record",
+          [[int(v) for v in l.split()[1:]] for l in lines if l.startswith("alive ")], [[1, 1, 1, 0, 5000], [1, 1, 1, 1, 7000]])
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

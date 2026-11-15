@@ -71,7 +71,87 @@ typedef struct {
 #define DMG_REF_STREAM    13u   /* a zlib or RLE stream that does not decode to its size (an inflate whose
                                  * state heap 13 could not give it among them) */
 #define DMG_REF_BUSY      14u   /* the display gate came free with the previous frame still pending: the
-                                 * message is dropped whole, nothing of it reaches the shadow */
+                                 * message is dropped whole, nothing of it reaches the shadow (C1: also a
+                                 * cache write that could not claim the engine's busy word, which on the
+                                 * glasses cannot happen — damage_motion.c) */
+#define DMG_REF_FLAG      15u   /* the op's own flag not armed: ENGINE for 26, ZWRITE for 25 (FIRMWARE.md §5.8) */
+#define DMG_REF_NO_INSTANCE 16u /* no such instance (mode 26 RETARGET; FIRMWARE.md §5.8) */
+
+/* ---- C1: the engine's state (Damage FIRMWARE.md §5; damage_motion.c) ---------------------------
+ * Four instance slots, each a program of up to eight tracks. The ui_task writes a slot while it
+ * holds the engine's busy word; the copy hook reads it, and writes what it drew, only when it wins
+ * the word; the engine thread reads t0, P, T, d and the state word without it (§5.11 row 1). */
+#define DMG_ENG_SLOTS   4u
+#define DMG_ENG_TRACKS  8u
+#define DMG_INST_EMPTY   0u
+#define DMG_INST_DRAWING 1u
+#define DMG_INST_DONE    2u
+
+/* One track's drawn state: what a lens last drew (the hook writes it), or where a RETARGET restarts
+ * from (§5.5: "from the state this lens last drew"). x is per lens (0 LEFT, 1 RIGHT). */
+typedef struct {
+    int16_t  x[2];
+    int16_t  y;
+    int16_t  ext;        /* REVEAL's extent */
+    uint8_t  lvl;
+    uint8_t  set;        /* 1 once written */
+} damage_track_state;
+
+typedef struct {
+    uint16_t area[2][4];          /* per lens (0 LEFT, 1 RIGHT): l, t, w, h — a non-per-lens track holds one rect twice */
+    uint16_t cap4;                /* this track's capture in the cache (off4); 0xFFFF = no capture (§5.4, C1-decisions A.5) */
+    uint8_t  backdrop;            /* the record's byte: 0..15 a level, 0x20 self, 0xFF none */
+    uint8_t  spare;
+    damage_track_state last;
+    damage_track_state from;
+} damage_track;
+
+typedef struct {
+    volatile uint8_t state;       /* DMG_INST_*: read once per present by the hook, once per plan by the thread */
+    uint8_t  tracks;              /* 1..8 */
+    uint8_t  period;              /* P in OS ticks, 16..128 */
+    volatile uint8_t d;           /* the last step the hook drew (0 = none since t0); written under the word */
+    uint8_t  T;                   /* steps, 1..255 after substitution */
+    uint8_t  spare[3];
+    uint16_t prog4;               /* the program record (off4) */
+    uint16_t tag;
+    uint16_t cap4;                /* the PLAY's capture offset (off4) */
+    int16_t  param[4];            /* P0..P3 */
+    volatile uint32_t t0;         /* the OS tick this lens handled the PLAY (or RETARGET) */
+    uint32_t ordinal;             /* END ordinal: 0 the PLAY, n the n-th RETARGET */
+    uint32_t first_lo, first_hi;  /* the first read range, bytes: program, records, tables (§5.6) */
+    uint32_t cap_lo, cap_hi;      /* the capture range, bytes (empty when lo == hi) */
+    uint32_t end_crc;             /* RIGHT's CRC-32 of its shadow over the areas after the END write (§5.6) */
+    uint16_t drawn, folded;       /* steps drawn and folded since t0 (notify fields 6, 7) */
+    uint32_t step_us_max;         /* the largest step-drawing µs (notify field 9) */
+    damage_track track[DMG_ENG_TRACKS];
+} damage_instance;
+
+/* One notify-114 body before it is encoded (§5.8): `has` bit 0 = slot known, bit 1 = tag known (an
+ * outcome-2 body carries 2 and 3 only when the refused message held them, C1-decisions A.2). */
+typedef struct {
+    uint32_t seq;
+    uint32_t ordinal;
+    uint32_t crc;
+    uint32_t us;
+    uint32_t uptime;
+    uint16_t tag;
+    uint16_t drawn;
+    uint16_t folded;
+    uint8_t  slot;
+    uint8_t  outcome;             /* 0 drew its last step · 1 closed before it · 2 refused */
+    uint8_t  reason;              /* outcome 2 */
+    uint8_t  has;
+    uint8_t  spare[2];
+} damage_motion_note;
+
+/* The telemetry record's worst case (C1-decisions A.19): every field this build can send — 1..12,
+ * 14..34 — at its largest varint (5 bytes) with its tag (1 byte below field 16, 2 bytes from 16 on).
+ * A field added to damage_send_telemetry is added here; damage_ext.c checks both buffers against it. */
+#define DMG_TELEMETRY_TAG1_FIELDS 14u    /* 1..12, 14, 15 */
+#define DMG_TELEMETRY_TAG2_FIELDS 19u    /* 16..34 */
+#define DMG_TELEMETRY_BODY_MAX (DMG_TELEMETRY_TAG1_FIELDS * (1u + 5u) + DMG_TELEMETRY_TAG2_FIELDS * (2u + 5u))
+#define DMG_PACKAGE_OVERHEAD   8u        /* 08 03 10 00, the field's tag (2 B for 110..127), its length (2 B to 16,383) */
 
 typedef struct {
     uint32_t magic;      /* CFW_CTX_MAGIC when valid */
@@ -158,7 +238,8 @@ typedef struct {
      * Appended at the tail so every existing field offset is unchanged. --- */
     uint32_t dmg_flags;                     /* flags armed by the phone; cleared with the lease */
     uint8_t  dmg_status;                    /* the status register (FIRMWARE.md §1.2): the last recording op's */
-    uint8_t  dmg_reply_buf[192];            /* stable storage for the field-111 telemetry reply */
+    uint8_t  dmg_reply_buf[(DMG_TELEMETRY_BODY_MAX + DMG_PACKAGE_OVERHEAD + 3u) & ~3u];   /* stable storage for
+                                             * the field-111 telemetry reply: the worst case fits (C1) */
     /* F1.3: the panel-transfer stamp. display_copy_hook marks a direct copy; the
      * refresh wrapper consumes the mark and times the stock refresh call. */
     uint8_t  dmg_direct_presented;          /* a direct frame was copied; the next refresh is its transfer */
@@ -239,6 +320,38 @@ typedef struct {
      * for the scratch. The window between a release's check and the worker's mark is the one
      * the installed firmware already has for its texture cache. */
     volatile uint8_t dmg_slots_active;      /* DMG_BUSY_*, as dmg_st_active above */
+    /* --- C1: the engine and the riders (Damage FIRMWARE.md §5; damage_motion.c). Appended at the tail
+     * as every phase did; all of C1's fields are here so its later pieces add no layout change. --- */
+    damage_instance eng_inst[DMG_ENG_SLOTS];
+    /* The engine's busy word (DMG_BUSY_*): claimed only by a compare-exchange from IDLE (the copy hook,
+     * the ui_task); a release point decides against it inside a short masked section; PENDING is
+     * settled by the holder (§5.11 row 3). The owed byte: a release point that found the word held
+     * and releases the cache records it here for the holder's settlement. */
+    volatile uint8_t eng_busy;
+    volatile uint8_t eng_cache_owed;
+    volatile uint8_t eng_outstanding;       /* one engine refresh queued and not yet through the copy hook */
+    uint8_t  eng_step_us_seen;              /* field 34 is sent once a step was drawn this boot */
+    uint32_t eng_thread;                    /* the engine thread's handle (0 = not made yet) */
+    uint32_t eng_flags;                     /* its event flags' handle (0 = not made yet) */
+    uint32_t eng_thread_cb[0x80u / 4u];     /* the thread's static control block (osThreadNew needs >= 0x70 B, §5.2) */
+    uint32_t eng_flags_cb[0x30u / 4u];      /* the flags' (osEventFlagsNew needs >= 0x20 B) */
+    uint32_t eng_stack[512u + 2u];          /* the thread's 2 KiB stack, plus 8 B so it can start 8-byte aligned
+                                             * whatever the block's own alignment (C1-decisions A.21) */
+    damage_motion_note eng_owed[DMG_ENG_SLOTS];     /* the copy hook's owed notify, one per slot (§5.8) */
+    volatile uint8_t eng_owed_mask;         /* bit n: eng_owed[n] waits for the refresh hook */
+    uint8_t  eng_ui_mask;                   /* bit n (0..3): eng_ui[n] holds a close; bit 4: eng_ui[4] a refusal */
+    uint8_t  eng_spare[2];
+    damage_motion_note eng_ui[DMG_ENG_SLOTS + 1u];  /* the ui_task's captures, sent after its let-down (A.2) */
+    volatile uint32_t eng_seq;              /* the notify-114 sequence: one atomic add per body (field 31 the last) */
+    volatile uint32_t eng_frames;           /* field 32: the thread's successful puts (A.11) */
+    volatile uint32_t eng_folds;            /* field 33: passed-over steps, failed tries and puts, lost claims */
+    uint32_t eng_last_step_us;              /* field 34: the last present's step-drawing µs */
+    uint8_t  eng_hook_buf[64];              /* the display task's field-114 send buffer */
+    uint8_t  eng_ui_buf[64];                /* the ui_task's */
+    /* The context-survival check (§5.9): the OS tick at the last get. peek reads it BEFORE the tick and
+     * refuses a context whose record is ahead of the tick (written by a boot that has since restarted). */
+    volatile uint32_t dmg_alive_tick;
+    volatile uint8_t dmg_reply_dropped;     /* telemetry field 11 bit 5: a package did not fit and was not sent */
 } customCfwContext;
 
 /* The busy handshake between a task that is USING a buffer and a task that wants it FREED.
@@ -251,8 +364,9 @@ typedef struct {
 #define CFW_CTX_SLOT  0x202a6270U    /* first word of the CFW-reserved TLSF tail */
 #define CFW_ALLOC_DIAG_SLOT 0x202a6274U /* second word: magic | sticky failure bit */
 #define CFW_ALLOC_DIAG_MAGIC 0xA110CA7EU
-#define CFW_CTX_MAGIC 0xC0FFEE6CU    /* bumped for the context layout change (Damage Phase 2 fields;
-                                      * again 2026-09-16: the two busy flags became one state word) */
+#define CFW_CTX_MAGIC 0xC0FFEE6DU    /* bumped for the context layout change (Damage Phase 2 fields;
+                                      * again 2026-09-16: the two busy flags became one state word;
+                                      * again for C1: the engine, the larger reply, the survival record) */
 
 #define FW_MS_TICK  (*(volatile uint32_t *)0x20074a34U)  /* firmware OS tick (SysTick chain): 1.024 per
                                                           * wall-clock ms, measured (Damage CLAIMS.md) */
@@ -272,3 +386,9 @@ uint32_t damage_cache_size(customCfwContext *ctx);            /* the texture cac
 int  damage_draw2_armed(customCfwContext *ctx);               /* flag bit 2 */
 int  damage_dispatch_v2(uint8_t *state, const uint8_t *src, uint32_t srclen, int present, void *rl);
 void damage_slots_free(damage_slot *slots, uint32_t *bytes);  /* free every slot of a set */
+/* damage_motion.c: the engine's busy word and its release points (Damage FIRMWARE.md §5.11 row 3) */
+static int  damage_engine_claim(customCfwContext *ctx);      /* compare-exchange IDLE -> ACTIVE: 1 won */
+static void damage_engine_letdown(customCfwContext *ctx);    /* ACTIVE -> IDLE, or settle a PENDING */
+static void damage_engine_release_point(customCfwContext *ctx, int cache_goes);
+static void damage_motion_close_meeting_range(customCfwContext *ctx, uint32_t lo, uint32_t hi);
+static int  damage_op_motion(uint8_t *state, const uint8_t *src, uint32_t srclen, int present, void *rl);

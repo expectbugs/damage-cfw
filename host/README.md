@@ -31,6 +31,11 @@ flashed or sent to a device. It is display-rendering test tooling.
   F1.5 cache-keep with its generation and CRC, the mode-16 self-test) byte for byte against expectations
   written from the contract text. The harness answers `settings HEX`, `respond HEX` and `dmg` for it and
   prints every message the patch code sends from the right lens.
+- C1 (Damage `FIRMWARE.md` §5): `test_damage_ext.py` also checks the riders (op 5 to 256 KiB, fields
+  27–29 over arenas the shim plants with `arena`, field 11 bit 5 through `toolong`), the engine's busy
+  word and its release points (`eng claim`, `eng letdown`, `eng plant`, `eng`, and `heap` for the
+  heap-13 frees) and the context-survival check (`alive REC` plants a record and asks peek, its twin and
+  get). The shim's header lists each command.
 - `run_self_test.py` runs the drawing vectors through the self-test path (mode 16) and checks that every
   step's scratch CRC and return code equal the normal path's expectations, on both lenses, with the live
   shadow untouched and nothing presented.
@@ -41,6 +46,9 @@ They live in Damage (`~/damagewm/firmware/vectors/`, format `FIRMWARE.md` §9). 
 inputs from the documented message formats (`firmware/make_vectors.py`, clean-room); this harness
 fills the expectations (`--write`) and checks them; Damage's `ConformanceVectorTest` runs the same
 files through its Kotlin simulator. For v1 (the installed firmware) the C is the reference.
+
+`DAMAGE_VECTORS=DIR` in the environment names another vector directory for all three scripts (a build
+that runs beside work in Damage's tree reads a frozen copy; `--dir` still wins for `run_vectors.py`).
 
 ```
 python3 host/run_vectors.py --write     # after Damage's make_vectors.py changes the inputs

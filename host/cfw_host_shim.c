@@ -56,6 +56,19 @@
  *                    the default), the A6N-G record at 0x0070afe4 (the partial entry must not be
  *                    called), or none. The modeled partial entry advances the cycle counter by
  *                    100 µs per row plus 300 µs, so a partial and a full transfer read differently.
+ *   heap             answers "heap FREES": the heap-13 frees so far (the cache, the scratch, the slots,
+ *                    the inflate's own blocks)
+ *   eng claim        C1: the engine's busy word claimed as the copy hook or the ui_task claims it; answers
+ *                    "eng claim R" (1 won, 0 lost)
+ *   eng letdown      its let-down (a PENDING word is settled)
+ *   eng plant        every engine slot set DRAWING, as open instances would be
+ *   eng              answers "eng WORD OWED CACHE OPEN": the word, the cache-release-owed byte, a cache
+ *                    allocated, the slots not EMPTY
+ *   alive REC        C1, the context-survival check: REC planted as the live context's record, then peek,
+ *                    its twin and get; answers "alive PEEK TWIN SAME UNCHANGED RECORD"
+ *   arena            C1: plants a TLSF block chain in arenas 20 and 27 (free 0x1000, used 0x2000, free the
+ *                    rest) and their descriptors, so telemetry fields 8/9 and 28/29 have something to walk
+ *   toolong          C1: one package too long for its buffer through the patch code's sender
  * Every message the patch code sends answers "send TYPE SID HEX" — from the RIGHT lens
  * only: the stock senders refuse on the left lens (FUN_00475b14 -> FUN_0046f258 -> 8), and
  * so does h_send, so a test sees what the phone would.
@@ -85,6 +98,12 @@ int settings_decode_wrapper(void *stream, const void *fields, void *dest);
 int settings_send_wrapper(int type, int sid, unsigned char *buf, unsigned len);
 int damage_refresh_hook(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f);
 void host_damage_state(uint32_t *out);
+int host_engine_claim(void);
+void host_engine_letdown(void);
+void host_engine_plant(void);
+void host_engine_state(uint32_t *out);
+int host_survival(uint32_t rec, uint32_t *out);
+void host_send_toolong(void);
 
 /* ---- fixed regions (addresses from the patch sources) ---- */
 #define CODE_BASE   0x00438000u   /* stock main app load address */
@@ -114,6 +133,7 @@ static int split_jobs = 0, refresh_pending = 0;   /* the copy and the refresh of
 static uint32_t pending_refresh[6];
 static uint32_t held_args[6];
 static unsigned presents, gate_takes, gate_gives, bmp_calls, stock_copies, panel_refreshes, partial_refreshes;
+static unsigned heap_frees;
 static uint32_t partial_last_a, partial_last_b, partial_last_x0, partial_last_y0, partial_last_x1, partial_last_y1;
 #define OPS_JBD4010 0x0070b024u
 #define OPS_A6NG    0x0070afe4u
@@ -239,7 +259,7 @@ static void *h_malloc(uint32_t n) {
 }
 static void h_free(void *p) { (void)p; }
 static void *h_heap_malloc(uint32_t desc, uint32_t n) { (void)desc; return malloc(n); }
-static void h_heap_free(uint32_t desc, void *p) { (void)desc; free(p); }
+static void h_heap_free(uint32_t desc, void *p) { (void)desc; if (p) heap_frees++; free(p); }
 static int h_send(int t, int sid, unsigned char *b, unsigned l) {
     if (lens_side == 2) return 8;     /* FUN_00475b14 / FUN_00475c1a: the left lens does not send */
     printf("send %d %d ", t, sid);
@@ -310,6 +330,18 @@ static void install(void) {
     uint16_t w = 576, h = 288;
     memcpy(state + 0x08, &a, 4); memcpy(state + 0x0c, &b, 4);
     memcpy(state + 0x40, &w, 2); memcpy(state + 0x42, &h, 2); memcpy(state + 0x44, &cap, 4);
+}
+
+/* A TLSF arena's physical block chain as malloc.c tlsf_arena_walk reads it: the size/status words
+ * start 0xc74 bytes in (the control structure), bit 0 = free; a free block of 0x1000, a used one of
+ * 0x2000, a free one of the rest, and the zero word at the arena's end - 4. */
+static void plant_arena(uint32_t base, uint32_t size) {
+    uint32_t p = base + 0x0c74u, end = base + size;
+    *(uint32_t *)(uintptr_t)p = 0x1000u | 1u; p += 0x1004u;
+    *(uint32_t *)(uintptr_t)p = 0x2000u;      p += 0x2004u;
+    uint32_t rest = end - 8u - p;
+    *(uint32_t *)(uintptr_t)p = rest | 1u;    p += rest + 4u;
+    *(uint32_t *)(uintptr_t)p = 0u;
 }
 
 /* One pass over the line (2026-11-12): a `sscanf(s + i, "%2x")` per byte measured the rest of the
@@ -416,6 +448,32 @@ int main(void) {
             d[17] = partial_refreshes;
             printf("dmg %u %u %u %u %u %u %u %u %08x %u %u %u %u %u %u %u %u %u %u %u\n", d[0], d[1], d[2], d[3], d[4], d[5],
                    d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19]);
+        } else if (!strncmp(line, "heap", 4)) {
+            printf("heap %u\n", heap_frees);
+        } else if (!strncmp(line, "eng claim", 9)) {
+            printf("eng claim %d\n", host_engine_claim());
+        } else if (!strncmp(line, "eng letdown", 11)) {
+            host_engine_letdown();
+        } else if (!strncmp(line, "eng plant", 9)) {
+            host_engine_plant();
+        } else if (!strncmp(line, "eng", 3)) {
+            uint32_t e[4] = {0};
+            host_engine_state(e);
+            printf("eng %u %u %u %u\n", e[0], e[1], e[2], e[3]);
+        } else if (!strncmp(line, "alive ", 6)) {
+            uint32_t a[5] = {0};
+            if (!host_survival((uint32_t)strtoul(line + 6, 0, 10), a)) { printf("error alive no context\n"); continue; }
+            printf("alive %u %u %u %u %u\n", a[0], a[1], a[2], a[3], a[4]);
+        } else if (!strncmp(line, "arena", 5)) {
+            /* arena 20: the word stock keeps its base in (damage_ext.c reads 0x20074abc); arena 27: its
+             * heap descriptor at 0x20000338 (+4 the pool, +0x10 the size, +0x14 the base: malloc.c) */
+            *(uint32_t *)(uintptr_t)0x20074abcu = 0x20208e70u;
+            plant_arena(0x20208e70u, 0x00070800u);
+            uint32_t *d27 = (uint32_t *)(uintptr_t)0x20000338u;
+            d27[1] = 0x20279670u; d27[4] = 0x0002cc00u; d27[5] = 0x20279670u;
+            plant_arena(0x20279670u, 0x0002cc00u);
+        } else if (!strncmp(line, "toolong", 7)) {
+            host_send_toolong();
         } else if (!strncmp(line, "ops ", 4)) {
             *(uint32_t *)(uintptr_t)PANEL_OPS_WORD = !strncmp(line + 4, "jbd", 3) ? OPS_JBD4010
                                                    : !strncmp(line + 4, "a6ng", 4) ? OPS_A6NG : 0u;
