@@ -26,7 +26,8 @@ commit.
   with the function offsets. `build_cfw.sh` and `patches/cfw_patches.json` carry the new pin.
 - `tools/verify.py`: the offline check before any flashing conversation — stock hash, the pinned
   output, reproducibility with the local clang, openCFW's Thumb-bit audit, the flasher's own size
-  guard, and the list of every changed site with its run address and containing function.
+  guard, and the list of every changed site with its run address and containing function (since C1:
+  compared with the installed build's, the display task's stack and the masked section — below).
 - `host/`: the patch sources compiled for 32-bit x86 with the firmware's addresses mapped, the
   conformance-vector runner, the self-test runner and the contract tests (`host/README.md`). The
   two ARM-assembly entry shims sit under `#ifndef CFW_HOST`; the glasses build is byte-identical
@@ -171,6 +172,16 @@ commit.
   `damage_motion.c`. Pin **`40315503…`** (32 entries, a 77,440-byte block, 26 Thumb branches — the gate try
   added — 347 KB below the OTA flag; the installed image's 25 sites, none new). `test_damage_ext.py` 177
   checks; the frozen vectors differ only in the same two steps.
+- **Build C1, the host runner and the build checks (F3, 2026-11-15), on `c1`; no patch source changed (pin
+  `40315503…` stands):** `host/run_vectors.py` runs the C1 vector format (Damage `FIRMWARE.md` §5.10: the
+  `wake` op; the `features` key, a vector run only on a build reporting exactly those bits; `N`, `W`, `G` in
+  every step of such a vector — `host/README.md`), `host/run_self_test.py` skips the engine vectors by rule
+  with a count and sends mode 25 live, and `tools/verify.py` gains three steps: 6 compares every code site
+  with the installed build's patch set (`--installed`, default `damage`) and fails on a new one; 7 is the
+  display task's stack check (the sources compiled again with `-fstack-usage` in a temporary directory, equal
+  to the committed block; the hook's frame against the 270 B its in-frame stock copy leaves, the worst path
+  against 0x800, the stock path a tail call); 8 prints the disassembly of every function holding `msr
+  basepri` and fails on a call, a return or a branch out between the raise and its restore.
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).

@@ -216,3 +216,10 @@ uint32_t host_engine_wake_stale(void) {
     ctx->dmg_alive_tick = rec;
     return w;
 }
+
+/* ---- C1 F3: the runner's features key ------------------------------------------------------------------ */
+
+/* The DamageCaps feature bits this build reports (field 110's field 3, damage_ext.c DMG_FEATURES). */
+uint32_t host_features(void) {
+    return DMG_FEATURES;
+}

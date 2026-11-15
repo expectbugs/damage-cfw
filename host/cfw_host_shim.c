@@ -96,6 +96,10 @@
  *   ctxslot 0|1      0: the context's slot word hidden (peek answers 0, the hook's no-context path); 1: restored
  *   stalewake        one engine wake on a context the survival check refuses (its record put ahead for the
  *                    call); answers "stalewake W"
+ *   features         C1 (F3): answers "features N", the DamageCaps feature bits this build reports (field 110's
+ *                    3, DMG_FEATURES): run_vectors.py runs a vector carrying a "features" key only on a build
+ *                    whose bits are the key's
+ *   threadfail 0|1   C1 (F3): 1 makes osThreadNew answer a null handle (bit 1 of `engnull`; the flags kept)
  * Every message the patch code sends answers "send TYPE SID HEX" — from the RIGHT lens
  * only: the stock senders refuse on the left lens (FUN_00475b14 -> FUN_0046f258 -> 8), and
  * so does h_send, so a test sees what the phone would.
@@ -141,6 +145,7 @@ void host_engine_stat(uint32_t *out);
 void host_engine_counts(uint32_t n, uint32_t *out);
 void host_ctx_slot(int show);
 uint32_t host_engine_wake_stale(void);
+uint32_t host_features(void);
 
 /* ---- fixed regions (addresses from the patch sources) ---- */
 #define CODE_BASE   0x00438000u   /* stock main app load address */
@@ -569,6 +574,10 @@ int main(void) {
                     printf("%x", (x & 1u) ? (b & 15u) : (b >> 4));
                 }
             printf("\n");
+        } else if (!strncmp(line, "features", 8)) {
+            printf("features %u\n", host_features());
+        } else if (!strncmp(line, "threadfail ", 11)) {
+            os_null = line[11] != '0' ? (os_null | 2u) : (os_null & ~2u);
         } else if (!strncmp(line, "engnull ", 8)) {
             os_null = (unsigned)strtoul(line + 8, 0, 10);
         } else if (!strncmp(line, "engos", 5)) {

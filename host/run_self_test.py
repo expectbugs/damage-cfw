@@ -12,8 +12,12 @@ through Damage's simulator (`ConformanceVectorTest`, the self-test form).
     python3 host/run_self_test.py v1-batch v1-copy     # a subset
 
 Vectors that release the lease (v1-lease, v2-cachesize, v2-flags) are skipped: the self-test
-needs the lease held throughout (an acquire inside a vector is fine: the runner holds one). A cache write (mode
-12 or 19) inside a vector is sent as a LIVE message, not a step — a step writing the cache
+needs the lease held throughout (an acquire inside a vector is fine: the runner holds one). C1 (Damage
+FIRMWARE.md §5.10): a vector carrying an engine wake ({"wake": true}) or a mode-26 message — alone or
+inside a batch — has no self-test form either (a step presents nothing, and a motion program in a step is
+refused, 8): it is skipped by that rule, by name, and counted; so is a vector whose "features" key is not
+this build's (run_vectors.py's rule). A cache write (mode 12, 19 or — C1, §5.9 — the deflated 25) inside a
+vector is sent as a LIVE message, not a step — a step writing the cache
 is refused by design, and the draws that follow read the live cache (13/14/17/18 do) — so
 its return code is the normal path's and the scratch is untouched. The Phase 2 control ops
 in a vector ({"flags": N}, {"cachesize": KiB}) go to the lens AT THEIR OWN POSITION, as they do
@@ -28,6 +32,33 @@ sys.path.insert(0, str(HERE))
 import run_vectors
 
 SKIP = {"v1-lease"}          # the lapse inside it refuses the step itself, not the message: no self-test form
+LIVE = (12, 19, 25)          # the cache writes: sent live, never in a step (25: C1, Damage FIRMWARE.md §5.9)
+MOTION = 26                  # C1's mode 26: no self-test form (Damage FIRMWARE.md §5.10)
+
+def _modes(msg):
+    """The mode bytes of one message: its own and, for a batch (mode 8: [8][count][len16 LE][sub]...,
+    zlib_glue.c), each sub-message's, as far as its structure reads."""
+    b = bytes.fromhex(msg)
+    if not b: return []
+    out = [b[0] & 0x7F]
+    if out[0] == 8 and len(b) >= 2:
+        pos = 2
+        for _ in range(b[1]):
+            if pos + 2 > len(b): break
+            n = b[pos] | b[pos + 1] << 8
+            pos += 2
+            if n < 1 or pos + n > len(b): break
+            out.append(b[pos] & 0x7F)
+            pos += n
+    return out
+
+def no_form(vec):
+    """Why a vector has no self-test form by rule (C1), or None."""
+    for st in vec["steps"]:
+        for op in st["ops"]:
+            if "wake" in op: return "an engine wake"
+            if "msg" in op and MOTION in _modes(op["msg"]): return "a mode-26 message"
+    return None
 ZERO_CRC = f"{zlib.crc32(bytes(153600)) & 0xFFFFFFFF:08x}"
 FC_ACQUIRE = bytes([ord('F'), ord('C'), 1, 5, 1, 0]).hex()
 
@@ -44,7 +75,7 @@ def run_lens(vec, lens):
         for op in st["ops"]:
             if "msg" in op:
                 mode = int(op["msg"][:2], 16) & 0x7f
-                lines.append(("msg " if mode in (12, 19) else "msg 1001") + op["msg"]); n += 1
+                lines.append(("msg " if mode in LIVE else "msg 1001") + op["msg"]); n += 1
             elif "tick" in op:
                 lines.append(f"tick {int(op['tick'])}")
             elif "flags" in op:
@@ -84,17 +115,28 @@ def main(argv):
     files = sorted(run_vectors.DEFAULT_DIR.glob("*.json"))
     if argv: files = [f for f in files if f.stem in argv]
     run_vectors.build()
+    feats = run_vectors.build_features()
     bad = 0
     ran = 0
+    skips = {"by name": [], "engine (C1)": [], "features": [], "lease release": []}
     for f in files:
         vec = json.loads(f.read_text())
         if vec["name"] in SKIP:
-            print(f"  skip  {vec['name']} (lease or cache vector)"); continue
+            skips["by name"].append(vec["name"])
+            print(f"  skip  {vec['name']} (by name: the lapse inside it refuses the step itself)"); continue
+        if "features" in vec and int(vec["features"]) != feats:
+            skips["features"].append(vec["name"])
+            print(f"  skip  {vec['name']} (written for features {int(vec['features'])}, this build reports {feats})"); continue
+        why = no_form(vec)
+        if why:
+            skips["engine (C1)"].append(vec["name"])
+            print(f"  skip  {vec['name']} (no self-test form: {why})"); continue
         bad_before = bad
         skipped = False
         for lens in ("L", "R"):
             res = run_lens(vec, lens)
             if res is None:
+                skips["lease release"].append(vec["name"])
                 print(f"  skip  {vec['name']} (a lease release inside it)"); skipped = True; break
             for i, (crc, rcs, live, presents, ref) in enumerate(res):
                 exp = vec["steps"][i]["expect"]
@@ -108,6 +150,7 @@ def main(argv):
         ran += 1
         if bad == bad_before: print(f"  PASS  {vec['name']}: {len(vec['steps'])} steps through the self-test, both lenses, nothing presented")
     if ran == 0: bad += 1; print("  FAIL  no vector ran through the self-test")
+    print(f"  skipped {sum(len(v) for v in skips.values())}: " + "; ".join(f"{k} {len(v)}" for k, v in skips.items()))
     print(f"RESULT: {bad} mismatch(es)" if bad else f"RESULT: the self-test path agrees with the normal path ({ran} vectors)")
     return 1 if bad else 0
 

@@ -14,10 +14,26 @@ patch list turns it into the custom image. This script proves, on this machine:
      (the flasher's own check_mainapp_fits_mram, not a reimplementation)
   6. the list of changed sites, each with its run address and, when the decompile
      corpus is present, the function it sits in — the review aid for FORK.md's
-     "no boot-path sites" rule; nothing here judges the list, a person reads it
+     "no boot-path sites" rule — and each code site compared with the installed
+     build's (the patch set at --installed REF, default the branch `damage`, whose pin
+     is the image on the glasses): a code site the installed build does not have FAILS
+     (FORK.md §3.1: a new site is reviewed by a person and the reference moved once it
+     is installed); a site whose bytes changed is listed, not judged
+  7. the display task's stack (Damage FIRMWARE.md §5.2, §5.10; HANDOFF §81 ruling 6):
+     the patch sources compiled again with the build's flags plus -fstack-usage into a
+     temporary directory (the code must equal the committed block: codegen unchanged),
+     the copy hook's frame, its static callees' deepest chains (bl and branches to other
+     functions; calls through a register are listed, not followed), the hook's stock path
+     a tail call `bx r0` to 0x0046CA15 with its frame released, and the task's worst path
+     56 + hook + max(stock copy chain, deepest callee) + exception frames against 0x800
+  8. the masked section (Damage FIRMWARE.md §5.11 row 3; COMMON's bound): every
+     function of that object holding `msr basepri` is disassembled (llvm-objdump) and
+     printed; between each raise and its restore there must be a test and a write and no
+     call (bl, blx, svc), no return and no branch that leaves the section
 
     python3 tools/verify.py                       # stock image at ./g2_2.2.6.10.bin
     python3 tools/verify.py --stock PATH --no-regen
+    python3 tools/verify.py --installed REF       # compare the sites with another ref's patch set
 
 Exit status is non-zero if any check fails. A pass does NOT authorise flashing:
 that takes Adam's in-the-moment go and the dry-run staircase (DAMAGE.md).
@@ -32,6 +48,18 @@ FLASHER = ROOT / "g2flash.py"
 DEFAULT_STOCK = ROOT / "g2_2.2.6.10.bin"
 DEFAULT_AUDIT = pathlib.Path.home() / "damagewm/reference/evenRealities-openCFW/g2/tools/thumb_branch_audit.py"
 DEFAULT_CORPUS = pathlib.Path.home() / "damagewm/reference/evenRealities-openCFW/g2/research/corpus/apollo-main/ghidra/decomp/functions.jsonl"
+DEFAULT_INSTALLED = "damage"            # the branch whose pin is the image installed on the glasses (DAMAGE.md)
+LLVM_OBJDUMP = ["llvm-objdump", "/usr/lib/llvm/22/bin/llvm-objdump"]
+
+# Step 7's figures (Damage FIRMWARE.md §5.2's table, graded there):
+TASK_STACK = 0x800        # V: the display task FUN_00473C44's stack, attr 0x0075381C, created at 0x00473962
+TASK_FRAME = 56           # V: its frame at the copy call (push {r4,lr}; sub sp,#0x30)
+STOCK_COPY_CHAIN = 1512   # I: the stock copy FUN_0046CA14's deepest static chain (an 832-B log formatter, FUN_0044D25C)
+EXC_FRAMES = 210          # I: exception and context frames
+STOCK_COPY = 0x0046CA15   # the stock copy's entry (Thumb bit set), the hook's tail call
+HOOK = "display_copy_hook"
+ENGINE_FN = "damage_engine_present"
+THREAD_FN = "damage_engine_thread"
 
 def sha(b): return hashlib.sha256(b).hexdigest()
 
@@ -57,6 +85,7 @@ def main(argv):
     stock_path = pathlib.Path(opt("--stock", str(DEFAULT_STOCK)))
     audit_path = pathlib.Path(opt("--audit", str(DEFAULT_AUDIT)))
     corpus_path = pathlib.Path(opt("--corpus", str(DEFAULT_CORPUS)))
+    installed_ref = opt("--installed", DEFAULT_INSTALLED)
     regen = "--no-regen" not in args
     r = Report()
 
@@ -135,7 +164,7 @@ def main(argv):
     except Exception as exc:                 # report, never mask
         r.check("check_mainapp_fits_mram", False, str(exc))
 
-    print("== 6. changed sites (for a person to review) ==")
+    print("== 6. changed sites, against the installed build's ==")
     funcs = []
     if corpus_path.exists():
         for line in corpus_path.open():
@@ -148,16 +177,65 @@ def main(argv):
             if lo <= addr <= hi: return name
         return "-"
     app_start = comp_off + 128
+    def code_sites(patches):
+        return {p["offset"]: p for p in patches
+                if p["old"] != "" and app_start + pc.APP_PREAMBLE <= p["offset"] < app_start + old_ps
+                and "crc" not in p["desc"] and "preamble" not in p["desc"]}
+    inst = subprocess.run(["git", "-C", str(ROOT), "show", f"{installed_ref}:patches/cfw_patches.json"],
+                          capture_output=True, text=True)
+    inst_sites = None
+    if inst.returncode != 0:
+        r.check(f"the installed build's patch set at {installed_ref}", False, inst.stderr.strip())
+    else:
+        inst_spec = json.loads(inst.stdout)
+        r.note(f"installed build: {installed_ref}, pin {inst_spec['output_sha256'][:16]}…")
+        if inst_spec["base_sha256"] != spec["base_sha256"]:
+            r.check("the installed build has the same stock base", False, "different base images: the sites cannot be compared")
+        else:
+            inst_sites = code_sites(inst_spec["patches"])
+    cand_sites = code_sites(spec["patches"])
+    new_sites, changed = [], 0
     for p in spec["patches"]:
         off = p["offset"]
         if p["old"] == "":
             print(f"    append   @file 0x{off:07x}  {len(p['new']) // 2:,} B  {p['desc']}")
-        elif app_start + pc.APP_PREAMBLE <= off < app_start + old_ps and "crc" not in p["desc"] and "preamble" not in p["desc"]:
+        elif off in cand_sites:
             run = off + pc.DELTA
-            print(f"    code     @run  0x{run:08x}  in {owner(run):14s} {p['desc']}")
+            tag = "?"
+            if inst_sites is not None:
+                q = inst_sites.get(off)
+                if q is None or len(q["old"]) != len(p["old"]):
+                    tag = "NEW"; new_sites.append(f"0x{run:08x} {p['desc']}")
+                elif q["new"] != p["new"]:
+                    tag = "bytes"; changed += 1
+                else:
+                    tag = "same"
+            print(f"    code {tag:5s} @run  0x{run:08x}  in {owner(run):14s} {p['desc']}")
         else:
             print(f"    metadata @file 0x{off:07x}  {p['desc']}")
     if not funcs: r.note(f"decompile corpus not found at {corpus_path}: function names omitted")
+    if inst_sites is not None:
+        gone = [f"0x{o + pc.DELTA:08x}" for o in inst_sites if o not in cand_sites]
+        if gone: r.note(f"{len(gone)} installed site(s) not in this build: {', '.join(gone)}")
+        r.check(f"no code site the installed build lacks ({len(cand_sites)} sites: "
+                f"{len(cand_sites) - len(new_sites) - changed} same, {changed} with changed bytes, {len(new_sites)} new)",
+                not new_sites, "new: " + "; ".join(new_sites) + " — review each against FORK.md §3.1 (no new site on "
+                "a boot-time path) before anything else")
+
+    # Steps 7 and 8 read the build's own code: the sources compiled again with build.py's flags into a
+    # temporary directory (never the fork's obj/), with -fstack-usage, which writes a .su beside the
+    # object and changes no code — checked by comparing the blob with the committed block.
+    built = None
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            built = compile_for_checks(pathlib.Path(td), spec, r, pc, old_ps)
+        except Exception as exc:              # report, never mask
+            r.check("the sources compiled for steps 7 and 8", False, f"{type(exc).__name__}: {exc}")
+        if built is not None:
+            print("== 7. the display task's stack ==")
+            stack_check(built, r)
+            print("== 8. the masked section ==")
+            masked_check(built, r)
 
     print()
     if r.fails:
@@ -165,6 +243,204 @@ def main(argv):
         return 1
     print("RESULT: all checks passed. This does NOT authorise flashing (DAMAGE.md).")
     return 0
+
+# ---- steps 7 and 8 -------------------------------------------------------------------------------
+
+def objdump_tool():
+    import shutil
+    for t in LLVM_OBJDUMP:
+        w = shutil.which(t) or (t if os.path.isabs(t) and os.access(t, os.X_OK) else None)
+        if w: return w
+    raise RuntimeError(f"llvm-objdump not found (looked for {', '.join(LLVM_OBJDUMP)})")
+
+def compile_for_checks(td, spec, r, pcm, old_ps):
+    """Compile patches_main.c as gen_patches.py does (build.py's flags and blob layout) plus -fstack-usage,
+    into td. Returns {obj, su, funcs, base, dis} or None."""
+    build = load_module("build_for_verify", PATCHES / "build.py")
+    build.OBJ_DIR = str(td)
+    blob, funcs, _ = build.compile_text(str(PATCHES / "patches_main.c"), extra=("-fstack-usage",))
+    obj, su = td / "patches_main.o", td / "patches_main.su"
+    append = [p for p in spec["patches"] if p["old"] == ""]
+    blob_off = pcm.align_up(old_ps, pcm.BLOB_ALIGN)
+    base = pcm.mram_addr(blob_off)
+    committed = bytes.fromhex(append[0]["new"])[blob_off - old_ps:] if len(append) == 1 else b""
+    r.check(f"steps 7-8 read the committed block's code (the compile with -fstack-usage gives the same "
+            f"{len(blob):,} B; run base 0x{base:08x})", committed == blob,
+            "the sources and the committed patch set differ (run ./build_cfw.sh --update-patches), or "
+            "-fstack-usage changed the code: steps 7 and 8 describe the sources, not the image")
+    if not su.exists():
+        r.check("-fstack-usage wrote its report", False, f"no {su.name}"); return None
+    dis = subprocess.run([objdump_tool(), "-d", "--no-show-raw-insn", str(obj)], capture_output=True, text=True)
+    if dis.returncode != 0:
+        r.check("llvm-objdump ran", False, dis.stderr.strip()[-300:]); return None
+    return {"obj": obj, "su": su.read_text(), "funcs": funcs, "base": base, "dis": dis.stdout}
+
+INSN = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$")
+FUNC = re.compile(r"^([0-9a-f]+) <([^>]+)>:$")
+
+def parse_dis(text):
+    """{function: [(addr, mnemonic, operands)]} from llvm-objdump -d output of one object."""
+    out, cur = {}, None
+    for line in text.splitlines():
+        m = FUNC.match(line)
+        if m: cur = m.group(2); out[cur] = []; continue
+        m = INSN.match(line)
+        if m and cur is not None:
+            out[cur].append((int(m.group(1), 16), m.group(2), m.group(3).split("@")[0].strip()))
+    return out
+
+BRANCH = re.compile(r"^(b|bl|blx|cbz|cbnz)(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?(\.w|\.n)?$")
+TARGET = re.compile(r"0x([0-9a-f]+)\s*<([^>+]+)(\+0x[0-9a-f]+)?>")
+
+def branch_target(mn, ops):
+    """(address, symbol, offset-in-symbol) of a direct branch, or None."""
+    if not BRANCH.match(mn): return None
+    t = TARGET.search(ops)
+    if not t: return None
+    return int(t.group(1), 16), t.group(2), int(t.group(3)[1:], 16) if t.group(3) else 0
+
+def frames(su_text):
+    """{function: (bytes, qualifier)} from a -fstack-usage report."""
+    out = {}
+    for line in su_text.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3:
+            out[parts[0].rsplit(":", 1)[-1]] = (int(parts[1]), parts[2].strip())
+    return out
+
+def reg_constants(insns, i, reg):
+    """The constant a movw/movt pair put in `reg` before instruction i (searching back a few), or None."""
+    lo = hi = None
+    for _, mn, ops in reversed(insns[max(0, i - 8):i]):
+        o = [x.strip() for x in ops.split(",")]
+        if len(o) == 2 and o[0] == reg:
+            if mn.startswith("movw") and lo is None: lo = int(o[1].lstrip("#"), 0)
+            elif mn.startswith("movt") and hi is None: hi = int(o[1].lstrip("#"), 0)
+    return (hi << 16 | lo) if lo is not None and hi is not None else None
+
+def stack_check(b, r):
+    fr = frames(b["su"])
+    dis = parse_dis(b["dis"])
+    calls, indirect = {}, {}
+    for f, insns in dis.items():
+        cs, ind = set(), []
+        for i, (a, mn, ops) in enumerate(insns):
+            t = branch_target(mn, ops)
+            if t and t[1] != f: cs.add(t[1])             # a call, or a branch into another function (a tail call)
+            elif mn.startswith("blx") or (mn.startswith("bx") and "lr" not in ops):
+                reg = ops.split()[0] if ops else "?"
+                k = reg_constants(insns, i, reg)
+                ind.append(f"{mn} {reg}" + (f" = 0x{k:08x}" if k is not None else ""))
+        calls[f], indirect[f] = cs, ind
+    memo, onpath = {}, set()
+    def depth(f):
+        """(bytes, chain) of f's deepest static chain, f's own frame included."""
+        if f in memo: return memo[f]
+        if f in onpath: raise RuntimeError(f"a cycle in the static call graph through {f}: unbounded")
+        if f not in fr: raise RuntimeError(f"no -fstack-usage frame for {f}")
+        size, qual = fr[f]
+        if qual != "static": raise RuntimeError(f"{f}'s frame is {qual} ({size} B): not bounded at build")
+        onpath.add(f)
+        best = (0, [])
+        for c in sorted(calls.get(f, ())):
+            d = depth(c)
+            if d[0] > best[0]: best = d
+        onpath.discard(f)
+        memo[f] = (size + best[0], [f"{f} {size}"] + best[1])
+        return memo[f]
+    def walk_indirect(f, seen):
+        if f in seen: return []
+        seen.add(f)
+        out = [f"{f}: {x}" for x in indirect.get(f, ())]
+        for c in sorted(calls.get(f, ())): out += walk_indirect(c, seen)
+        return out
+    try:
+        hook = fr[HOOK][0]
+        r.note(f"{HOOK}'s frame: {hook} B ({fr[HOOK][1]})")
+        eng = depth(ENGINE_FN)
+        r.note(f"the engine path: {eng[0]} B = " + " -> ".join(eng[1]))
+        callee = max((depth(c) for c in calls[HOOK]), key=lambda d: d[0], default=(0, []))
+        r.note(f"the hook's deepest static callee chain: {callee[0]} B = " + " -> ".join(callee[1]))
+        ind = walk_indirect(HOOK, set())
+        if ind: r.note("calls through a register under the hook, not followed (stock code): " + "; ".join(ind))
+        room = TASK_STACK - TASK_FRAME - STOCK_COPY_CHAIN - EXC_FRAMES
+        r.check(f"the hook's frame {hook} B fits the room its in-frame stock copy (the fb == 0 path) leaves, "
+                f"{room} B = 0x{TASK_STACK:x} - {TASK_FRAME} - {STOCK_COPY_CHAIN} - {EXC_FRAMES}", hook <= room)
+        worst = TASK_FRAME + hook + max(STOCK_COPY_CHAIN, callee[0]) + EXC_FRAMES
+        r.check(f"the display task's worst path {worst} B = {TASK_FRAME} + {hook} + max({STOCK_COPY_CHAIN} stock copy, "
+                f"{callee[0]} deepest callee; the engine path {eng[0]}) + {EXC_FRAMES} <= 0x{TASK_STACK:x}",
+                worst <= TASK_STACK, f"{worst - TASK_STACK} B over")
+        # the hook's stock path: a tail call — r0 = the stock copy, the frame released (pop restores lr,
+        # not pc), then bx r0
+        tails, inframe = 0, 0
+        insns = dis[HOOK]
+        for i, (a, mn, ops) in enumerate(insns):
+            if mn == "bx" and ops.split()[0] == "r0" and reg_constants(insns, i, "r0") == STOCK_COPY:
+                between = [x for x in insns[max(0, i - 6):i]]
+                if any(m.startswith("pop") and "lr" in o and "pc" not in o for _, m, o in between): tails += 1
+            if mn == "blx" and ops.split()[0] == "r0" and reg_constants(insns, i, "r0") == STOCK_COPY:
+                inframe += 1
+        # §5.2 (V): the stock path is a tail call and the one in-frame stock copy is the fb == 0 path's; a
+        # second in-frame copy is a stock path that stopped being a tail call (its copy runs under the hook)
+        r.check(f"the hook's stock path is a tail call: `pop {{…, lr}}; bx r0` to 0x{STOCK_COPY:08x} "
+                f"({tails} found), and its one in-frame copy is the fb == 0 path's ({inframe} found)",
+                tails >= 1 and inframe == 1)
+        thr = depth(THREAD_FN) if THREAD_FN in fr else None
+        if thr:
+            ti = walk_indirect(THREAD_FN, set())
+            r.note(f"the engine thread's own static Damage frames (its 2,048-B stack; not a check): {thr[0]} B = "
+                   + " -> ".join(thr[1]) + (" — through a register, not walked: " + "; ".join(ti) if ti else ""))
+    except (RuntimeError, KeyError) as exc:
+        r.check("the stack walk", False, f"{type(exc).__name__}: {exc}")
+
+def masked_check(b, r):
+    dis = parse_dis(b["dis"])
+    base = b["base"]
+    found = 0
+    for f, insns in dis.items():
+        msr = [i for i, (_, mn, ops) in enumerate(insns) if mn.startswith("msr") and "basepri" in ops]
+        if not msr: continue
+        found += 1
+        lo, hi = insns[0][0], insns[-1][0]
+        print(f"    {f} (run 0x{base + lo:08x}):")
+        for a, mn, ops in insns:
+            ops = re.sub(r"0x([0-9a-f]+)(?=\s*<)", lambda m: f"0x{base + int(m.group(1), 16):08x}", ops)
+            print(f"      {base + a:08x}  {mn:10s} {ops}")
+        if len(msr) % 2:
+            r.check(f"{f}: every BASEPRI raise has its restore", False, f"{len(msr)} msr basepri"); continue
+        for k in range(0, len(msr), 2):
+            i0, i1 = msr[k], msr[k + 1]
+            a0, a1 = insns[i0][0], insns[i1][0]
+            inside = insns[i0 + 1:i1]
+            bad, tests, loads, stores = [], 0, 0, 0
+            for a, mn, ops in inside:
+                t = branch_target(mn, ops)
+                if mn.startswith(("bl", "blx", "svc", "bkpt", "udf")) and not mn.startswith(("ble", "blt", "bls", "blo")):
+                    bad.append(f"{base + a:08x} {mn} {ops} (a call)")
+                elif mn.startswith("bx") or (mn.startswith("pop") and "pc" in ops) or \
+                        (mn.startswith("ldr") and ops.startswith("pc")) or mn.startswith(("tbb", "tbh")):
+                    bad.append(f"{base + a:08x} {mn} {ops} (leaves the function)")
+                elif t is not None and not (a0 < t[0] <= a1):
+                    bad.append(f"{base + a:08x} {mn} {ops} (leaves the section)")
+                elif t is None and BRANCH.match(mn):
+                    bad.append(f"{base + a:08x} {mn} {ops} (a branch whose target is not read)")
+                if mn.startswith(("cmp", "cmn", "tst", "teq", "cbz", "cbnz", "it")): tests += 1
+                if mn.startswith(("ldr", "ldrex")): loads += 1
+                if mn.startswith(("str", "strex")): stores += 1
+            # the raise sets 0x30 (ulPortRaiseBASEPRI's value, FUN_005FA0A4) and the restore writes back the
+            # register an earlier `mrs rX, basepri` saved
+            rr = insns[i0][2].split(",")[-1].strip()
+            sr = insns[i1][2].split(",")[-1].strip()
+            val = next((int(o.split(",")[1].strip().lstrip("#"), 0) for _, m, o in reversed(insns[:i0])
+                        if m.startswith("mov") and o.split(",")[0].strip() == rr and "#" in o), None)
+            saved = any(m.startswith("mrs") and o.replace(" ", "") == f"{sr},basepri" for _, m, o in insns[:i0])
+            if val != 0x30: bad.append(f"the raise writes {rr} = {val if val is None else hex(val)}, not 0x30")
+            if not saved: bad.append(f"the restore writes {sr}, which no earlier `mrs {sr}, basepri` saved")
+            r.check(f"{f}: the section 0x{base + a0:08x}..0x{base + a1:08x} ({len(inside)} instructions; raised to "
+                    f"0x30, restored from the saved value) holds a test and a write ({tests} tests, {loads} loads, "
+                    f"{stores} stores) and no call, return or branch out", not bad and tests > 0 and stores > 0,
+                    "; ".join(bad) or "no test or no write inside: not a decision")
+    r.check(f"the build has its masked section ({found} function(s) hold `msr basepri`)", found >= 1)
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))

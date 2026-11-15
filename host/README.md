@@ -52,6 +52,15 @@ flashed or sent to a device. It is display-rendering test tooling.
 - `run_self_test.py` runs the drawing vectors through the self-test path (mode 16) and checks that every
   step's scratch CRC and return code equal the normal path's expectations, on both lenses, with the live
   shadow untouched and nothing presented.
+- C1 F3, the runners (Damage `FIRMWARE.md` §5.10; the build's decisions A.1, A.3): `run_vectors.py` takes the
+  `{"wake": true}` op (the shim's `wake`) and a vector's `"features"` key — such a vector runs only on a build
+  whose DamageCaps feature bits (the shim's `features`) are the key's, else it is listed as NOT RUN and the
+  exit is non-zero — and every step of a vector with the key gains `N` (RIGHT's notify-114 bodies in send
+  order, fields 9 and 11 dropped), `W` (each lens's planned wait after the step from the pure plan: ticks,
+  -1 for ever, 0 when a step is due now with no refresh outstanding) and `G` (each lens's field 17).
+  `run_self_test.py` skips, by rule and with a count, every vector carrying a wake or a mode-26 message
+  (alone or in a batch) — they have no self-test form — and sends mode 25 live, as 12 and 19 are. The shim
+  adds `threadfail 0|1` (osThreadNew answers null; the spec's name for `engnull`'s bit 1).
 
 ## The vectors
 
