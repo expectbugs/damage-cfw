@@ -368,6 +368,10 @@ static int image_worker(void *state_, uint8_t *src, uint32_t srclen) {
              * the message is dropped whole and nothing of it reaches the shadow. Recorded, so
              * the phone sees it — the ack went out before the decode (Damage FIRMWARE.md §4). */
             damage_refuse(src, DMG_REF_BUSY);
+            if ((src[0] & 0x7fu) == 26u) {           /* a motion message refused: its notify (outcome 2, C1) */
+                damage_motion_refused(ctx, src, srclen);
+                damage_motion_send_ui(ctx);
+            }
             return -1;                               /* caller does not own gate */
         }
     }
@@ -387,6 +391,9 @@ static int image_worker(void *state_, uint8_t *src, uint32_t srclen) {
         FW_DISPLAY_SIGNAL();
     }
     if (ctx) ctx->last_worker_us = us;
+    /* Damage C1: the motion notifies this message captured (closes of drawing instances, a refusal), now
+     * that the present is queued or the gate given back and the engine word is down (C1-decisions A.2) */
+    if (ctx && ctx->eng_ui_mask) damage_motion_send_ui(ctx);
     return r;
 }
 
@@ -416,6 +423,7 @@ static int image_dispatch(uint8_t *state, const uint8_t *src, uint32_t srclen, i
              * would clear the running step's mark, mode 11 would free the session's cache and
              * slots, and a cache write would reach the LIVE cache from a step */
             damage_refuse(src, DMG_REF_MODE);
+            if (mode == 26u) damage_motion_refused(sctx, src, srclen);   /* a motion message's refusal: its notify */
             return -1;
         }
     }
@@ -672,6 +680,10 @@ static int image_dispatch(uint8_t *state, const uint8_t *src, uint32_t srclen, i
         uint32_t stride = (w + 1) >> 1;                          /* tight 4bpp */
         uint8_t *dst = cfw_shadow_buffer(state);
         if (dst == 0) { damage_refuse(src, DMG_REF_NO_SHADOW); return -1; }   /* no shadow allocation -> can't proceed */
+        /* Damage C1 (damage_motion.c; FIRMWARE.md §5.6, C1-decisions A.8): a live keyframe closes every
+         * motion instance here, after its length and no-shadow checks and before the inflate — decided
+         * from the bytes alone, since a refused stream leaves the runs it wrote; a step's closes nothing */
+        if (damage_motion_keyframe(src) != 0) return -1;
         if (!inflate_rle(strm, dst, stride, stride, h)) { damage_refuse(src, DMG_REF_STREAM); return -1; }
         rl_add(rl, 0, 0, w, h);                       /* keyframe updates the whole screen */
         if (present) present_shadow(state, w, h, rl);

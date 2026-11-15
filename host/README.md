@@ -36,6 +36,11 @@ flashed or sent to a device. It is display-rendering test tooling.
   word and its release points (`eng claim`, `eng letdown`, `eng plant`, `eng`, and `heap` for the
   heap-13 frees) and the context-survival check (`alive REC` plants a record and asks peek, its twin and
   get). The shim's header lists each command.
+- C1 F2a: mode 26 — the check order reason by reason, the notify-114 bodies, END in the shadow (`px X Y W H`
+  reads the shadow's pixels), the captures (`cachehex OFF LEN` reads the cache), the instances (`inst N`),
+  close-on-meet, RETARGET. The engine's RTOS entry points are modeled: creation answers a handle, or a null
+  one under `engnull N`; `engos` reports the calls and the thread's attribute block; the thread never runs
+  here (its wait is an error). `shadow 0` takes the container's display allocation away (reason 4).
 - `run_self_test.py` runs the drawing vectors through the self-test path (mode 16) and checks that every
   step's scratch CRC and return code equal the normal path's expectations, on both lenses, with the live
   shadow untouched and nothing presented.

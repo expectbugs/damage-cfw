@@ -118,3 +118,27 @@ void host_send_toolong(void) {
     for (unsigned i = 0; i < sizeof body; i++) body[i] = 0;
     damage_send_package(buf, sizeof buf, 111u, body, sizeof body);
 }
+
+/* C1 (F2a): engine slot n as `inst` prints it — state, T, d, ordinal, t0, the first read range, the
+ * capture range, the END CRC, tag, period, prog4, tracks, the notify sequence, the ui_task's capture mask,
+ * then each track's cap4. Returns the count of values (0 with no context or a slot past 3). */
+uint32_t host_motion_inst(uint32_t n, uint32_t *out) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (!ctx || n >= DMG_ENG_SLOTS) return 0;
+    const damage_instance *in = &ctx->eng_inst[n];
+    uint32_t k = 0;
+    out[k++] = in->state; out[k++] = in->T; out[k++] = in->d; out[k++] = in->ordinal; out[k++] = in->t0;
+    out[k++] = in->first_lo; out[k++] = in->first_hi; out[k++] = in->cap_lo; out[k++] = in->cap_hi;
+    out[k++] = in->end_crc; out[k++] = in->tag; out[k++] = in->period; out[k++] = in->prog4; out[k++] = in->tracks;
+    out[k++] = ctx->eng_seq; out[k++] = ctx->eng_ui_mask;
+    for (uint32_t t = 0; t < in->tracks && t < DMG_ENG_TRACKS; t++) out[k++] = in->track[t].cap4;
+    return k;
+}
+
+/* C1 (F2a): the texture cache and its size, for `cachehex`. */
+const uint8_t *host_cache(uint32_t *size) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (!ctx || !ctx->texture_cache) { *size = 0; return 0; }
+    *size = damage_cache_size(ctx);
+    return ctx->texture_cache;
+}

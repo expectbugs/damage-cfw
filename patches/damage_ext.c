@@ -642,6 +642,7 @@ int damage_self_test(const uint8_t *src, uint32_t srclen) {
     int drawing = damage_step_mode_ok(mode) || mode == 8u;   /* zlib_glue.c: the batch's list without 26 */
     int rc = -1;
     if (!drawing) damage_refuse(msg, DMG_REF_MODE);
+    if (!drawing && mode == 26u) damage_motion_refused(ctx, msg, msglen);   /* a motion message's refusal: its notify (C1) */
     if (drawing) {
         /* A container state with only what image_dispatch reads: the shadow
          * allocation A (+0x8) and the carrier size (+0x40/+0x42), whose product must

@@ -69,6 +69,14 @@
  *   arena            C1: plants a TLSF block chain in arenas 20 and 27 (free 0x1000, used 0x2000, free the
  *                    rest) and their descriptors, so telemetry fields 8/9 and 28/29 have something to walk
  *   toolong          C1: one package too long for its buffer through the patch code's sender
+ *   engnull N        C1 (F2a): bit 0 makes osEventFlagsNew answer a null handle, bit 1 osThreadNew
+ *   engos            answers "engos FLAGSNEW THREADNEW SETS STACK8 STACKBYTES PRIORITY CBBYTES ATTRBITS": the
+ *                    calls into the engine's three RTOS entry points and the last thread attribute block
+ *   inst N           answers "inst N STATE T D ORDINAL T0 FIRSTLO FIRSTHI CAPLO CAPHI ENDCRC TAG PERIOD PROG4
+ *                    TRACKS SEQ UIMASK CAP4[0..TRACKS-1]": engine slot N, read from the context
+ *   px X Y W H       answers "px HEX": the shadow's pixels of that rect, one hex digit each, row by row
+ *   cachehex OFF LEN answers "cachehex HEX": the texture cache's bytes (empty with no cache)
+ *   shadow 0|1       0: the modeled container has no display allocation (the no-shadow refusal, 4); 1: back
  * Every message the patch code sends answers "send TYPE SID HEX" — from the RIGHT lens
  * only: the stock senders refuse on the left lens (FUN_00475b14 -> FUN_0046f258 -> 8), and
  * so does h_send, so a test sees what the phone would.
@@ -104,6 +112,8 @@ void host_engine_plant(void);
 void host_engine_state(uint32_t *out);
 int host_survival(uint32_t rec, uint32_t *out);
 void host_send_toolong(void);
+uint32_t host_motion_inst(uint32_t n, uint32_t *out);
+const uint8_t *host_cache(uint32_t *size);
 
 /* ---- fixed regions (addresses from the patch sources) ---- */
 #define CODE_BASE   0x00438000u   /* stock main app load address */
@@ -281,6 +291,23 @@ static int h_pcm_register(uint32_t s, uint32_t a, void *cb) { (void)s; (void)a; 
 static int h_pcm_unregister(uint32_t s, uint32_t a) { (void)s; (void)a; return -1; }
 static void h_algo(const void *p, int16_t *s, int16_t *a) { (void)p; (void)s; (void)a; }
 static int h_audio_notify(const void *b, uint32_t l) { (void)b; (void)l; return -1; }
+/* C1 (F2a): the engine's RTOS entry points (Damage FIRMWARE.md §5.2). Creation is counted and answers a
+ * handle (or null under `engnull`); the thread never runs here — a wait reaching the host is an error. */
+static unsigned os_flags_new, os_thread_new, os_flags_set, os_null;
+static uint32_t os_attr[9];
+static uint32_t h_flags_new(const uint32_t *attr) { (void)attr; os_flags_new++; return (os_null & 1u) ? 0u : 0x0E000001u; }
+static uint32_t h_thread_new(void *fn, void *arg, const uint32_t *attr) {
+    (void)fn; (void)arg;
+    os_thread_new++;
+    memcpy(os_attr, attr, sizeof os_attr);
+    return (os_null & 2u) ? 0u : 0x0E000002u;
+}
+static uint32_t h_flags_set(uint32_t id, uint32_t f) { (void)id; os_flags_set++; return f; }
+static uint32_t h_flags_wait(uint32_t id, uint32_t f, uint32_t o, uint32_t t) {
+    (void)id; (void)f; (void)o; (void)t;
+    fprintf(stderr, "cfw_host: the engine thread's wait was called; the thread does not run on the host\n");
+    exit(3);
+}
 
 struct jump { uint32_t addr; void *to; };
 static const struct jump jumps[] = {
@@ -299,6 +326,7 @@ static const struct jump jumps[] = {
     {0x004d56c1u, h_font_dsc}, {0x004d5613u, h_font_bitmap}, {0x004d5665u, h_font_release},
     {0x0058f69bu, h_mic_sel}, {0x0058f74bu, h_void}, {0x0058f7b1u, h_mic_sel}, {0x0058f807u, h_void},
     {0x0057ab79u, h_pcm_register}, {0x0057acd1u, h_pcm_unregister}, {0x00591bfdu, h_algo}, {0x00475d79u, h_audio_notify},
+    {0x004490e3u, h_thread_new}, {0x00449591u, h_flags_new}, {0x004495e5u, h_flags_set}, {0x0044969du, h_flags_wait},
 };
 
 static void install(void) {
@@ -450,6 +478,11 @@ int main(void) {
                    d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19]);
         } else if (!strncmp(line, "heap", 4)) {
             printf("heap %u\n", heap_frees);
+        } else if (!strncmp(line, "engnull ", 8)) {
+            os_null = (unsigned)strtoul(line + 8, 0, 10);
+        } else if (!strncmp(line, "engos", 5)) {
+            printf("engos %u %u %u %u %u %u %u %u\n", os_flags_new, os_thread_new, os_flags_set, (os_attr[4] & 7u) == 0u,
+                   os_attr[5], os_attr[6], os_attr[3], os_attr[1]);
         } else if (!strncmp(line, "eng claim", 9)) {
             printf("eng claim %d\n", host_engine_claim());
         } else if (!strncmp(line, "eng letdown", 11)) {
@@ -472,6 +505,33 @@ int main(void) {
             uint32_t *d27 = (uint32_t *)(uintptr_t)0x20000338u;
             d27[1] = 0x20279670u; d27[4] = 0x0002cc00u; d27[5] = 0x20279670u;
             plant_arena(0x20279670u, 0x0002cc00u);
+        } else if (!strncmp(line, "inst ", 5)) {
+            uint32_t v[32] = {0}, slot = (uint32_t)strtoul(line + 5, 0, 10);
+            uint32_t k = host_motion_inst(slot, v);
+            printf("inst %u", slot);
+            for (uint32_t i = 0; i < k; i++) printf(" %u", v[i]);
+            printf("%s\n", k ? "" : " none");
+        } else if (!strncmp(line, "px ", 3)) {
+            unsigned x0, y0, w, hh;
+            if (sscanf(line + 3, "%u %u %u %u", &x0, &y0, &w, &hh) != 4 || x0 + w > 640u || y0 + hh > 480u) { printf("error px\n"); continue; }
+            printf("px ");
+            for (unsigned y = y0; y < y0 + hh; y++)
+                for (unsigned x = x0; x < x0 + w; x++) {
+                    uint8_t b = ((uint8_t *)(uintptr_t)BUF_A)[y * 320u + (x >> 1)];
+                    printf("%x", (x & 1u) ? (b & 15u) : (b >> 4));
+                }
+            printf("\n");
+        } else if (!strncmp(line, "cachehex ", 9)) {
+            unsigned off, len;
+            uint32_t size = 0;
+            const uint8_t *c = host_cache(&size);
+            if (sscanf(line + 9, "%u %u", &off, &len) != 2) { printf("error cachehex\n"); continue; }
+            printf("cachehex ");
+            for (unsigned i = 0; c && i < len && off + i < size; i++) printf("%02x", c[off + i]);
+            printf("\n");
+        } else if (!strncmp(line, "shadow ", 7)) {
+            uint32_t a = line[7] != '0' ? BUF_A : 0u;
+            memcpy(state + 0x08, &a, 4);
         } else if (!strncmp(line, "toolong", 7)) {
             host_send_toolong();
         } else if (!strncmp(line, "ops ", 4)) {

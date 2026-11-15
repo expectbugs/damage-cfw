@@ -88,19 +88,24 @@ typedef struct {
 #define DMG_INST_DONE    2u
 
 /* One track's drawn state: what a lens last drew (the hook writes it), or where a RETARGET restarts
- * from (§5.5: "from the state this lens last drew"). x is per lens (0 LEFT, 1 RIGHT). */
+ * from (§5.5: "from the state this lens last drew"). x is per lens (0 LEFT, 1 RIGHT). 32-bit (F2a): an
+ * s16 position plus an s16 offset leaves the s16 range, and a RETARGET restarts from the value as drawn. */
 typedef struct {
-    int16_t  x[2];
-    int16_t  y;
-    int16_t  ext;        /* REVEAL's extent */
+    int32_t  x[2];
+    int32_t  y;
+    int32_t  ext;        /* REVEAL's extent */
     uint8_t  lvl;
     uint8_t  set;        /* 1 once written */
+    uint8_t  spare[2];
 } damage_track_state;
 
 typedef struct {
     uint16_t area[2][4];          /* per lens (0 LEFT, 1 RIGHT): l, t, w, h — a non-per-lens track holds one rect twice */
     uint16_t cap4;                /* this track's capture in the cache (off4); 0xFFFF = no capture (§5.4, C1-decisions A.5) */
     uint8_t  backdrop;            /* the record's byte: 0..15 a level, 0x20 self, 0xFF none */
+    uint8_t  segs;                /* its segments, 1..8 */
+    uint16_t seg_off;             /* its first segment's byte offset inside the program record */
+    uint8_t  perlens;             /* 1: a per-lens pair, xR/dxR used */
     uint8_t  spare;
     damage_track_state last;
     damage_track_state from;
@@ -392,3 +397,6 @@ static void damage_engine_letdown(customCfwContext *ctx);    /* ACTIVE -> IDLE, 
 static void damage_engine_release_point(customCfwContext *ctx, int cache_goes);
 static void damage_motion_close_meeting_range(customCfwContext *ctx, uint32_t lo, uint32_t hi);
 static int  damage_op_motion(uint8_t *state, const uint8_t *src, uint32_t srclen, int present, void *rl);
+static int  damage_motion_keyframe(const uint8_t *src);      /* a live mode 6 closes every instance (A.8) */
+static void damage_motion_refused(customCfwContext *ctx, const uint8_t *src, uint32_t srclen);   /* outcome 2 */
+static void damage_motion_send_ui(customCfwContext *ctx);    /* the ui_task's notifies, after its let-down (A.2) */

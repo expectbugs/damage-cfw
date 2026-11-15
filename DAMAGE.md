@@ -144,6 +144,18 @@ commit.
   flag; the installed image's sites, none new); `c08e8ebc…` was the same without mode 25. The host tests
   (`test_damage_ext.py`, 95 checks) cover it; against the frozen vectors only `v2-cachesize` step 2 and
   `v2-refusals` step 7 differ, the two inputs C1 changes.
+- **Build C1, its second piece (F2a, 2026-11-15), not flashed — on `c1`:** mode 26 (Damage `FIRMWARE.md`
+  §5.4–§5.6, §5.8): the program record's walk and validator in §5.5's order (no shadow first; the (5)/(12)
+  split as the build's decisions word it), PLAY / RETARGET / CLOSE, the `self` captures into the cache at
+  `cap`, END painted into the shadow and its CRC, close-on-meet (areas by pair bounding boxes; the first read
+  range and the capture range against modes 12/19/25), a live keyframe's and mode 11's closes, notify field
+  114 from the ui_task (one capture per slot and one refusal, sent at the end of the worker), and the engine
+  thread and its flags created at the first PLAY from the context's static memory. The thread's plan and the
+  copy hook's drawing are the next piece (F2b): an instance opens, holds END in the shadow and stays
+  drawing. A correction of F1 rides first (`f300c30`, pin `f594103a…`): a new context gets this boot's
+  record at its creation. Pin **`be849713…`** (32 entries, a 74,520-byte block, 25 Thumb branches, 350 KB
+  below the OTA flag; the installed image's sites, none new). The context grows to 6,152 B (the track
+  states are 32-bit). `test_damage_ext.py` 143 checks; the frozen vectors differ only in the same two steps.
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).
