@@ -22,14 +22,20 @@ Ops in a step: {"tick": ms}, {"lease": "acquire"|"release"}, {"msg": HEX}, and â
 field-112 requests to the lens, and {"stock": true} (the stock compositor's own repaint).
 Exit status is non-zero on any mismatch, a harness error, or a gate imbalance
 (the display gate must be given back as often as it is taken).
+
+The environment variable DAMAGE_VECTORS, when set, names the vector directory in place of
+DEFAULT_DIR â€” for this script and for run_self_test.py and test_damage_ext.py, which import it
+(a build that runs beside work in Damage's tree reads a frozen copy of the vectors; --dir still
+wins for this script).
 """
-import json, pathlib, subprocess, sys
+import json, os, pathlib, subprocess, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 OBJ = ROOT / "obj"
 BIN = OBJ / "cfw_host"
-DEFAULT_DIR = pathlib.Path.home() / "damagewm/firmware/vectors"
+DEFAULT_DIR = (pathlib.Path(os.environ["DAMAGE_VECTORS"]) if os.environ.get("DAMAGE_VECTORS")
+               else pathlib.Path.home() / "damagewm/firmware/vectors")
 LEASE_OP = {"acquire": 5, "release": 6}
 
 def damage_control(op, arg):
