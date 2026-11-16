@@ -66,6 +66,14 @@ flashed or sent to a device. It is display-rendering test tooling.
   and run the lease check first (another task noticing a lapse during mode 25's inflate); `cachepoke OFF HEX`
   writes cache bytes with no close and no generation bump, a planted state no cache write can make, which is
   the only way the host reaches the extent's lower clamp on a RETARGET's restart path.
+- C1 instruments (the mutation sweep, `tools/mutate.py`): `allocfail N` makes the Nth heap-13 allocation from now
+  answer null once, as heap 13 does when it is exhausted (no other command can make an allocation fail: the host's
+  heap is libc's); every heap-13 block now carries 4 KiB of zeroed slack past its end that nobody owns, and
+  `cachetail OFF HEX` plants bytes there past the cache's end, so a read past the cache (what the record walk's
+  bound guards stop) reads the same bytes on every run. `test_damage_ext.py`'s `inst_checks` pins the guards the
+  sweep found unpinned: no shadow (4) in every shadow mode, §5.5's order where two neighbours both fail, a live
+  keyframe that cannot claim the word, a mode 26 dropped for a pending frame, peek writing nothing, the
+  allocation refusals (11) and the walk's bounds at the cache's end.
 
 ## The vectors
 

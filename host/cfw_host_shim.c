@@ -105,6 +105,11 @@
  *   cachepoke OFF HEX  C1 (FX3): bytes into the cache with no close and no generation bump — a planted
  *                    state no cache write can make (close-on-meet); answers nothing, "error cachepoke" with
  *                    no cache or past its end
+ *   allocfail N      C1 instruments: the Nth heap-13 allocation from now answers null, once (0: none), as heap 13
+ *                    does when it is exhausted (the allocation-failure refusals, 11)
+ *   cachetail OFF HEX  C1 instruments: bytes into the zeroed slack every heap-13 block carries past its end, at
+ *                    OFF past the cache's end — what a read past the cache would find (the walk's bound guards);
+ *                    "error cachetail" with no cache or past the slack
  * Every message the patch code sends answers "send TYPE SID HEX" — from the RIGHT lens
  * only: the stock senders refuse on the left lens (FUN_00475b14 -> FUN_0046f258 -> 8), and
  * so does h_send, so a test sees what the phone would.
@@ -320,7 +325,19 @@ static void *h_malloc(uint32_t n) {
     return (void *)(uintptr_t)p;
 }
 static void h_free(void *p) { (void)p; }
-static void *h_heap_malloc(uint32_t desc, uint32_t n) { (void)desc; return malloc(n); }
+/* C1 instruments (tools/mutate.py's sweep): `allocfail N` makes the Nth heap-13 allocation from now answer
+ * null, once, as heap 13 does when it is exhausted; and every block carries HEAP_SLACK zeroed bytes past its
+ * end that nobody owns, so a read past a block (what a bound guard exists to stop) stays in mapped memory and
+ * reads 0 or what `cachetail` planted there, the same on every run. */
+#define HEAP_SLACK 4096u
+static unsigned alloc_fail_at;
+static void *h_heap_malloc(uint32_t desc, uint32_t n) {
+    (void)desc;
+    if (alloc_fail_at && --alloc_fail_at == 0) return 0;
+    uint8_t *p = malloc((size_t)n + HEAP_SLACK);
+    if (p) memset(p + n, 0, HEAP_SLACK);
+    return p;
+}
 static void h_heap_free(uint32_t desc, void *p) { (void)desc; if (p) heap_frees++; free(p); }
 static int h_send(int t, int sid, unsigned char *b, unsigned l) {
     if (lens_side == 2) return 8;     /* FUN_00475b14 / FUN_00475c1a: the left lens does not send */
@@ -661,6 +678,20 @@ int main(void) {
                 printf("error cachepoke\n"); continue;
             }
             memcpy(c + off, buf, n);
+        } else if (!strncmp(line, "cachetail ", 10)) {
+            /* C1 instruments: bytes into the zeroed slack just past the cache's end — what a read past the
+             * cache finds; a planted state, since no message writes there */
+            unsigned off;
+            uint32_t size = 0;
+            uint8_t *c = (uint8_t *)(uintptr_t)host_cache(&size);
+            const char *sp = strchr(line + 10, ' ');
+            if (sscanf(line + 10, "%u", &off) != 1 || !sp || !unhex(sp + 1, buf, sizeof buf, &n) || !c ||
+                off > HEAP_SLACK || n > HEAP_SLACK - off) {
+                printf("error cachetail\n"); continue;
+            }
+            memcpy(c + size + off, buf, n);
+        } else if (!strncmp(line, "allocfail ", 10)) {
+            alloc_fail_at = (unsigned)strtoul(line + 10, 0, 10);
         } else if (!strncmp(line, "shadow ", 7)) {
             uint32_t a = line[7] != '0' ? BUF_A : 0u;
             memcpy(state + 0x08, &a, 4);

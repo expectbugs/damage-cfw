@@ -809,6 +809,112 @@ def fx3_checks(check, kf):
           (alive(lines), sends(lines)[-1], frees(lines)[1] - frees(lines)[0]),
           ([[0, 0, 0, 1, (G + (1 << 31) + 1) & 0xFFFFFFFF]], tel(9, (G + (1 << 31) + 1) & 0xFFFFFFFF, 0, 0, 0, 1), 0))
 
+# ---- C1 instruments: the guards tools/mutate.py's sweep found that no gate pinned (each test names its site) ----
+def inst_checks(check, kf):
+    REC = bytes([8, 0, 4, 0, 0xFF, 0xFF, 0x2F])                       # an 8x4 v2 record of level 15 at off4 4
+    P1 = prog(track([seg(FILL, 4, kind=5)], 2, (10, 10, 20, 8)),
+              track([seg(DRAW, 8, src=4, xL=12, y=11, dxL=4, lvl0=15, lvl1=15)], NONE, (12, 11, 16, 6)))
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    draw2 = lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2).hex(), "msg " + kf]
+    arm = lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE).hex(), "msg " + kf, m19(4, REC), m19(16, P1)]
+    def refs_of(setup, msgs):
+        """(rc, the refusal's mode byte, its reason, the busy word) after each message of `msgs`."""
+        cmds = list(setup)
+        for m in msgs: cmds += [m, "dmg", "eng"]
+        lines = run(cmds)
+        d = [dmg([l]) for l in lines if l.startswith("dmg ")]
+        w = [int(l.split()[1]) for l in lines if l.startswith("eng ") and not l.startswith("eng claim")]
+        return [(r, x["refMode"], x["refReason"], e) for r, x, e in zip(rcs(lines)[-len(msgs):], d, w)]
+    def msends(lines): return [l for l in sends(lines) if l.split()[3][8:12] == "9207"]   # field 114's tag
+    def insts(lines): return [[int(v) for v in l.split()[2:]] for l in lines if l.startswith("inst ")]
+    def shadow_crcs(lines): return [l.split()[1] for l in lines if l.startswith("crc ")]
+
+    print("-- C1 instruments: no shadow (4) in every shadow mode, reached through `shadow 0`")
+    # zlib_glue.c 588 (modes 13/14/15, before their length), 649 (mode 9), 682 (mode 6), 740 (mode 3); damage_draw.c 752
+    # (modes 17/18/21/22/23, before their length, as mode 26's A.6). texture_cache.c's own checks in 13/14/15 are the
+    # same guard's twins: their only caller passes the shadow 588 tested
+    v1 = [bytes([3, 0, 0, 1, 1, 7, 0, 0x78]),                          # a 4x2 box at (0, 0), fid 7, one stream byte
+          bytes.fromhex(kf),                                           # the keyframe
+          bytes([9]) + rect(0, 0, 8, 8) + rect(16, 16, 8, 8),          # an 8x8 copy
+          bytes([13]) + bytes(7), bytes([14]) + bytes(7) + bytes([1]) + b"A", bytes([15]) + bytes(5) + bytes([0])]
+    v2 = [bytes([m]) for m in (17, 18, 21, 22, 23)]                    # the mode byte alone: no shadow comes first
+    got = refs_of(draw2 + ["shadow 0"], ["msg " + m.hex() for m in v1 + v2])
+    check("with no display allocation every shadow mode is refused (4): modes 3, 6, 9 after their own structure, modes 13,"
+          " 14, 15 and the v2 ops 17, 18, 21, 22, 23 first", [g[:3] for g in got],
+          [(-1, m[0], 4) for m in v1] + [(-1, m[0], 4) for m in v2])
+    lines = run(draw2 + ["msg " + (bytes([15]) + bytes(5) + bytes([0])).hex(), "dmg"])
+    check("mode 15 with no stock font loaded (the host has none: the font root word reads 0) is refused (5), not drawn"
+          " (texture_cache.c 485)", (rcs(lines)[-1], dmg(lines)["refMode"], dmg(lines)["refReason"]), (-1, 15, 5))
+
+    print("-- C1 instruments: §5.5's order where two neighbours can both fail")
+    check("no flags at all: DRAW2 (9) before ENGINE (15)", refs_of(lease, [play(0)]), [(-1, 26, 9, 0)])
+    check("no lease and the word held: the lease (3) before the claim (14); the holder's word stands",
+          refs_of(["lens R", "tick 1000", "eng claim"], [play(0)]), [(-1, 26, 3, 1)])
+    check("the word held and no flags: the claim (14) before DRAW2 (9)",
+          refs_of(lease + ["eng claim"], [play(0)]), [(-1, 26, 14, 1)])
+    TWO = prog(track([seg(FILL, 2, kind=5), seg(FILL, 2, kind=6)], 2, (10, 10, 20, 8)))   # two moving segments
+    lines = run(arm + [m19(16, TWO), play(0), close(0), retarget(0), "dmg"])
+    check("a RETARGET of a slot a CLOSE emptied, whose program had two moving segments: the empty slot (16) before the"
+          " shape (12)", (rcs(lines)[-3:], dmg(lines)["refMode"], dmg(lines)["refReason"]), ([0, 0, -1], 26, 16))
+
+    print("-- C1 instruments: a live keyframe that cannot claim the word (damage_motion.c 373)")
+    lines = run(arm + [play(0), "crc", "eng claim", "msg " + kf, "dmg", "crc", "inst 0", "eng letdown", "msg " + kf, "inst 0"])
+    check("is refused (14) whole: nothing inflated, the instance still drawing, no notify; after the let-down it closes it"
+          " (one outcome-1 body)", (rcs(lines)[-3:], (dmg(lines)["refMode"], dmg(lines)["refReason"]),
+                                    len(set(shadow_crcs(lines))), [i[0] for i in insts(lines)], len(msends(lines))),
+          ([0, -1, 0], (6, 14), 1, [1, 0], 1))
+
+    print("-- C1 instruments: a mode 26 dropped for a still-pending frame (14) sends its outcome-2 body (zlib_glue.c image_worker)")
+    lines = run(arm + ["hold 1", "msg " + kf, close(0), "dmg", "hold 0"])
+    check("the CLOSE is dropped (14) and its body names the slot and the reason", (rcs(lines)[-1], msends(lines)),
+          (-1, [motion(1, 2, 1000, slot=0, reason=14)]))
+
+    print("-- C1 instruments: peek never writes the survival record (A.18): only a get moves it")
+    G = 1000
+    base = ["lens R", f"tick {G}", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, FLAG_DRAW2).hex(),
+            m19(128, bytes(4))]
+    gens = []
+    for mid in ("refresh", "settings " + control(OP_TELEMETRY, 3).hex()):
+        lines = run(base + [f"tick {G + (1 << 30)}", mid, f"tick {G + (1 << 31) + 100}", "dmg"])
+        gens.append(dmg(lines)["gen"])
+    check("2^31 + 100 ticks after the last get the context reads as stale although a stock refresh (peek, on the display"
+          " task) ran halfway; a get halfway keeps it live (field 17 still 1)", gens, [0, 1])
+
+    print("-- C1 instruments: an allocation that fails (`allocfail`, heap 13 exhausted) is refused (11) and leaves nothing")
+    zl = b"".join(o.to_bytes(2, "little") + len(d).to_bytes(2, "little") + d for o, d in ((4, bytes(range(100))),))
+    zw = "msg " + (bytes([25]) + zlib.compress(zl)).hex()
+    z_arm = lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ZWRITE).hex()]
+    m12 = "msg " + (bytes([12]) + (512).to_bytes(2, "little") + (4).to_bytes(2, "little") + bytes(4)).hex()
+    cases = [(lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2).hex(), "allocfail 1"], m19(16, REC)),  # damage_draw.c 445
+             (lease + ["allocfail 1"], m12),                                                                    # texture_cache.c 249
+             (draw2 + ["allocfail 1"], "msg " + (bytes([23, 0, 0]) + rect(0, 0, 100, 40)).hex()),             # damage_draw.c 703
+             (lease + ["allocfail 1"], "msg 1000"),                                                             # damage_ext.c 639
+             (z_arm + ["allocfail 1"], zw), (z_arm + ["allocfail 2"], zw), (z_arm + ["allocfail 3"], zw)]       # 25: out, state, cache
+    got = []
+    for setup, msg in cases:
+        lines = run(setup + [msg, "dmg", "flags", msg, "dmg"])
+        d = [dmg([l]) for l in lines if l.startswith("dmg ")]
+        fl = [l for l in lines if l.startswith("flags ")][-1].split()
+        got.append((rcs(lines)[-2:], d[0]["refMode"], d[0]["refReason"], d[0]["cache"], int(fl[5])))
+    check("mode 19's cache, mode 12's cache, a mode-23 slot, the self-test's scratch, and mode 25's output, inflate state"
+          " and cache: each refused (11) with nothing allocated and the allocation bit set (field 11 bit 4); sent"
+          " again with the heap back, each lands",
+          got, [([-1, 0], 19, 11, 0, 1), ([-1, 0], 12, 11, 0, 1), ([-1, 0], 23, 11, 0, 1), ([-1, 0], 16, 11, 0, 1),
+                ([-1, 0], 25, 11, 0, 1), ([-1, 0], 25, 11, 0, 1), ([-1, 0], 25, 11, 0, 1)])
+
+    print("-- C1 instruments: the record walk keeps its reads inside the cache (damage_motion.c 475, 506; `cachetail`)")
+    # the cache is 64 KiB (no op 5); what lies past its end is planted with `cachetail`, so that with the bound guard
+    # removed the walk would find a well-formed rest of the program there and accept it
+    tr = track([seg(FILL, 4, kind=5)], 2, (10, 10, 20, 8))             # 44 B: a track header and one segment
+    over = bytes([1, 1]) + (4 + len(tr)).to_bytes(2, "little")         # a header in the cache's last 4 bytes, length 48
+    lines = run(arm + [m19(16383, over), "cachetail 0 " + tr.hex(), play(0, prog4=16383), "dmg"])
+    check("a program whose length runs past the cache's end is refused (5), whatever lies past the end",
+          (rcs(lines)[-1], dmg(lines)["refMode"], dmg(lines)["refReason"]), (-1, 26, 5))
+    PT = prog(track([seg(FILL, 3, ease=2, kind=5, table=16384)], 2, (10, 10, 20, 8)))   # its table at byte 65,536: the end
+    lines = run(arm + [m19(512, PT), "cachetail 0 " + table(1365, 2730, 4096).hex(), play(0, prog4=512), "dmg"])
+    check("a segment whose ease table starts at the cache's end is refused (5), whatever lies past the end",
+          (rcs(lines)[-1], dmg(lines)["refMode"], dmg(lines)["refReason"]), (-1, 26, 5))
+
 def main():
     run_vectors.build()
     fails = 0
@@ -1343,6 +1449,7 @@ def main():
     engine_checks(check, kf)
     fx1_checks(check, kf)
     fx3_checks(check, kf)
+    inst_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
