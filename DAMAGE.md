@@ -199,6 +199,17 @@ commit.
   rulings kept (a leading WAIT after a RETARGET, ease on every segment, the container's list first, the
   overshoot clamp). Pin **`a5dea0e8…`**. Against the frozen vectors exactly the steps item 1 reaches differ
   (`v3-close` 3–6, `v3-retarget` 10–19); items 8, 9 and the lease reach none, and wait for new inputs.
+- **Build C1, the fix round after review pass 1 (FX3, 2026-11-15), not flashed — on `c1`:** the lead's rulings
+  (C1-R2; no new mechanism in the firmware). Mode 25's list write checks the lease again after the inflate
+  (refused 3), so a release point during the inflate no longer leaves a cache allocated with no lease; mode 25
+  now has the window modes 12 and 19 have. `tools/verify.py` step 6 prints the symbol each branch site lands
+  on in the built object and fails a site that lands anywhere but on a function's entry; step 8 requires the
+  load and the store of the busy word itself (its offset from a probe compile) inside each masked section and
+  lists every other store to it, failing a plain one outside the section. `test_damage_ext.py` gains the
+  mode-25 lapse (the shim's `inflatelapse`), the stale mark of close-on-meet and of a live keyframe in a
+  hinted batch, the extent's lower clamp (reached only through a planted table, the shim's `cachepoke`: no
+  input the checks accept reaches it) and the survival check at the tick's wrap as built. Pin
+  **`fa931b60…`**, a 77,368-B block.
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).

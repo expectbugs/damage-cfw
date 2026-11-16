@@ -18,7 +18,11 @@ patch list turns it into the custom image. This script proves, on this machine:
      build's (the patch set at --installed REF, default the branch `damage`, whose pin
      is the image on the glasses): a code site the installed build does not have FAILS
      (FORK.md §3.1: a new site is reviewed by a person and the reference moved once it
-     is installed); a site whose bytes changed is listed, not judged
+     is installed); a site whose bytes changed is listed, not judged by its bytes — but every
+     code site that is a BL or B.W prints the symbol its branch lands on in the built object
+     (the sources compiled as for steps 7 and 8; C1-R2 A-N3), and FAILS unless it lands on a
+     function's entry in the built block (a redirect into a function's middle or out of the
+     block): a person reads the symbols against FORK.md §3.1
   7. the display task's stack (Damage FIRMWARE.md §5.2, §5.10; HANDOFF §81 ruling 6):
      the patch sources compiled again with the build's flags plus -fstack-usage into a
      temporary directory (the code must equal the committed block: codegen unchanged),
@@ -36,7 +40,11 @@ patch list turns it into the custom image. This script proves, on this machine:
   8. the masked section (Damage FIRMWARE.md §5.11 row 3; COMMON's bound): every
      function of that object holding `msr basepri` is disassembled (llvm-objdump) and
      printed; between each raise and its restore there must be a test and a write and no
-     call (bl, blx, svc), no return and no branch that leaves the section
+     call (bl, blx, svc), no return and no branch that leaves the section; and (C1-R2 A-N2)
+     the load AND the store of the engine's busy word itself (its offset from a probe compile
+     of cfw_context.h) inside each section; every other store to that word in the build is
+     listed, and one that is not an exclusive store (a claim's or a let-down's compare-
+     exchange) outside the masked section FAILS
 
     python3 tools/verify.py                       # stock image at ./g2_2.2.6.10.bin
     python3 tools/verify.py --stock PATH --no-regen
@@ -180,6 +188,19 @@ def main(argv):
         r.check("check_mainapp_fits_mram", False, str(exc))
 
     print("== 6. changed sites, against the installed build's ==")
+    # Steps 6 to 8 read the build's own code: the sources compiled again with build.py's flags into a
+    # temporary directory (never the fork's obj/), with -fstack-usage, which writes a .su beside the
+    # object and changes no code — checked by comparing the blob with the committed block. Step 6 names
+    # the function each branch site lands on from it (C1-R2 A-N3).
+    tdo = tempfile.TemporaryDirectory()
+    td = pathlib.Path(tdo.name)
+    built = None
+    try:
+        built = compile_for_checks(td, spec, r, pc, old_ps)
+    except Exception as exc:                  # report, never mask
+        r.check("the sources compiled for steps 6 to 8", False, f"{type(exc).__name__}: {exc}")
+    blob_syms = None if built is None else sorted((built["base"] + off, size, name) for name, off, size in built["funcs"])
+    branch_sites, off_entry = 0, []
     funcs = []
     if corpus_path.exists():
         for line in corpus_path.open():
@@ -226,6 +247,18 @@ def main(argv):
                 else:
                     tag = "same"
             print(f"    code {tag:5s} @run  0x{run:08x}  in {owner(run):14s} {p['desc']}")
+            br = thumb_branch(bytes.fromhex(p["new"]), run)
+            if br is not None:
+                branch_sites += 1
+                land = symbol_at(blob_syms, br[1])
+                if land is None:
+                    where = (f"outside the built block (stock {owner(br[1])})" if blob_syms is not None
+                             else "the built object was not compiled")
+                else:
+                    where = land[0] + (f"+0x{land[1]:x}" if land[1] else "")
+                print(f"               {br[0]} -> 0x{br[1]:08x} {where}")
+                if land is None or land[1] != 0:
+                    off_entry.append(f"0x{run:08x} {br[0]} -> 0x{br[1]:08x} {where}")
         else:
             print(f"    metadata @file 0x{off:07x}  {p['desc']}")
     if not funcs: r.note(f"decompile corpus not found at {corpus_path}: function names omitted")
@@ -236,24 +269,21 @@ def main(argv):
                 f"{len(cand_sites) - len(new_sites) - changed} same, {changed} with changed bytes, {len(new_sites)} new)",
                 not new_sites, "new: " + "; ".join(new_sites) + " — review each against FORK.md §3.1 (no new site on "
                 "a boot-time path) before anything else")
+    # C1-R2 A-N3: the symbol each branch site lands on is printed above; a site whose branch lands anywhere but
+    # on a function's entry in the built block is a redirect the site list cannot show as "moved with the layout"
+    r.check(f"every code site that is a BL or B.W lands on a function's entry in the built block ({branch_sites} "
+            f"branch sites, each printed with its symbol)", blob_syms is not None and not off_entry,
+            "; ".join(off_entry) or "the built object was not compiled: no symbols")
 
-    # Steps 7 and 8 read the build's own code: the sources compiled again with build.py's flags into a
-    # temporary directory (never the fork's obj/), with -fstack-usage, which writes a .su beside the
-    # object and changes no code — checked by comparing the blob with the committed block.
-    built = None
-    with tempfile.TemporaryDirectory() as td:
-        try:
-            built = compile_for_checks(pathlib.Path(td), spec, r, pc, old_ps)
-        except Exception as exc:              # report, never mask
-            r.check("the sources compiled for steps 7 and 8", False, f"{type(exc).__name__}: {exc}")
-        if built is not None:
-            # the stock main app's code, for step 7's walk of the stock code Damage calls: file offsets
-            # [the payload past its preamble, the payload's end), run address = offset + DELTA
-            built["stock"] = (stock, app_start + pc.APP_PREAMBLE, app_start + old_ps, pc.DELTA, pathlib.Path(td))
-            print("== 7. the display task's stack, and the engine thread's ==")
-            stack_check(built, r)
-            print("== 8. the masked section ==")
-            masked_check(built, r)
+    if built is not None:
+        # the stock main app's code, for step 7's walk of the stock code Damage calls: file offsets
+        # [the payload past its preamble, the payload's end), run address = offset + DELTA
+        built["stock"] = (stock, app_start + pc.APP_PREAMBLE, app_start + old_ps, pc.DELTA, td)
+        print("== 7. the display task's stack, and the engine thread's ==")
+        stack_check(built, r)
+        print("== 8. the masked section ==")
+        masked_check(built, r)
+    tdo.cleanup()
 
     print()
     if r.fails:
@@ -282,16 +312,52 @@ def compile_for_checks(td, spec, r, pcm, old_ps):
     blob_off = pcm.align_up(old_ps, pcm.BLOB_ALIGN)
     base = pcm.mram_addr(blob_off)
     committed = bytes.fromhex(append[0]["new"])[blob_off - old_ps:] if len(append) == 1 else b""
-    r.check(f"steps 7-8 read the committed block's code (the compile with -fstack-usage gives the same "
+    r.check(f"steps 6-8 read the committed block's code (the compile with -fstack-usage gives the same "
             f"{len(blob):,} B; run base 0x{base:08x})", committed == blob,
             "the sources and the committed patch set differ (run ./build_cfw.sh --update-patches), or "
-            "-fstack-usage changed the code: steps 7 and 8 describe the sources, not the image")
+            "-fstack-usage changed the code: steps 6 to 8 describe the sources, not the image")
     if not su.exists():
         r.check("-fstack-usage wrote its report", False, f"no {su.name}"); return None
     dis = subprocess.run([objdump_tool(), "-d", "--no-show-raw-insn", str(obj)], capture_output=True, text=True)
     if dis.returncode != 0:
         r.check("llvm-objdump ran", False, dis.stderr.strip()[-300:]); return None
-    return {"obj": obj, "su": su.read_text(), "funcs": funcs, "base": base, "dis": dis.stdout}
+    return {"obj": obj, "su": su.read_text(), "funcs": funcs, "base": base, "dis": dis.stdout,
+            "busy": probe_field(td, build, BUSY_FIELD, r)}
+
+# C1-R2 A-N2: the engine's busy word, by its offset in the context as the build's own compiler lays it out
+BUSY_FIELD = "eng_busy"
+
+def probe_field(td, build, field, r):
+    """(offset, size) of customCfwContext.<field> from a probe compile of cfw_context.h with build.py's
+    flags (an -S of two constants read back), or None with a FAIL."""
+    src = td / "probe_field.c"
+    src.write_text("#include <stddef.h>\n#include \"cfw_context.h\"\n"
+                   f"const unsigned dmg_probe_off = offsetof(customCfwContext, {field});\n"
+                   f"const unsigned dmg_probe_size = sizeof(((customCfwContext *)0)->{field});\n")
+    p = subprocess.run([build.CLANG, *build.CFLAGS, "-I", str(PATCHES), "-S", "-o", "-", str(src)], capture_output=True, text=True)
+    got = {k: re.search(rf"^{k}:\s*\n\s*\.long\s+(\d+)", p.stdout, re.M) for k in ("dmg_probe_off", "dmg_probe_size")}
+    if p.returncode != 0 or not all(got.values()):
+        r.check(f"the probe compile of {field}'s offset", False, (p.stderr or p.stdout).strip()[-300:]); return None
+    return int(got["dmg_probe_off"].group(1)), int(got["dmg_probe_size"].group(1))
+
+def thumb_branch(b, pc):
+    """("bl" | "b.w", target) of a 4-byte Thumb-2 BL (T1) or B.W (T4) at run address pc, else None (the
+    inverse of patch_compress.py's enc_bl / enc_bw)."""
+    if len(b) != 4: return None
+    hw1, hw2 = b[0] | b[1] << 8, b[2] | b[3] << 8
+    if hw1 & 0xF800 != 0xF000: return None
+    kind = "bl" if hw2 & 0xD000 == 0xD000 else "b.w" if hw2 & 0xD000 == 0x9000 else None
+    if kind is None: return None
+    s = (hw1 >> 10) & 1
+    i1, i2 = 1 - (((hw2 >> 13) & 1) ^ s), 1 - (((hw2 >> 11) & 1) ^ s)
+    off = (s << 24) | (i1 << 23) | (i2 << 22) | ((hw1 & 0x3FF) << 12) | ((hw2 & 0x7FF) << 1)
+    return kind, pc + 4 + (off - (1 << 25) if s else off)
+
+def symbol_at(syms, a):
+    """(name, offset into it) of the built block's function holding run address a, else None."""
+    for lo, size, name in syms or ():
+        if lo <= a < lo + size: return name, a - lo
+    return None
 
 INSN = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$")
 FUNC = re.compile(r"^([0-9a-f]+) <([^>]+)>:$")
@@ -643,10 +709,77 @@ def stack_check(b, r):
     except (RuntimeError, KeyError, subprocess.CalledProcessError, OSError) as exc:
         r.check("the engine thread's stack walk", False, f"{type(exc).__name__}: {exc}")
 
+# C1-R2 A-N2: which loads and stores reach the busy word. A memory operand [rN, #imm] (or [rN], or a post-indexed
+# [rN], #k) addresses imm plus what rN holds over the struct's base: an `add rN, rM, #k` found by a back search in
+# code order (through a `mov` and one spill to a stack slot), else 0 — rN taken as the struct's base. So
+# `ldrb r2, [r0, #0xd88]` and `addw r6, r4, #0xd88 … strexb r1, r0, [r6]` both reach offset 0xd88. A register
+# whose value the search does not find is taken as a base; an exclusive store through one is listed as not
+# resolved (a person reads it).
+ACCESS = re.compile(r"^(ldr|str)(ex)?(b|h|d|sb|sh)?" + COND + r"?$")
+WIDTH = {None: 4, "b": 1, "sb": 1, "h": 2, "sh": 2, "d": 8}
+NO_DEST = re.compile(r"^(str|stm|push|vst|cmp|cmn|tst|teq|it|dmb|dsb|isb|nop|cbz|cbnz|msr|clrex|pld|bkpt|udf|svc|"
+                     r"b|bl|bx|blx)" + COND + r"?$")
+
+def reg_offset(insns, i, reg, depth=0):
+    """What `reg` holds over a struct's base before instruction i: the immediate of the `add reg, rM, #k` that
+    last wrote it (in code order), followed through `mov reg, rM` and `ldr reg, [sp, #k]` back to the
+    matching `str rM, [sp, #k]`; None when the last write is anything else or none is found."""
+    if depth > 4: return None
+    for j in range(i - 1, -1, -1):
+        _, mn, ops = insns[j]
+        o = [x.strip() for x in ops.split(",")]
+        base = re.sub(r"\.(w|n)$", "", mn)
+        if base in ("bl", "blx") and reg in ("r0", "r1", "r2", "r3", "r12", "lr"): return None   # a call writes them
+        if base.startswith(("pop", "ldm")) and re.search(rf"[{{,]\s*{reg}\s*[,}}]", ops): return None
+        if base.startswith("ldrd") and len(o) > 1 and o[1] == reg: return None
+        if base.startswith(("strex", "ldrex")) and o and o[0] == reg: return None
+        if not o or o[0] != reg or NO_DEST.match(base): continue
+        if base in ("add", "addw") and len(o) == 3 and o[2].startswith("#"):
+            return int(o[2].lstrip("#"), 0)
+        if base == "mov" and len(o) == 2 and re.fullmatch(r"r\d+|lr", o[1]):
+            return reg_offset(insns, j, o[1], depth + 1)
+        m = re.fullmatch(r"\[sp(?:, #(0x[0-9a-f]+|\d+))?\]", ", ".join(o[1:]))
+        if base == "ldr" and m:
+            slot = int(m.group(1), 0) if m.group(1) else 0
+            for k in range(j - 1, -1, -1):
+                _, mk, ok = insns[k]
+                q = [x.strip() for x in ok.split(",")]
+                mm = re.fullmatch(r"\[sp(?:, #(0x[0-9a-f]+|\d+))?\]", ", ".join(q[1:]))
+                if re.sub(r"\.(w|n)$", "", mk) == "str" and mm and (int(mm.group(1), 0) if mm.group(1) else 0) == slot:
+                    return reg_offset(insns, k, q[0], depth + 1)
+            return None
+        return None
+    return None
+
+def word_access(insns, i, off, size):
+    """("load" | "store", exclusive, resolved) when instruction i reads or writes bytes that overlap
+    [off, off + size) of the struct its base register points at, else None. `resolved` is False for an
+    exclusive access of the word's own width through a register whose value the back search did not
+    find (it may or may not be the word)."""
+    _, mn, ops = insns[i]
+    m = ACCESS.match(re.sub(r"\.(w|n)$", "", mn))
+    if not m: return None
+    mem = re.search(r"\[([^\]]*)\]", ops)
+    if not mem: return None
+    parts = [x.strip() for x in mem.group(1).split(",")]
+    if parts[0] in ("sp", "pc"): return None
+    if len(parts) == 1: imm = 0
+    elif parts[1].startswith("#"): imm = int(parts[1][1:], 0)
+    else: return None                                    # a register offset: not a field access
+    k = reg_offset(insns, i, parts[0])
+    kind, ex = ("load" if m.group(1) == "ldr" else "store"), bool(m.group(2))
+    if k is None and ex and imm == 0 and WIDTH[m.group(3)] == size:
+        return (kind, ex, False)          # the C reaches the word only by its own width: a wider exclusive is another field
+    a = (k or 0) + imm
+    if a < off + size and off < a + WIDTH[m.group(3)]: return (kind, ex, True)
+    return None
+
 def masked_check(b, r):
     dis = parse_dis(b["dis"])
     base = b["base"]
     found = 0
+    busy = b.get("busy")
+    sections = {}                                        # function -> [(i0, i1)] of its masked sections
     for f, insns in dis.items():
         msr = [i for i, (_, mn, ops) in enumerate(insns) if mn.startswith("msr") and "basepri" in ops]
         if not msr: continue
@@ -690,7 +823,43 @@ def masked_check(b, r):
                     f"0x30, restored from the saved value) holds a test and a write ({tests} tests, {loads} loads, "
                     f"{stores} stores) and no call, return or branch out", not bad and tests > 0 and stores > 0,
                     "; ".join(bad) or "no test or no write inside: not a decision")
+            sections.setdefault(f, []).append((i0, i1))
+            # C1-R2 A-N2: the decision is about the busy word — its load and its store lie inside this section
+            if busy is not None:
+                acc = [word_access(insns, i, *busy) for i in range(i0 + 1, i1)]
+                wl = [base + insns[i0 + 1 + j][0] for j, x in enumerate(acc) if x and x[2] and x[0] == "load"]
+                ws = [base + insns[i0 + 1 + j][0] for j, x in enumerate(acc) if x and x[2] and x[0] == "store"]
+                r.check(f"{f}: the section loads and stores the busy word itself ({BUSY_FIELD}, offset 0x{busy[0]:x}, "
+                        f"{busy[1]} B): {len(wl)} load(s) at " + (", ".join(f"0x{a:08x}" for a in wl) or "-") +
+                        f"; {len(ws)} store(s) at " + (", ".join(f"0x{a:08x}" for a in ws) or "-"), bool(wl) and bool(ws),
+                        "the section's test or write is not on the word: a read hoisted out of the section, or a store "
+                        "to another byte, decides nothing about the word")
     r.check(f"the build has its masked section ({found} function(s) hold `msr basepri`)", found >= 1)
+    if busy is None:
+        r.check(f"the stores to the busy word ({BUSY_FIELD}) listed", False, "its offset was not found (the probe compile)")
+        return
+    # every other store to the word in the build: a claim's and a let-down's compare-exchange (exclusive stores,
+    # inlined at each claim site) and the masked section's own; a plain store anywhere else writes the word without
+    # holding it (§5.11 row 3: a claim is ONE compare-exchange from IDLE)
+    print(f"    stores to {BUSY_FIELD} (offset 0x{busy[0]:x}) in the build:")
+    outside_plain, unresolved, n = [], [], 0
+    for f, insns in dis.items():
+        for i, (a, mn, ops) in enumerate(insns):
+            x = word_access(insns, i, *busy)
+            if not x or x[0] != "store": continue
+            if not x[2]:
+                unresolved.append(f"{f} 0x{base + a:08x} {mn} {ops}"); continue
+            inside = any(i0 < i < i1 for i0, i1 in sections.get(f, ()))
+            n += 1
+            print(f"      {base + a:08x}  {mn:10s} {ops:24s} {f}  ({'exclusive' if x[1] else 'plain'}, "
+                  f"{'inside' if inside else 'outside'} the masked section)")
+            if not x[1] and not inside: outside_plain.append(f"{f} 0x{base + a:08x} {mn} {ops}")
+    if unresolved:
+        r.note(f"{len(unresolved)} exclusive store(s) through a register whose value the check did not find (may or may "
+               "not be the word): " + "; ".join(unresolved))
+    r.check(f"every store to the busy word outside the masked section is an exclusive store, a claim's or a let-down's "
+            f"compare-exchange ({n} stores listed above, {len(outside_plain)} plain outside)", n > 0 and not outside_plain,
+            "; ".join(outside_plain) or "no store to the word found at all")
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))

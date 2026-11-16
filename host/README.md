@@ -62,6 +62,11 @@ flashed or sent to a device. It is display-rendering test tooling.
   (alone or in a batch) — they have no self-test form — and sends mode 25 live, as 12 and 19 are. The shim
   adds `threadfail 0|1` (osThreadNew answers null; the spec's name for `engnull`'s bit 1).
 
+- C1 FX3 (the lead's rulings on review pass 1): `inflatelapse N` makes the next inflate call set the tick to N
+  and run the lease check first (another task noticing a lapse during mode 25's inflate); `cachepoke OFF HEX`
+  writes cache bytes with no close and no generation bump, a planted state no cache write can make, which is
+  the only way the host reaches the extent's lower clamp on a RETARGET's restart path.
+
 ## The vectors
 
 They live in Damage (`~/damagewm/firmware/vectors/`, format `FIRMWARE.md` §9). Damage writes their

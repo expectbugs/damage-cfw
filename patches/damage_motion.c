@@ -664,7 +664,9 @@ static void damage_motion_value(customCfwContext *ctx, const damage_instance *in
     }
     /* reachable only on a retargeted path whose table leaves 0..4096: the program's own values were
      * checked (12), a restart from a drawn state is not, and a level or an extent past its range would
-     * read past the source */
+     * read past the source. The extent's lower clamp is not reached by any input the checks accept (the
+     * same E passed 12 with the F the state was drawn under and with the new F, so the restart stays >= 0;
+     * C1 FX3's report has the bound): a guard, pinned on the host through a planted table */
     if (e->lvl < 0) e->lvl = 0;
     if (e->lvl > 15) e->lvl = 15;
     if (e->ext < 0) e->ext = 0;

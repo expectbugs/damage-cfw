@@ -728,6 +728,87 @@ def fx1_checks(check, kf):
           " 2 it gives -6, drawn at 0 (a capture of level 8 drawn through -6's bits, inverse at 10, reads 4)",
           (up, rcs(lines)[-1], ppx(lines)), ((0, ["77" + "f" * 8 + "7" * 10], [1, 2, 1, 1]), 0, ["0" * 20]))
 
+# ---- C1 FX3: the lead's rulings on review pass 1 (C1-R2-decisions, 2026-11-15 night) — each from the ruling's text ----
+def fx3_checks(check, kf):
+    REC = bytes([8, 0, 4, 0, 0xFF, 0xFF, 0x2F])                       # FX1's: an 8x4 record of level 15 at off4 4
+    P1 = prog(track([seg(FILL, 4, kind=5)], 2, (10, 10, 20, 8)),
+              track([seg(DRAW, 8, src=4, xL=12, y=11, dxL=4, lvl0=15, lvl1=15)], NONE, (12, 11, 16, 6)))
+    arm = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(),
+           "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE).hex(), "msg " + kf, m19(4, REC), m19(16, P1)]
+    def val(lines, word): return [l.split()[1:] for l in lines if l.startswith(word + " ")]
+    def ppx(lines): return [x[0] for x in val(lines, "ppx")]
+    def insts(lines): return [[int(v) for v in l.split()[2:]] for l in lines if l.startswith("inst ")]
+    def paths(lines): return [dmg([l])["lastPath"] for l in lines if l.startswith("dmg ")]
+    def refs(lines): return [(dmg([l])["refMode"], dmg([l])["refReason"]) for l in lines if l.startswith("dmg ")]
+    def caches(lines): return [(dmg([l])["cache"], dmg([l])["gen"]) for l in lines if l.startswith("dmg ")]
+    def frees(lines): return [int(l.split()[1]) for l in lines if l.startswith("heap ")]
+    def alive(lines): return [[int(v) for v in l.split()[1:]] for l in lines if l.startswith("alive ")]
+    tel = lambda *a, **k: f"send 1 9 {telemetry(*a, **k).hex()}"
+    hinted = "msg " + batch_hex(bytes([21]) + rect(0, 0, 8, 2) + bytes([3]), bytes([24, 0, 0, 1, 0]))   # FX1's, apart from P1
+
+    print("-- C1 FX3 A-N1: mode 25 checks the lease again after its inflate, before the list write allocates (3)")
+    lst = b"".join(o.to_bytes(2, "little") + len(d).to_bytes(2, "little") + d for o, d in ((4, bytes(range(100))), (200, bytes(range(37, 74)))))
+    zw = "msg " + (bytes([25]) + zlib.compress(lst)).hex()
+    a25 = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    w19 = m19(512, bytes(4))
+    # the lease (acquired at 1000) lapses at 91,000; `inflatelapse` moves the tick there inside the inflate and runs the
+    # check as another task would, so the release point lands between mode 25's first check and its list write
+    lines = run(a25 + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ZWRITE).hex(), "inflatelapse 91001", zw, "dmg"])
+    l2 = run(a25 + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ZWRITE).hex(), w19, "dmg", "inflatelapse 91001", zw, "dmg"])
+    l3 = run(a25 + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ZWRITE | FLAG_CACHE_KEEP).hex(), w19, "dmg",
+                    "inflatelapse 91001", zw, "dmg"])
+    check("a lapse noticed during mode 25's inflate: the list write is refused (3) and allocates no cache with no lease — with"
+          " no cache yet; with one, which the lapse freed; and with CACHE_KEEP latched the kept cache is not written (gen stays 1)",
+          [(rcs(x)[-1], refs(x)[-1], caches(x)) for x in (lines, l2, l3)],
+          [(-1, (25, 3), [(0, 0)]), (-1, (25, 3), [(1, 1), (0, 1)]), (-1, (25, 3), [(1, 1), (1, 1)])])
+
+    print("-- C1 FX3 R2 B: every close of an open instance sets the stale mark (close-on-meet, a live keyframe)")
+    # the instance draws step 2 (T 8) when the close lands; nothing else draws after it, so only the mark makes the next
+    # hinted batch go whole; the batch after that keeps its hint (the mark is spent)
+    lines = run(arm + ["msg 0701", "msg " + kf, "tick 1000", play(0), "tick 1034", "wake", m19(8, bytes(4)), "inst 0",
+                       hinted, "dmg", hinted, "dmg"])
+    check("a cache write that meets a drawing instance's first range ([16, 156): a mode 19 at [32, 36)) closes it and marks the"
+          " panel stale: the hinted batch after it, with nothing else drawing, goes whole; the next keeps its hint",
+          (insts(lines)[-1][0], paths(lines)), (0, [0, 1]))
+    kfb = bytes.fromhex(kf)
+    lines = run(arm + ["msg 0701", "msg " + kf, "tick 1000", play(0), "tick 1034", "wake",
+                       "msg " + batch_hex(kfb, bytes([24, 0, 0, 1, 0])), "inst 0", "dmg", hinted, "dmg"])
+    check("a live keyframe in a hinted batch closes the drawing instance and marks the panel stale: that batch goes whole"
+          " although it carries a hint (a keyframe alone goes whole anyway); the next keeps its hint",
+          (rcs(lines)[-2:], insts(lines)[-1][0], paths(lines)), ([0, 0], 0, [0, 1]))
+
+    print("-- C1 FX3: the extent's lower clamp on a RETARGET's restart path (FX2's list)")
+    # Not reachable as built: with the program's values checked for every P (12), a restart from a drawn extent stays
+    # >= 0 (the build report gives the bound). The table is changed under the open instance by `cachepoke` — a planted
+    # state, since a cache write closes what it meets — so the restart from the drawn extent 6 toward F 1 through E 6143
+    # gives -1; clamped, the drawn state is 0, and a second RETARGET (the table put back, F 8) moves from 0: two rows at
+    # step 1 (from -1 it would be one)
+    PRV = prog(track([seg(REVEAL, 3, kind=3, src=9, xL=12, y=10, dxL=6, dy=8, ease=2, table=0x100, pref0=pref(8))], 2,
+                     (10, 10, 20, 8)))
+    ta, tb = table(1024, 3072, 4096), table(6143, 6143, 4096)
+    lines = run(arm + [m19(0x100, ta), m19(200, PRV), "tick 1000", play(0, prog4=200, P=(8, 0, 0, 0)), "tick 1034", "wake",
+                       "tick 1040", "cachepoke 1024 " + tb.hex(), retarget(0, (1, 0, 0, 0)), "cachepoke 1024 " + ta.hex(),
+                       retarget(0, (8, 0, 0, 0)), "ppx 10 10 20 1", "ppx 10 11 20 1", "inst 0"])
+    src_row = "22" + "9" * 6 + "2" * 12
+    check("a RETARGET whose restart path takes a REVEAL's extent below 0 (a planted table) draws it at 0: the next RETARGET"
+          " moves from 0, two rows at step 1", (rcs(lines)[-3:], ppx(lines), insts(lines)[0][:4]),
+          ([0, 0, 0], [src_row, src_row], [1, 3, 1, 2]))
+
+    print("-- C1 FX3 A-S2: the survival check at the tick's wrap, as built today (C1-R2: a later change is seen)")
+    G = 0xC0000000 + 1000                                              # the last get, past 2^31 ticks of uptime
+    wrap = lambda d: str((G + d) & 0xFFFFFFFF)
+    base = ["lens R", "tick " + str(G), "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, FLAG_DRAW2).hex(), w19]
+    edge = run(base + ["tick " + wrap(1 << 31), "alive " + str(G)])
+    lines = run(base + ["heap", "tick " + wrap((1 << 31) + 1), "alive " + str(G), "settings " + control(OP_TELEMETRY, 9).hex(),
+                        "heap"])
+    check("2^31 ticks after the last get (the counter wrapped in between) a live context is still live: kept, get writes its"
+          " record", alive(edge), [[1, 1, 1, 0, (G + (1 << 31)) & 0xFFFFFFFF]])
+    check("one tick more and the live context reads as stale: peek and its twin refuse it, get makes a new one with this"
+          " boot's record and writes nothing into the old block; the new one starts clean (no lease, flags, cache or"
+          " generation) and the old one is not followed: its cache is not freed",
+          (alive(lines), sends(lines)[-1], frees(lines)[1] - frees(lines)[0]),
+          ([[0, 0, 0, 1, (G + (1 << 31) + 1) & 0xFFFFFFFF]], tel(9, (G + (1 << 31) + 1) & 0xFFFFFFFF, 0, 0, 0, 1), 0))
+
 def main():
     run_vectors.build()
     fails = 0
@@ -1261,6 +1342,7 @@ def main():
     motion_checks(check, kf)
     engine_checks(check, kf)
     fx1_checks(check, kf)
+    fx3_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

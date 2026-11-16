@@ -100,6 +100,11 @@
  *                    3, DMG_FEATURES): run_vectors.py runs a vector carrying a "features" key only on a build
  *                    whose bits are the key's
  *   threadfail 0|1   C1 (F3): 1 makes osThreadNew answer a null handle (bit 1 of `engnull`; the flags kept)
+ *   inflatelapse N   C1 (FX3): the next inflate call sets the tick to N and runs the lease check first, as
+ *                    another task noticing a lapse during the ui_task's inflate (mode 25's window)
+ *   cachepoke OFF HEX  C1 (FX3): bytes into the cache with no close and no generation bump — a planted
+ *                    state no cache write can make (close-on-meet); answers nothing, "error cachepoke" with
+ *                    no cache or past its end
  * Every message the patch code sends answers "send TYPE SID HEX" — from the RIGHT lens
  * only: the stock senders refuse on the left lens (FUN_00475b14 -> FUN_0046f258 -> 8), and
  * so does h_send, so a test sees what the phone would.
@@ -146,6 +151,7 @@ void host_engine_counts(uint32_t n, uint32_t *out);
 void host_ctx_slot(int show);
 uint32_t host_engine_wake_stale(void);
 uint32_t host_features(void);
+int cfw_fb_lease_active(void);          /* settings_ext.c: the lease check, which settles a lapse it notices */
 
 /* ---- fixed regions (addresses from the patch sources) ---- */
 #define CODE_BASE   0x00438000u   /* stock main app load address */
@@ -205,7 +211,19 @@ static int h_inflate_init2(void *strm, int bits, const char *ver, int size) {
     (void)ver; (void)size;   /* the firmware passes "1.1.4" and 0x38; the host zlib wants its own */
     return inflateInit2_((z_streamp)strm, bits, ZLIB_VERSION, (int)sizeof(z_stream));
 }
-static int h_inflate(void *strm, int flush) { return inflate((z_streamp)strm, flush); }
+/* C1 FX3 `inflatelapse N`: the next inflate call first sets the tick to N and runs the lease check, as
+ * another task that notices the lapse while the ui_task is inside an inflate (mode 25's window, C1-R2
+ * A-N1); then the inflate runs. One call only. */
+static int inflate_lapse;
+static uint32_t inflate_lapse_tick;
+static int h_inflate(void *strm, int flush) {
+    if (inflate_lapse) {
+        inflate_lapse = 0;
+        *(volatile uint32_t *)(uintptr_t)FW_MS_TICK_ADDR = inflate_lapse_tick;
+        cfw_fb_lease_active();
+    }
+    return inflate((z_streamp)strm, flush);
+}
 static int h_inflate_end(void *strm) { return inflateEnd((z_streamp)strm); }
 static int h_loadbmp(void *s, void *b, uint32_t l) { (void)s; (void)b; (void)l; bmp_calls++; return -1; }
 static void h_flush(void *d) { (void)d; }
@@ -629,6 +647,20 @@ int main(void) {
             printf("cachehex ");
             for (unsigned i = 0; c && i < len && off + i < size; i++) printf("%02x", c[off + i]);
             printf("\n");
+        } else if (!strncmp(line, "inflatelapse ", 13)) {
+            inflate_lapse = 1;
+            inflate_lapse_tick = (uint32_t)strtoul(line + 13, 0, 10);
+        } else if (!strncmp(line, "cachepoke ", 10)) {
+            /* C1 FX3: bytes into the cache with no close and no generation bump — a planted state (a
+             * cache write closes every instance whose read ranges it meets, so none can reach it) */
+            unsigned off;
+            uint32_t size = 0;
+            uint8_t *c = (uint8_t *)(uintptr_t)host_cache(&size);
+            const char *sp = strchr(line + 10, ' ');
+            if (sscanf(line + 10, "%u", &off) != 1 || !sp || !unhex(sp + 1, buf, sizeof buf, &n) || !c || off > size || n > size - off) {
+                printf("error cachepoke\n"); continue;
+            }
+            memcpy(c + off, buf, n);
         } else if (!strncmp(line, "shadow ", 7)) {
             uint32_t a = line[7] != '0' ? BUF_A : 0u;
             memcpy(state + 0x08, &a, 4);
