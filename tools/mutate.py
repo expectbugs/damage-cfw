@@ -11,9 +11,10 @@ message, would the gates notice if it stopped guarding? It neutralises one guard
 harness from the mutated copy and runs the three host gates. A guard no gate reacts to is a
 guard nothing proves.
 
-    python3 tools/mutate.py                 # every site
+    python3 tools/mutate.py                 # every site and every hand-written mutant
     python3 tools/mutate.py --file damage_draw.c --limit 20
     python3 tools/mutate.py --list          # just enumerate the sites, build nothing
+    python3 tools/mutate.py --only extra --id claim-exchange --tmp DIR --json OUT.json
 
 The 2026-09-16 run found 39 of 106 sites caught and 55 reachable ones caught by nothing — the
 largest being the lease (3) and DRAW2 (9) checks of six of the eight v2 modes, which
@@ -23,9 +24,9 @@ shadow, an allocation that cannot fail there); those show as NOT CAUGHT and are 
 
 A mutant that fails to BUILD is reported as such, not counted as caught.
 
-Each mutant is a clang rebuild plus all three gate suites — about a minute — so a full sweep of
-the ~96 single-line guards is a couple of hours. Use `--file` and `--limit` while iterating.
-Multi-line guards are not matched; the 2026-09-16 count of 106 included those, read by hand.
+Each mutant is a clang rebuild plus all three gate suites — a few seconds on beardos since the
+2026-11-12 shim (the hex read in one pass) — so a full sweep is tens of minutes. Use `--file`,
+`--only`, `--id` and `--limit` while iterating.
 
 Two operators (2026-11-12, Damage's vector pass). Replacing a condition by `0` also removes any
 work the condition does: `if (!damage_image2_at(ctx, off, &img))` is the call that FILLS `img`, so
@@ -39,25 +40,414 @@ The budget ends the whole gate run: each gate script starts in its own process g
 is ended when the budget runs out, so the `cfw_host` a hung mutant left spinning goes with it (the
 2026-11-10 sweep left one on a core for three hours: ending the script alone left its child). The
 group is ended the same way when this tool stops on Ctrl-C, SIGTERM or SIGHUP.
+
+C1 (Damage FIRMWARE.md §5; the build's instruments stage, 2026-11-16). Three kinds of mutant now:
+  - `guard`  the one-line refusal guard above, matched more widely: the guard's block may run calls
+             before its `damage_refuse` (the post-claim guards' `damage_engine_letdown(ctx);`, the
+             self-test's settle), and a trailing `/* ... */` comment no longer hides a guard (mode
+             25's lease re-check and eight of zlib_glue.c's were invisible to the old pattern);
+  - `check`  a one-line `if (COND) return 0;` inside the motion validators (CHECK_FUNCS: the record
+             walk and the other §5.5 checks), each of which a whole-validator guard depends on;
+  - `extra`  the hand-written mechanism mutants in EXTRA, for what a one-line pattern cannot
+             express: the engine's busy word, the plan, the stale mark at each kind of close,
+             close-on-meet per cache writer, the survival record, the notify, §5.5's order. Each
+             entry names the guard it removes and the test or vector that should catch it, and is
+             a list of exact edits (each `old` must occur exactly once in the pristine source, or
+             the entry fails loudly at `--list` and before any run).
+An EXTRA entry marked `arm` also runs `tools/verify.py` step 8 (the masked section, read in the ARM
+build of the copy's sources): the host has no interrupts and its mask is a no-op (CFW_HOST), so a
+mutant of the section is visible only there; such an entry counts as caught when either the host
+gates or step 8 react, and both verdicts are printed. Before any mutant the unmutated copy must pass every
+gate the run uses (a red base would make every mutant "caught"); the run stops if it does not.
+`--tmp DIR` puts the temporary copy under DIR; `--json PATH` writes every verdict; the vectors are
+whatever `DAMAGE_VECTORS` names (host/run_vectors.py), printed at the start.
 """
-import argparse, os, pathlib, re, shutil, signal, subprocess, sys, tempfile
+import argparse, contextlib, importlib.util, io, json, os, pathlib, re, shutil, signal, subprocess, sys, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SOURCES = ["damage_draw.c", "damage_ext.c", "texture_cache.c", "zlib_glue.c"]
-# a guard and its refusal on one line: `if (COND) { damage_refuse(...); return -1; }`
-GUARD = re.compile(r"^(\s*)if\s*\((?P<cond>.+?)\)\s*\{\s*damage_refuse\(.*?\)\s*;\s*return\s+-1\s*;\s*\}\s*$")
+SOURCES = ["damage_draw.c", "damage_ext.c", "texture_cache.c", "zlib_glue.c",
+           # C1: the engine, and every other .c the build changed (cfw_context.h, malloc.h, texture_cache.h and
+           # patches_main.c hold declarations and includes only)
+           "damage_motion.c", "cfw_context.c", "malloc.c", "settings_ext.c"]
+# a guard and its refusal on one line: `if (COND) { [call(...); ...] damage_refuse(...); return -1; }  [/* ... */]`
+GUARD = re.compile(r"^(\s*)if\s*\((?P<cond>.+?)\)\s*\{\s*(?:[A-Za-z_]\w*\([^;{}]*\)\s*;\s*)*"
+                   r"damage_refuse\([^;]*\)\s*;\s*return\s+-1\s*;\s*\}\s*(?:/\*.*?\*/\s*)?$")
+# a validator's one-line check: `if (COND) return 0;  [/* ... */]`, only inside CHECK_FUNCS
+CHECK = re.compile(r"^(\s*)if\s*\((?P<cond>.+)\)\s*return\s+0\s*;\s*(?:/\*.*?\*/\s*)?$")
+CHECK_FUNCS = {"damage_motion.c": ("damage_motion_name_record", "damage_motion_walk", "damage_motion_areas",
+                                   "damage_motion_backdrops", "damage_motion_values", "damage_motion_captures",
+                                   "damage_motion_shape")}
 # a call in a condition: a name followed by `(` (not `sizeof`); a cast's `)(` does not match
 CALL = re.compile(r"\b(?!sizeof\b)[A-Za-z_]\w*\s*\(")
 
 
-def sites(files):
+# ---- the hand-written mechanism mutants (C1) ------------------------------------------------------------
+# An edit is (OLD, NEW): OLD replaced by NEW, OLD occurring exactly once in the source as the edits before it
+# left it; or ("swap", A, B): the whole lines holding A and B (each in exactly one line) change places; or
+# ("move", A, B): the line holding A is moved to just after the line holding B. `removes` is the guard the
+# mutant takes away; `catch` the test (host/test_damage_ext.py, by its label's opening words) or vector that
+# should see it. T = test_damage_ext.py.
+
+def X(id, file, edits, removes, catch, arm=False):
+    return {"id": id, "file": file, "edits": edits, "removes": removes, "catch": catch, "arm": arm}
+
+def STALE_KEPT(call):
+    """A close whose stale mark is put back: the instance still closes (and notifies), the mark does not move."""
+    return "{ uint8_t s_ = ctx->dmg_panel_stale; " + call + " ctx->dmg_panel_stale = s_; }"
+
+M, D, Z, E, TC, CC, SE = ("damage_motion.c", "damage_draw.c", "zlib_glue.c", "damage_ext.c", "texture_cache.c",
+                          "cfw_context.c", "settings_ext.c")
+EXTRA = [
+    # -- the busy word (§5.11 row 3; COMMON's bound; C1-R1 C.11) --
+    X("claim-exchange", M, [("return __atomic_compare_exchange_n(&ctx->eng_busy, &seen, (uint8_t)DMG_BUSY_ACTIVE, 0,\n"
+                             "                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);",
+                             "(void)seen; return __atomic_exchange_n(&ctx->eng_busy, (uint8_t)DMG_BUSY_ACTIVE, "
+                             "__ATOMIC_SEQ_CST) == DMG_BUSY_IDLE;")],
+      "a claim is ONE compare-exchange IDLE -> ACTIVE (a plain exchange overwrites PENDING, losing a release point)",
+      "T 'a claim while PENDING fails and leaves the word PENDING'; step 8 cannot (an exchange is an exclusive store)",
+      arm=True),
+    X("decide-unmasked", M, [("    uint32_t saved = damage_mask_raise();\n    uint8_t word = ctx->eng_busy;",
+                              "    uint32_t saved = damage_mask_raise();\n    damage_mask_restore(saved);\n"
+                              "    uint8_t word = ctx->eng_busy;"),
+                             ("    damage_mask_restore(saved);\n    return cache;", "    return cache;")],
+      "a release point's decision (and the holder's settlement) inside ONE section masked to BASEPRI 0x30",
+      "verify.py step 8 only: the host's mask is a no-op (CFW_HOST, one thread, no interrupts)", arm=True),
+    X("pending-unsettled", M, [("uint8_t *cache = damage_engine_decide(ctx, DMG_ENG_SETTLE);",
+                                "uint8_t *cache = 0; ctx->eng_busy = DMG_BUSY_IDLE;")],
+      "PENDING settled by the holder at its let-down (instances end, the owed cache taken and freed)",
+      "T 'the holder's let-down settles'; step 8 too (a plain store to the word outside the section)", arm=True),
+    X("pending-no-owe", M, [("        if (op == DMG_ENG_CACHE) ctx->eng_cache_owed = 1;   /* held: the holder settles */",
+                             "")],
+      "a release point that finds the word held records that the cache goes",
+      "T 'a release point that finds the word held marks it PENDING with the cache owed'"),
+    X("idle-point-keeps-instances", M, [("        for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) ctx->eng_inst[i].state = DMG_INST_EMPTY;",
+                                         "        if (op == DMG_ENG_SETTLE) for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) "
+                                         "ctx->eng_inst[i].state = DMG_INST_EMPTY;")],
+      "a release point on an IDLE word ends every instance",
+      "T 'with the word IDLE a release point (a lapse noticed) ends every instance'"),
+    X("settle-keeps-instances", M, [("        for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) ctx->eng_inst[i].state = DMG_INST_EMPTY;",
+                                     "        if (op != DMG_ENG_SETTLE) for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) "
+                                     "ctx->eng_inst[i].state = DMG_INST_EMPTY;")],
+      "the holder's settlement ends every instance",
+      "T 'the holder's let-down settles: every instance ends'"),
+    X("keep-point-takes-cache", M, [("uint32_t goes = op == DMG_ENG_CACHE || (op == DMG_ENG_SETTLE && ctx->eng_cache_owed);",
+                                     "uint32_t goes = op != DMG_ENG_SETTLE || ctx->eng_cache_owed;")],
+      "a release point with CACHE_KEEP latched keeps the cache",
+      "T 'with CACHE_KEEP latched the held release point owes no cache'; v1/v2 cache-keep vectors"),
+    X("mode11-not-release-point", E, [("    damage_engine_release_point(ctx, 1);\n    damage_self_test_release(ctx);",
+                                       "    damage_self_test_release(ctx);")],
+      "mode 11 is a release point: every instance ends, the cache goes (A.7)",
+      "T 'a self-test step's keyframe closes nothing; mode 11 ends every instance with no notify'"),
+    X("settled-release-keeps-instances", E, [("        damage_engine_release_point(ctx, 0);\n        damage_live_slots_release(ctx);",
+                                              "        damage_live_slots_release(ctx);")],
+      "an FB_RELEASE after a lapse already settled ends the instances (with the cache kept)",
+      "nothing named: a PLAY after the settled lapse needs a lease, and the new acquire is a release point too"),
+    # -- the ui_task's side of mode 26 (§5.5, §5.8) --
+    X("present-under-word", M, [("    damage_motion_apply(ctx, shadow, &m, rl);\n    damage_engine_letdown(ctx);",
+                                 "    damage_motion_apply(ctx, shadow, &m, rl);"),
+                                ("    if (present) present_shadow(state, PANEL_W, PANEL_H, rl);\n    return 0;\n}",
+                                 "    if (present) present_shadow(state, PANEL_W, PANEL_H, rl);\n    damage_engine_letdown(ctx);\n"
+                                 "    return 0;\n}")],
+      "the word let down before the message's present is queued",
+      "T 'step 1 is drawn by the PLAY's own present'; v3-play (step 1 on the panel at the PLAY)"),
+    X("ui-sends-before-present", M, [("    if (m.sub != DMG_MOTION_CLOSE) DMG_OS_FLAGS_SET(ctx->eng_flags, DMG_ENG_FLAG_BIT);",
+                                      "    damage_motion_send_ui(ctx);\n"
+                                      "    if (m.sub != DMG_MOTION_CLOSE) DMG_OS_FLAGS_SET(ctx->eng_flags, DMG_ENG_FLAG_BIT);")],
+      "the ui_task's notify captures sent at the end of image_worker, after the present is queued (A.2, R1.20d)",
+      "T 'the order of sends within one message is the host's'; v3-mech 19, v3-rulings 41"),
+    X("worker-sends-nothing", Z, [("    if (ctx && ctx->eng_ui_mask) damage_motion_send_ui(ctx);", "")],
+      "the captured outcome-1/2 bodies sent at all",
+      "every outcome-1/2 body in T and the N of v3 vectors"),
+    X("busy-refusal-no-notify", Z, [("            if ((src[0] & 0x7fu) == 26u) {           /* a motion message refused",
+                                     "            if (0) {           /* a motion message refused")],
+      "a mode 26 dropped for a still-pending frame (14) sends its outcome-2 body",
+      "unknown: needs a mode 26 that finds the previous frame pending (T's `hold`)"),
+    X("step-refusal-no-notify", E, [("    if (!drawing && mode == 26u) damage_motion_refused(ctx, msg, msglen);", "")],
+      "a mode 26 refused by a self-test step (8) sends its outcome-2 body",
+      "T 'a PLAY in a self-test step is refused (8) by the step and sends its outcome-2 body'"),
+    X("restart-from-start", M, [("            if (ot->last.set) c->track[t].from = ot->last;",
+                                 "            if (0) c->track[t].from = ot->last;")],
+      "a RETARGET restarts each track from the state this lens last drew (R1.2)",
+      "T 'item 2: after a RETARGET a leading WAIT runs again'; v3-retarget 14"),
+    # -- the notify (§5.8) --
+    X("seq-close", M, [("n->seq = __atomic_add_fetch(&ctx->eng_seq, 1u, __ATOMIC_SEQ_CST);\n"
+                        "    n->slot = (uint8_t)slot; n->tag = in->tag; n->outcome = 1u;",
+                        "n->seq = __atomic_load_n(&ctx->eng_seq, __ATOMIC_SEQ_CST);\n"
+                        "    n->slot = (uint8_t)slot; n->tag = in->tag; n->outcome = 1u;")],
+      "an outcome-1 (closed) notify advances the sequence",
+      "T 'CLOSE of a drawing instance ... sends outcome 1'; the N of v3-close"),
+    X("seq-refused", M, [("n->seq = __atomic_add_fetch(&ctx->eng_seq, 1u, __ATOMIC_SEQ_CST);\n    n->outcome = 2u;",
+                          "n->seq = __atomic_load_n(&ctx->eng_seq, __ATOMIC_SEQ_CST);\n    n->outcome = 2u;")],
+      "an outcome-2 (refused) notify advances the sequence",
+      "T 'a refusal's body: outcome 2 with the reason'; the N of v3-rulings"),
+    X("seq-done", M, [("n->seq = __atomic_add_fetch(&ctx->eng_seq, 1u, __ATOMIC_SEQ_CST);\n"
+                       "    n->slot = (uint8_t)slot; n->tag = in->tag; n->outcome = 0u;",
+                       "n->seq = __atomic_load_n(&ctx->eng_seq, __ATOMIC_SEQ_CST);\n"
+                       "    n->slot = (uint8_t)slot; n->tag = in->tag; n->outcome = 0u;")],
+      "an outcome-0 (last step) notify advances the sequence",
+      "T 'the last step: step T drawn whatever is passed over ... its notify'; the N of v3-play"),
+    X("hook-sends", M, [("    ctx->eng_owed_mask = (uint8_t)(ctx->eng_owed_mask | (1u << slot));",
+                         "    damage_motion_send(ctx->eng_hook_buf, sizeof ctx->eng_hook_buf, n);")],
+      "a last step's notify is owed by the copy hook and sent by the refresh hook, never from the copy hook",
+      "T 'a last step drawn with the panel off owes its notify'; T 'the order of sends within one message'"),
+    X("refresh-hook-no-owed", E, [("        if (owed == 0u) return FW_PANEL_REFRESH(a, b, c, d, e, f);",
+                                   "        return FW_PANEL_REFRESH(a, b, c, d, e, f);")],
+      "the refresh hook sends the owed bodies on its pass-through path (an engine refresh)",
+      "T 'the last step: ... its notify'"),
+    # -- the plan (§5.2; ruling 7) --
+    X("plan-unsigned", M, [("    int32_t best = 0;", "    uint32_t best = 0;"),
+                           ("int32_t r = (int32_t)(s->t0 + d * P - now);", "uint32_t r = s->t0 + d * P - now;"),
+                           ("out->wait = best < 1 ? 1u : (uint32_t)best;", "out->wait = best < 1u ? 1u : best;")],
+      "the plan's wait from the SIGNED difference (int32_t)(due - now)",
+      "T 'the tick across 2^32'; expected equivalent: with k <= d the difference is in [1, d*P]"),
+    X("plan-no-floor", M, [("out->wait = best < 1 ? 1u : (uint32_t)best;", "out->wait = (uint32_t)best;")],
+      "the plan's one-tick floor max(1, ...)",
+      "expected equivalent: with k <= d the difference is at least 1 (F2b: a guard only)"),
+    X("plan-outstanding", M, [("    if (period != 0u) {\n        out->act = in->outstanding ? 0u : 1u;",
+                               "    if (period != 0u && !in->outstanding) {\n        out->act = 1u;")],
+      "one period while a refresh is outstanding (no action)",
+      "T 'a refresh outstanding: no action, one period'; T 'a refresh queued and not yet through the copy hook'"),
+    X("plan-stale-context", M, [("    if (peekCustomCfwContext() != ctx) return DMG_OS_WAIT_FOREVER;\n", "")],
+      "a thread whose context the survival check refused waits for ever",
+      "T 'a thread whose context the survival check refuses waits without limit'"),
+    X("mark-after-put", M, [("    ctx->eng_outstanding = 1;\n    if (FW_DISPLAY_QUEUE(", "    if (FW_DISPLAY_QUEUE("),
+                            ("    __atomic_add_fetch(&ctx->eng_frames, 1u, __ATOMIC_SEQ_CST);",
+                             "    ctx->eng_outstanding = 1;\n    __atomic_add_fetch(&ctx->eng_frames, 1u, __ATOMIC_SEQ_CST);")],
+      "the outstanding mark set BEFORE the put (the display task may clear it before the put returns)",
+      "T 'a wake with step 2 due ...' (the next wake must act again)"),
+    X("failed-put-keeps-mark", M, [("        ctx->eng_outstanding = 0;\n        FW_DISPLAY_SIGNAL();", "        FW_DISPLAY_SIGNAL();")],
+      "a failed put clears the outstanding mark",
+      "T 'a failed put is a fold, the mark cleared'"),
+    X("failed-put-keeps-gate", M, [("        FW_DISPLAY_SIGNAL();\n", "")],
+      "a failed put gives the gate back",
+      "T 'a failed put is a fold, the mark cleared, the gate given back (takes = gives)'"),
+    # -- the copy hook's draw (§5.3) --
+    X("hook-unclaimed", M, [("    if (!damage_engine_claim(ctx)) {                      /* held:", "    if (0) {                      /* held:")],
+      "the copy hook draws only holding the word (it claims, folds when it cannot)",
+      "T 'a copy hook that finds the word held folds (33) ... draws nothing'"),
+    X("hook-direct-lease", M, [("uint32_t lapsed = path == DMG_PATH_DIRECT && (deadline == 0u || (int32_t)(deadline - FW_MS_TICK) <= 0);",
+                                "uint32_t lapsed = 0; (void)deadline;")],
+      "the direct path draws only under a live lease (R1.20c)",
+      "T 'the direct path draws only under a live lease'; v3-lease 11"),
+    X("hook-lapse-partial", M, [("        if (lapsed) r = DMG_PRESENT_DREW;\n", "")],
+      "a lapsed direct path's refresh goes whole",
+      "T 'a hinted frame whose copy hook finds the lease lapsed ... goes whole' (FX2: host test only)"),
+    X("hook-lost-claim-partial", M, [("        return path == DMG_PATH_DIRECT ? DMG_PRESENT_DREW : 0u;", "        return 0u;")],
+      "a direct present whose hook lost the claim goes whole",
+      "T 'a phone frame whose copy hook finds the word held goes whole too'"),
+    X("hook-mark-kept-on-loss", M, [("    ctx->eng_outstanding = 0;\n    uint32_t drawing = 0;", "    uint32_t drawing = 0;"),
+                                    ("    uint32_t r = 0;\n    /* the direct path draws only",
+                                     "    uint32_t r = 0;\n    ctx->eng_outstanding = 0;\n    /* the direct path draws only")],
+      "the outstanding mark cleared on every run of the hook, claimed or not",
+      "T 'a copy hook that finds the word held folds (33), clears the outstanding mark'"),
+    X("hook-no-thread-check", M, [("    if (ctx->eng_thread == 0u) return 0;\n", "")],
+      "with no PLAY accepted this boot the hook reads one word and writes nothing",
+      "T 'with no PLAY accepted this boot (no thread) a present reads one word and writes nothing'"),
+    X("stock-path-keeps-drawing", M, [("            if (ctx->eng_inst[i].state == DMG_INST_DRAWING) ctx->eng_inst[i].state = DMG_INST_DONE;", "")],
+      "the stock path turns every drawing instance done",
+      "T 'the fb == 0 copy (the in-frame stock copy): every drawing instance turns done'"),
+    X("last-step-not-forced", M, [("            if (k > T) k = T;\n            if (k <= d) {", "            if (k <= d) {")],
+      "k clamped to T in the hook: the last step always drawn, the instance turns done",
+      "T 'the last step: step T drawn whatever is passed over'"),
+    X("folds-not-counted", M, [("                if (passed) __atomic_add_fetch(&ctx->eng_folds, passed, __ATOMIC_SEQ_CST);", "")],
+      "steps passed over count in field 33",
+      "T 'a late wake draws step 6 and folds the 4 passed over (notify field 7, field 33)'"),
+    X("last-no-stale-engine", M, [("        if (r & DMG_PRESENT_LAST) ctx->dmg_panel_stale = 1;\n", "")],
+      "a present that draws an instance's last step sets the stale mark (A.12; the preserve path's own)",
+      "unknown on the preserve path; the direct path latches it in the copy hook too (next entry)"),
+    X("last-no-stale-latch", Z, [("    ctx->dmg_panel_stale = (eng & DMG_PRESENT_LAST) ? 1u : 0u;", "    ctx->dmg_panel_stale = 0;")],
+      "the copy hook keeps the stale mark standing after a present that drew a last step (A.12)",
+      "T 'a present that draws a step goes whole: ... after a ...'; R4.3: no vector reaches it"),
+    X("drew-keeps-hint", Z, [("hide && !ctx->dmg_overlay_in_fb && !(eng & DMG_PRESENT_DREW)) ? 1u : 0u;",
+                              "hide && !ctx->dmg_overlay_in_fb) ? 1u : 0u;")],
+      "a present that drew a step goes whole (its hint ignored)",
+      "T 'a present that draws a step goes whole: the hint is ignored'"),
+    # -- the stale mark at each of the four kinds of close (R1.1, R2 B-N13) --
+    X("stale-close", M, [("if (m->slot == DMG_MOTION_ALL || m->slot == i) damage_motion_close(ctx, i);",
+                          "if (m->slot == DMG_MOTION_ALL || m->slot == i) " + STALE_KEPT("damage_motion_close(ctx, i);"))],
+      "a CLOSE that ends an open instance sets the stale mark",
+      "T 'a CLOSE alone of an instance drawing step 2 presents ... whole'; v3-rulings 12-15"),
+    X("stale-play-closes", M, [("                damage_motion_close(ctx, i);\n        }\n        damage_motion_capture(",
+                                "                " + STALE_KEPT("damage_motion_close(ctx, i);") +
+                                "\n        }\n        damage_motion_capture(")],
+      "a PLAY's own closes set the stale mark",
+      "unknown: the PLAY's own present draws step 1 and goes whole anyway"),
+    X("stale-keyframe", M, [("    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) damage_motion_close(ctx, i);\n    damage_engine_letdown(ctx);",
+                             "    " + STALE_KEPT("for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) damage_motion_close(ctx, i);") +
+                             "\n    damage_engine_letdown(ctx);")],
+      "a live mode 6's closes set the stale mark",
+      "T 'a live keyframe in a hinted batch closes the drawing instance and marks the panel stale'"),
+    X("stale-meet", M, [("|| damage_ranges_meet(lo, hi, in->cap_lo, in->cap_hi))\n            damage_motion_close(ctx, i);",
+                         "|| damage_ranges_meet(lo, hi, in->cap_lo, in->cap_hi))\n            " +
+                         STALE_KEPT("damage_motion_close(ctx, i);"))],
+      "a cache write that meets an open instance sets the stale mark",
+      "T 'a cache write that meets a drawing instance's first range ... closes it and marks the panel stale'"),
+    # -- the closes themselves --
+    X("keyframe-closes-nothing", Z, [("        if (damage_motion_keyframe(src) != 0) return -1;",
+                                      "        if (0 && damage_motion_keyframe(src) != 0) return -1;")],
+      "a live mode 6 closes every instance (A.8)",
+      "T 'a live keyframe closes every instance, one outcome-1 body per drawing one'"),
+    X("step-keyframe-closes", M, [("    if (ctx == 0 || ctx->dmg_st_active) return 0;", "    if (ctx == 0) return 0;")],
+      "a self-test step's mode 6 closes nothing (A.8)",
+      "T 'a self-test step's keyframe closes nothing'"),
+    X("meet-skip-12", TC, [("damage_motion_close_meeting_range(ctx, offset, offset + entry_len);", "(void)0;")],
+      "a mode-12 write closes the open instances whose read ranges it meets",
+      "T 'a mode-12 write (v1) inside its first range closes it'"),
+    X("meet-skip-19", D, [("damage_motion_close_meeting_range(ctx, off, off + len);",
+                           "if (!gates) damage_motion_close_meeting_range(ctx, off, off + len);")],
+      "a mode-19 write closes the open instances whose read ranges it meets",
+      "T 'a mode-19 write between two of its records closes it'"),
+    X("meet-skip-25", D, [("damage_motion_close_meeting_range(ctx, off, off + len);",
+                           "if (gates) damage_motion_close_meeting_range(ctx, off, off + len);")],
+      "a mode-25 write closes the open instances whose read ranges it meets",
+      "unknown: needs a mode 25 over an open instance's range"),
+    X("meet-first-only", M, [(" || damage_ranges_meet(lo, hi, in->cap_lo, in->cap_hi))\n            damage_motion_close(ctx, i);",
+                              ")\n            damage_motion_close(ctx, i);")],
+      "a cache write closes an instance whose CAPTURE range it meets",
+      "T 'a write over its capture range closes it'"),
+    # -- the PLAY's own checks that one line cannot reach --
+    X("captures-meet-own", M, [("    return !damage_ranges_meet(in->cap_lo, in->cap_hi, in->first_lo, in->first_hi);", "    return 1;")],
+      "a PLAY's capture range must not meet its own first range (5)",
+      "T 'the capture range (5): ... meeting the PLAY's own first range'"),
+    X("mode25-lease-recheck", D, [("    if (!cfw_fb_lease_active()) { damage_refuse(msg, DMG_REF_NO_LEASE); return -1; }   /* mode 25: again",
+                                   "    if (gates && !cfw_fb_lease_active()) { damage_refuse(msg, DMG_REF_NO_LEASE); return -1; }   /* mode 25: again")],
+      "mode 25's lease re-check after its inflate (C1-R2 A-N1)",
+      "T 'a lapse noticed during mode 25's inflate: the list write is refused (3)'"),
+    # -- the context-survival check (§5.9; A.18) --
+    X("record-not-at-create", CC, [("ctx->dmg_alive_tick = FW_MS_TICK;   /* this boot's record from the start",
+                                    "(void)0;   /* this boot's record from the start")],
+      "the survival record written at create",
+      "T 'a context made at an uptime past 2^31 ticks is live from its creation'"),
+    X("record-not-at-get", CC, [("    ctx->dmg_alive_tick = FW_MS_TICK;\n    return ctx;\n}", "    return ctx;\n}")],
+      "the survival record written by get",
+      "T 'a record behind the tick, or at it, is a live context: kept, and get writes this boot's record'"),
+    X("survival-check-gone", CC, [("    return (int32_t)(rec - now) <= 0;", "    (void)rec; (void)now; return 1;")],
+      "a context whose record is ahead of the tick is refused",
+      "T 'a context whose record is ahead of the tick (a boot since restarted) is refused by peek and its twin'"),
+    X("twin-unchecked", SE, [("    return cfw_context_live(ctx) ? ctx : 0;",
+                              "    if (((uintptr_t)ctx & 3u) != 0 || (uintptr_t)ctx - 0x20000000u >= 0x00800000u) return 0;\n"
+                              "    return ctx->magic == CFW_CTX_MAGIC ? ctx : 0;")],
+      "peek's twin applies the survival check too",
+      "T 'a context whose record is ahead of the tick ... is refused by peek and its twin'"),
+    X("peek-writes", CC, [("    return cfw_context_live(ctx) ? ctx : 0;",
+                           "    if (!cfw_context_live(ctx)) return 0;\n    ctx->dmg_alive_tick = FW_MS_TICK;\n    return ctx;")],
+      "peek never writes (A.18): the record is get's alone",
+      "unknown: needs a peek between two gets more than 2^31 ticks apart"),
+    # -- §5.5's order, each refusal swapped with its neighbour --
+    X("order-shadow-length", M, [("swap", "if (shadow == 0) { damage_refuse(src, DMG_REF_NO_SHADOW)",
+                                  "if (srclen != damage_motion_need(src, srclen))")],
+      "no shadow (4) before the length (1) (A.6)", "T 'no shadow (4) first, before the length'"),
+    X("order-length-step", M, [("swap", "if (srclen != damage_motion_need(src, srclen))",
+                                "if (ctx->dmg_st_active) { damage_refuse(src, DMG_REF_MODE)")],
+      "the length (1) before a self-test step (8)", "expected unobservable: the step's own list refuses 26 first"),
+    X("order-step-lease", M, [("swap", "if (ctx->dmg_st_active) { damage_refuse(src, DMG_REF_MODE)",
+                               "if (!cfw_fb_lease_active()) { damage_refuse(src, DMG_REF_NO_LEASE)")],
+      "a self-test step (8) before the lease (3)", "expected unobservable: the step's own list refuses 26 first"),
+    X("order-lease-claim", M, [("    if (!cfw_fb_lease_active()) { damage_refuse(src, DMG_REF_NO_LEASE); return -1; }\n    return 0;\n}",
+                                "    return 0;\n}"),
+                               ("    if (!damage_engine_claim(ctx)) { damage_refuse(src, DMG_REF_BUSY); return -1; }\n    return 0;\n}",
+                                "    if (!damage_engine_claim(ctx)) { damage_refuse(src, DMG_REF_BUSY); return -1; }\n"
+                                "    if (!cfw_fb_lease_active()) { damage_engine_letdown(ctx); damage_refuse(src, DMG_REF_NO_LEASE); return -1; }\n"
+                                "    return 0;\n}")],
+      "the lease (3) before the claim (14)", "unknown: needs no lease AND the word held (T's `eng claim`)"),
+    X("order-claim-draw2", M, [("    if (damage_motion_claim(ctx, src) != 0) {",
+                                "    if (!(ctx->dmg_flags & DMG_FLAG_DRAW2)) { damage_refuse(src, DMG_REF_DRAW2); "
+                                "damage_motion_refused(ctx, src, srclen); return -1; }\n"
+                                "    if (damage_motion_claim(ctx, src) != 0) {"),
+                               ("    if (!(flags & DMG_FLAG_DRAW2)) { damage_refuse(src, DMG_REF_DRAW2); return -1; }\n", "")],
+      "the claim (14) before DRAW2 (9)", "unknown: needs DRAW2 off AND the word held (T's `eng claim`)"),
+    X("order-draw2-engine", M, [("swap", "if (!(flags & DMG_FLAG_DRAW2))", "if (!(flags & DMG_FLAG_ENGINE))")],
+      "DRAW2 (9) before ENGINE (15)", "T 'DRAW2 (9) with ENGINE armed alone' / 'ENGINE (15) with DRAW2 armed alone'"),
+    X("order-engine-sub", M, [("swap", "if (!(flags & DMG_FLAG_ENGINE))", "if (m->sub > DMG_MOTION_CLOSE)")],
+      "ENGINE (15) before the sub (12)", "unknown: needs an unknown sub with ENGINE off"),
+    X("order-sub-closeslot", M, [("swap", "if (m->sub > DMG_MOTION_CLOSE)", "if (m->sub == DMG_MOTION_CLOSE && m->slot >= DMG_ENG_SLOTS")],
+      "the sub (12) before a CLOSE's slot (12)", "expected equivalent: disjoint conditions, one reason"),
+    X("order-closeslot-slot", M, [("move", "if (m->slot >= DMG_ENG_SLOTS) {", "if (m->sub > DMG_MOTION_CLOSE)")],
+      "a CLOSE's slot (0..3 or 0xFF) before the PLAY/RETARGET slot (0..3): CLOSE 0xFF is accepted",
+      "any CLOSE 0xFF (T 'a live keyframe ...'? v3-close)"),
+    X("order-slot-period", M, [("swap", "if (m->slot >= DMG_ENG_SLOTS) {", "if (m->sub == DMG_MOTION_PLAY && (src[3] < DMG_PERIOD_MIN")],
+      "the slot (12) before the period (12)", "expected equivalent: one reason, one body"),
+    X("order-period-empty", M, [("swap", "if (m->sub == DMG_MOTION_PLAY && (src[3] < DMG_PERIOD_MIN",
+                                 "== DMG_INST_EMPTY) { damage_refuse(src, DMG_REF_NO_INSTANCE)")],
+      "the period (12) before an empty slot (16)", "expected equivalent: disjoint subs"),
+    X("order-empty-shape", M, [("swap", "== DMG_INST_EMPTY) { damage_refuse(src, DMG_REF_NO_INSTANCE)",
+                                "!damage_motion_shape(ctx, &ctx->eng_inst[m->slot])")],
+      "an empty slot (16) before RETARGET's shape (12)", "T 'a RETARGET of a program with two moving segments ...; after a CLOSE (16)'"),
+    X("order-shape-walk", M, [("move", "!damage_motion_shape(ctx, &ctx->eng_inst[m->slot])", "if (!damage_motion_walk(ctx, &m->cand))")],
+      "RETARGET's shape (12) before the walk (5) (R1.9)", "T 'a two-move program whose new P (src 999) would also fail the walk (5)'"),
+    X("order-walk-areas", M, [("swap", "if (!damage_motion_walk(ctx, &m->cand))", "if (!damage_motion_areas(&m->cand))")],
+      "the walk (5) before the areas (2)", "T 'the record walk (5) before the areas (2)'"),
+    X("order-areas-backdrops", M, [("swap", "if (!damage_motion_areas(&m->cand))", "if (!damage_motion_backdrops(&m->cand))")],
+      "the areas (2) before the `none` backdrops (2)", "expected equivalent: one reason, one body"),
+    X("order-backdrops-values", M, [("swap", "if (!damage_motion_backdrops(&m->cand))", "if (!damage_motion_values(ctx, &m->cand))")],
+      "the `none` backdrops (2) before the values (12)", "T 'a `none` backdrop (2) before the values'"),
+    X("order-values-captures", M, [("swap", "if (!damage_motion_values(ctx, &m->cand))", "!damage_motion_captures(ctx, &m->cand)")],
+      "the values (12) before the capture range (5)", "T 'the values after substitution (12) before the capture range (5)'"),
+    X("order-captures-meet", M, [("swap", "!damage_motion_captures(ctx, &m->cand)",
+                                  "damage_ranges_meet(m->cand.first_lo, m->cand.first_hi, m->cand.cap_lo, m->cand.cap_hi)")],
+      "a PLAY's captures (5) before a RETARGET's range meet (5)", "expected equivalent: disjoint subs"),
+    X("order-meet-start", M, [("swap", "damage_ranges_meet(m->cand.first_lo, m->cand.first_hi, m->cand.cap_lo, m->cand.cap_hi)",
+                               "if (!damage_engine_start(ctx))")],
+      "a RETARGET's range meet (5) before the thread at first use (11)",
+      "expected equivalent: a RETARGET follows an accepted PLAY, whose start made both handles"),
+    X("order-captures-start", M, [("move", "!damage_motion_captures(ctx, &m->cand)", "if (!damage_engine_start(ctx))")],
+      "a PLAY's capture range (5) before the thread at first use (11)",
+      "T 'the capture range (5): past the cache (with the thread's flags failing too)'"),
+]
+
+
+def func_range(lines, name):
+    """(first, last) line index of the static function `name`: its signature line to its closing `}`."""
+    sig = re.compile(rf"^static\b.*\b{re.escape(name)}\(")
+    start = next((i for i, l in enumerate(lines) if sig.match(l)), None)
+    if start is None: raise SystemExit(f"mutate.py: CHECK_FUNCS names {name}, which is not in its source")
+    end = next((i for i in range(start, len(lines)) if lines[i] == "}"), None)
+    if end is None: raise SystemExit(f"mutate.py: {name} has no closing brace at column 0")
+    return start, end
+
+
+def sites(files, kinds=("guard", "check")):
+    """(kind, file, line index, text) of every one-line site, guards then checks, in file order."""
     out = []
     for name in files:
-        p = ROOT / "patches" / name
-        for i, line in enumerate(p.read_text().splitlines()):
-            if GUARD.match(line):
-                out.append((name, i, line.strip()))
+        lines = (ROOT / "patches" / name).read_text().splitlines()
+        if "guard" in kinds:
+            out += [("guard", name, i, l.strip()) for i, l in enumerate(lines) if GUARD.match(l)]
+        if "check" in kinds:
+            for fn in CHECK_FUNCS.get(name, ()):
+                a, b = func_range(lines, fn)
+                out += [("check", name, i, lines[i].strip()) for i in range(a, b) if CHECK.match(lines[i])]
     return out
+
+
+def pattern(kind):
+    return GUARD if kind == "guard" else CHECK
+
+
+def line_of(text, needle, what):
+    hits = [i for i, l in enumerate(text.split("\n")) if needle in l]
+    if len(hits) != 1: raise ValueError(f"{what}: {needle!r} is on {len(hits)} lines, not one")
+    return hits[0]
+
+
+def apply_edits(text, entry):
+    """The source with the entry's edits applied in order; ValueError when an edit does not match exactly once."""
+    for e in entry["edits"]:
+        if e[0] in ("swap", "move"):
+            ls = text.split("\n")
+            a, b = line_of(text, e[1], entry["id"]), line_of(text, e[2], entry["id"])
+            if e[0] == "swap":
+                ls[a], ls[b] = ls[b], ls[a]
+            else:
+                moved = ls.pop(a)
+                ls.insert(b if a < b else b + 1, moved)
+            text = "\n".join(ls)
+            continue
+        old, new = e
+        n = text.count(old)
+        if n != 1: raise ValueError(f"{entry['id']}: an edit's text is found {n} times, not once: {old[:70]!r}")
+        text = text.replace(old, new, 1)
+    return text
 
 
 def run_gates(work, budget):
@@ -68,8 +458,8 @@ def run_gates(work, budget):
     measuring tool running a deliberately broken build, not a BLE, render, input or flashing path,
     and a guard whose removal stops the harness returning is a RESULT to report rather than a
     reason to wait for ever. Seen on the first run (2026-09-16): one mutant left `cfw_host`
-    spinning and the sweep sat behind it. `--budget` is generous — a clean mutant is about a
-    minute — and a hung one is reported, not silently skipped.
+    spinning and the sweep sat behind it. `--budget` is generous — a clean mutant takes seconds —
+    and a hung one is reported, not silently skipped.
     """
     for script in ("run_vectors.py", "run_self_test.py", "test_damage_ext.py"):
         # its own process group: the harness it starts is in the group, and ending the group on
@@ -87,17 +477,53 @@ def run_gates(work, budget):
         if "host build failed" in out + err:
             return None, f"build failed ({script})"
         if p.returncode != 0:
-            return True, script
+            first = next((l.strip() for l in out.splitlines() if "FAIL" in l or "MISMATCH" in l.upper()), "")
+            return True, script + (f": {first[:120]}" if first else "")
     return False, ""
 
 
-def end_group(p):
-    """End the gate script's whole process group and reap the script."""
-    try:
-        os.killpg(p.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass                                               # the group had already ended on its own
-    p.communicate()
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def run_masked(work):
+    """tools/verify.py step 8 — the masked section — on the copy's sources: the ARM compile as gen_patches.py
+    makes it (patches/build.py's flags), its disassembly, the busy word's offset from a probe compile, then
+    verify.py's own masked_check. The copy's verify.py is loaded, so its PATCHES is the copy's. Returns
+    (True, the failed checks) when step 8 fails, (False, "") when it passes, (None, why) when the ARM build
+    does not complete."""
+    vm = load("verify_for_mutate", work / "tools" / "verify.py")
+    build = vm.load_module("build_for_mutate", work / "patches" / "build.py")
+    r = vm.Report()
+    out = io.StringIO()
+    with tempfile.TemporaryDirectory(prefix="step8-", dir=work) as td, contextlib.redirect_stdout(out):
+        build.OBJ_DIR = td
+        # the compiler's own stderr (build.py does not capture it; -Wall -Wextra) goes to a file, read back
+        # into the note when the build fails, so a sweep's log keeps one line per mutant
+        log = pathlib.Path(td) / "clang.stderr"
+        saved = os.dup(2)
+        try:
+            with open(log, "w") as f:
+                os.dup2(f.fileno(), 2)
+            build.compile_text(str(work / "patches" / "patches_main.c"))
+        except (subprocess.CalledProcessError, getattr(build, "BuildError", RuntimeError)) as e:
+            os.dup2(saved, 2)
+            return None, f"the ARM build failed: {e}: " + log.read_text().strip()[-300:]
+        finally:
+            os.dup2(saved, 2)
+            os.close(saved)
+        dis = subprocess.run([vm.objdump_tool(), "-d", "--no-show-raw-insn", str(pathlib.Path(td) / "patches_main.o")],
+                             capture_output=True, text=True)
+        if dis.returncode != 0:
+            return None, "llvm-objdump failed: " + dis.stderr.strip()[-200:]
+        busy = vm.probe_field(pathlib.Path(td), build, vm.BUSY_FIELD, r)
+        vm.masked_check({"dis": dis.stdout, "base": 0, "busy": busy}, r)
+    if r.fails:
+        return True, "step 8 FAILS: " + "; ".join(f[:110] for f in r.fails)
+    return False, ""
 
 
 def verdict(hit):
@@ -107,19 +533,50 @@ def verdict(hit):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--file", action="append", choices=SOURCES, help="only this source (repeatable)")
-    ap.add_argument("--limit", type=int, default=0, help="stop after N sites")
-    ap.add_argument("--list", action="store_true", help="enumerate the sites and exit")
+    ap.add_argument("--only", action="append", choices=("guard", "check", "extra"),
+                    help="only this kind of mutant (repeatable; default all three)")
+    ap.add_argument("--id", action="append", help="only this EXTRA entry (repeatable; implies --only extra)")
+    ap.add_argument("--limit", type=int, default=0, help="stop after N sites (one-line sites and EXTRA entries)")
+    ap.add_argument("--list", action="store_true", help="enumerate the sites and the EXTRA entries and exit")
     ap.add_argument("--budget", type=int, default=300,
                     help="seconds a single gate may take before the mutant is reported as hung (default 300)")
+    ap.add_argument("--tmp", help="the directory the temporary copy is made under (default: the system's)")
+    ap.add_argument("--json", help="write every verdict to this file")
     a = ap.parse_args()
-    found = sites(a.file or SOURCES)
-    if a.limit: found = found[:a.limit]
-    calls = sum(1 for _, _, text in found if CALL.search(GUARD.match(text).group("cond")))
+    kinds = tuple(a.only or (("extra",) if a.id else ("guard", "check", "extra")))
+    files = a.file or SOURCES
+    found = sites(files, kinds)
+    extra = [x for x in EXTRA if "extra" in kinds and x["file"] in files and (not a.id or x["id"] in a.id)]
+    if a.id:
+        unknown = sorted(set(a.id) - {x["id"] for x in EXTRA})
+        if unknown: raise SystemExit(f"mutate.py: no EXTRA entry {', '.join(unknown)}")
+    if len({x["id"] for x in EXTRA}) != len(EXTRA): raise SystemExit("mutate.py: two EXTRA entries share an id")
+    if a.limit:
+        found = found[:a.limit]
+        extra = extra[:max(0, a.limit - len(found))]
+    pristine_all = {n: (ROOT / "patches" / n).read_text() for n in SOURCES}
+    bad = []
+    for x in extra:                                        # every entry must apply to the pristine source
+        try:
+            apply_edits(pristine_all[x["file"]], x)
+        except ValueError as e:
+            bad.append(str(e))
+    if bad:
+        print("EXTRA entries that do not match the sources (fix the entry; nothing was run):")
+        for b in bad: print(f"  {b}")
+        return 2
+    has_call = lambda kind, text: bool(CALL.search(pattern(kind).match(text).group("cond")))
+    calls = sum(1 for k, _, _, t in found if has_call(k, t))
     if a.list:
-        for name, i, text in found:
-            mark = "call" if CALL.search(GUARD.match(text).group("cond")) else "    "
-            print(f"{name}:{i + 1}  {mark}  {text[:104]}")
-        print(f"\n{len(found)} guard(s), {calls} with a call in the condition (run with both operators)")
+        for kind, name, i, text in found:
+            mark = "call" if has_call(kind, text) else "    "
+            print(f"{kind:5s} {name}:{i + 1}  {mark}  {text[:100]}")
+        for x in extra:
+            print(f"extra {x['file']}  {x['id']}{'  [+ step 8]' if x['arm'] else ''}\n"
+                  f"        removes: {x['removes']}\n        catch:   {x['catch']}")
+        print(f"\n{sum(1 for s in found if s[0] == 'guard')} guard(s), {sum(1 for s in found if s[0] == 'check')} "
+              f"check(s), {calls} with a call in the condition (run with both operators); {len(extra)} EXTRA entr"
+              f"{'y' if len(extra) == 1 else 'ies'}, every one applying to the sources")
         return 0
 
     # SIGTERM and SIGHUP become an exception, so the running gate's process group is ended and the
@@ -130,19 +587,42 @@ def main():
     if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
         signal.signal(signal.SIGHUP, stop)
 
-    caught, missed, broken, hung = [], [], [], []
-    kept = {"caught": [], "NOT CAUGHT": [], "BUILD?": [], "HUNG": []}   # the call-kept operator's verdicts
-    with tempfile.TemporaryDirectory(prefix="cfw-mutate-") as td:
+    sys.path.insert(0, str(ROOT / "host"))
+    import run_vectors                                      # only to print the vector directory the gates read
+    print(f"vectors: {run_vectors.DEFAULT_DIR}  (DAMAGE_VECTORS={os.environ.get('DAMAGE_VECTORS', '')!r})", flush=True)
+    results = []                                            # one row per mutant run
+    with tempfile.TemporaryDirectory(prefix="cfw-mutate-", dir=a.tmp) as td:
         work = pathlib.Path(td) / "repo"
         for sub in ("patches", "host", "tools"):
-            shutil.copytree(ROOT / sub, work / sub)
+            shutil.copytree(ROOT / sub, work / sub, ignore=shutil.ignore_patterns("__pycache__"))
         # the base image and the vectors are read from the real tree by absolute path
         for f in ROOT.glob("*.bin"):
             (work / f.name).symlink_to(f.resolve())
         pristine = {n: (work / "patches" / n).read_text() for n in SOURCES}
-        for k, (name, i, text) in enumerate(found, 1):
+
+        # the base: every gate this run uses passes on the unmutated copy
+        hit, note = run_gates(work, a.budget)
+        print(f"base (unmutated copy): {'every host gate passes' if hit is False else verdict(hit) + ' ' + note}", flush=True)
+        if hit is not False:
+            print("the unmutated copy does not pass the host gates: a sweep over it would measure nothing; stopped")
+            return 2
+        if any(x["arm"] for x in extra):
+            mh, mnote = run_masked(work)
+            print(f"base (unmutated copy): verify.py step 8 {'passes' if mh is False else verdict(mh) + ' ' + mnote}", flush=True)
+            if mh is not False:
+                print("step 8 does not pass on the unmutated copy: stopped")
+                return 2
+
+        def record(kind, ident, name, line, form, hit, note, extra_row=None):
+            row = {"kind": kind, "id": ident, "file": name, "line": line, "form": form, "verdict": verdict(hit), "note": note}
+            if extra_row: row.update(extra_row)
+            results.append(row)
+            return row
+
+        total = len(found) + len(extra)
+        for k, (kind, name, i, text) in enumerate(found, 1):
             lines = pristine[name].splitlines(keepends=True)
-            cond = GUARD.match(lines[i].rstrip("\n")).group("cond")
+            cond = pattern(kind).match(lines[i].rstrip("\n")).group("cond")
             forms = [("0", "")] + ([(f"({cond}) && 0", "call kept")] if CALL.search(cond) else [])
             for replacement, label in forms:
                 src = list(lines)
@@ -153,38 +633,69 @@ def main():
                 finally:
                     (work / "patches" / name).write_text(pristine[name])   # always restore
                 mark = verdict(hit)
+                record(kind, f"{name}:{i + 1}", name, i + 1, label or "zero", hit, note, {"text": text})
                 if not label:
-                    print(f"  [{k:3d}/{len(found)}] {mark:10s} {name}:{i + 1}  {text[:80]}"
+                    print(f"  [{k:3d}/{total}] {mark:10s} {kind:5s} {name}:{i + 1}  {text[:80]}"
                           + (f"   ({note})" if note else ""), flush=True)
-                    bucket = hung if hit == "hung" else broken if hit is None else caught if hit else missed
-                    bucket.append((name, i + 1, text))
                 else:
                     print(f"  {'':9s} {label}: {mark}" + (f"   ({note})" if note else ""), flush=True)
-                    kept[mark].append((name, i + 1, text))
 
-    print(f"\n{len(caught)} guard(s) caught, {len(missed)} NOT caught"
-          + (f", {len(broken)} did not build" if broken else "")
-          + (f", {len(hung)} left the harness not returning" if hung else ""))
-    for label, rows in (("the harness did not return without these", hung),
-                        ("these did not build", broken)):
+        for k, x in enumerate(extra, len(found) + 1):
+            name = x["file"]
+            try:
+                (work / "patches" / name).write_text(apply_edits(pristine[name], x))
+                hit, note = run_gates(work, a.budget)
+                mh, mnote = run_masked(work) if x["arm"] else (None, "")
+            finally:
+                (work / "patches" / name).write_text(pristine[name])       # always restore
+            # an entry marked `arm` is caught when either the host gates or step 8 react; both verdicts are kept
+            both = True if (hit is True or mh is True) else hit
+            row = record("extra", x["id"], name, 0, "extra", both, note,
+                         {"removes": x["removes"], "catch": x["catch"], "host": verdict(hit)})
+            print(f"  [{k:3d}/{total}] {verdict(both):10s} extra {name}  {x['id']}"
+                  + (f"   (host gates: {verdict(hit)})" if x["arm"] else "") + (f"   ({note})" if note else ""), flush=True)
+            if x["arm"]:
+                row["step8"] = verdict(mh)
+                row["step8_note"] = mnote
+                print(f"  {'':9s} verify.py step 8: {verdict(mh)}" + (f"   ({mnote})" if mnote else ""), flush=True)
+
+    # ---- the summary --------------------------------------------------------------------------------
+    print("\nby source file (every mutant run; `zero` = the condition replaced by 0, `kept` = the call kept):")
+    print(f"  {'file':18s} {'kind':6s} {'form':6s} {'run':>4s} {'caught':>7s} {'NOT':>5s} {'hung':>5s} {'build?':>7s}")
+    for name in SOURCES:
+        for kind in ("guard", "check", "extra"):
+            for form in ("zero", "call kept", "extra"):
+                rows = [r for r in results if r["file"] == name and r["kind"] == kind and r["form"] == form]
+                if not rows: continue
+                n = lambda v: sum(1 for r in rows if r["verdict"] == v)
+                print(f"  {name:18s} {kind:6s} {form[:6]:6s} {len(rows):4d} {n('caught'):7d} {n('NOT CAUGHT'):5d} "
+                      f"{n('HUNG'):5d} {n('BUILD?'):7d}")
+    n = lambda v, rows: sum(1 for r in rows if r["verdict"] == v)
+    primary = [r for r in results if r["form"] in ("zero", "extra")]
+    kept = [r for r in results if r["form"] == "call kept"]
+    print(f"\n{len(primary)} site(s) and entries: {n('caught', primary)} caught, {n('NOT CAUGHT', primary)} NOT caught"
+          + (f", {n('BUILD?', primary)} did not build" if n('BUILD?', primary) else "")
+          + (f", {n('HUNG', primary)} left the harness not returning" if n('HUNG', primary) else ""))
+    if kept:
+        print(f"with the call kept (`if ((COND) && 0)`, {len(kept)} site(s) whose condition makes a call): "
+              f"{n('caught', kept)} caught, {n('NOT CAUGHT', kept)} NOT caught"
+              + (f", {n('BUILD?', kept)} did not build" if n('BUILD?', kept) else "")
+              + (f", {n('HUNG', kept)} left the harness not returning" if n('HUNG', kept) else ""))
+    arm = [r for r in results if "step8" in r]
+    if arm:
+        print(f"verify.py step 8 on the {len(arm)} entr{'y' if len(arm) == 1 else 'ies'} marked for it: "
+              + ", ".join(f"{r['id']} {r['step8']}" for r in arm))
+    for v, label in (("HUNG", "the harness did not return without these"), ("BUILD?", "these did not build"),
+                     ("NOT CAUGHT", "no gate reacts to these")):
+        rows = [r for r in results if r["verdict"] == v]
         if rows:
             print(f"\n{label}:")
-            for name, line, text in rows: print(f"  {name}:{line}  {text[:100]}")
-    if missed:
-        print("\nno gate reacts to these:")
-        for name, line, text in missed: print(f"  {name}:{line}  {text[:100]}")
-    ran_kept = sum(len(rows) for rows in kept.values())
-    if ran_kept:
-        print(f"\nwith the call kept (`if ((COND) && 0)`, {ran_kept} site(s) whose condition makes a call): "
-              f"{len(kept['caught'])} caught, {len(kept['NOT CAUGHT'])} NOT caught"
-              + (f", {len(kept['BUILD?'])} did not build" if kept["BUILD?"] else "")
-              + (f", {len(kept['HUNG'])} left the harness not returning" if kept["HUNG"] else ""))
-        for mark, label in (("NOT CAUGHT", "with the call kept, no gate reacts to these"),
-                            ("HUNG", "with the call kept, the harness did not return"),
-                            ("BUILD?", "with the call kept, these did not build")):
-            if kept[mark]:
-                print(f"\n{label}:")
-                for name, line, text in kept[mark]: print(f"  {name}:{line}  {text[:100]}")
+            for r in rows:
+                what = r.get("text", r.get("removes", ""))
+                print(f"  {r['id']}" + (f" ({r['form']})" if r["form"] == "call kept" else "") + f"  {what[:100]}")
+    if a.json:
+        pathlib.Path(a.json).write_text(json.dumps(results, indent=1) + "\n")
+        print(f"\nevery verdict: {a.json}")
     return 0
 
 
