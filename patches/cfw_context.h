@@ -405,8 +405,9 @@ static void damage_motion_send_ui(customCfwContext *ctx);    /* the ui_task's no
 #define DMG_PATH_DIRECT   0u     /* a phone frame was just copied into the framebuffer */
 #define DMG_PATH_PRESERVE 1u     /* the framebuffer still holds the last Damage frame (an engine refresh, a stock repaint) */
 #define DMG_PATH_STOCK    2u     /* stock content goes to the panel: no step can be drawn */
-#define DMG_PRESENT_DREW  1u     /* the present drew a step (or, on the direct path, lost the word with one due): its
-                                  * refresh goes whole (a mode-24 hint is ignored) */
+#define DMG_PRESENT_DREW  1u     /* the present drew a step (or, on the direct path, lost the word with one due, or
+                                  * turned the drawing instances done on a lapsed lease): its refresh goes whole
+                                  * (a mode-24 hint is ignored) */
 #define DMG_PRESENT_LAST  2u     /* it drew an instance's last step: the next present goes whole (C1-decisions A.12) */
 static uint32_t damage_engine_present(customCfwContext *ctx, uint32_t path);
 static void damage_engine_send_owed(customCfwContext *ctx, uint32_t owed);

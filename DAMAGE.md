@@ -27,7 +27,8 @@ commit.
 - `tools/verify.py`: the offline check before any flashing conversation — stock hash, the pinned
   output, reproducibility with the local clang, openCFW's Thumb-bit audit, the flasher's own size
   guard, and the list of every changed site with its run address and containing function (since C1:
-  compared with the installed build's, the display task's stack and the masked section — below).
+  compared with the installed build's, the display task's and the engine thread's stacks and the masked
+  section — below).
 - `host/`: the patch sources compiled for 32-bit x86 with the firmware's addresses mapped, the
   conformance-vector runner, the self-test runner and the contract tests (`host/README.md`). The
   two ARM-assembly entry shims sit under `#ifndef CFW_HOST`; the glasses build is byte-identical
@@ -182,6 +183,22 @@ commit.
   to the committed block; the hook's frame against the 270 B its in-frame stock copy leaves, the worst path
   against 0x800, the stock path a tail call); 8 prints the disassembly of every function holding `msr
   basepri` and fails on a call, a return or a branch out between the raise and its restore.
+- **Build C1, the fix round after the vector meeting (FX1, 2026-11-15), not flashed — on `c1`:** the
+  lead's rulings on the meeting (C1-R1). An accepted CLOSE presents (alone its own present, in a batch the
+  batch's), and a CLOSE that ends an open instance marks the panel stale, so the lens shows END, not a
+  mid-motion step. An unknown mode-26 sub is 3 bytes (else refused 1), then refused 12, its notify body
+  with no slot. RETARGET's shape ([WAIT], [one move] or [WAIT, one move]; it never allowed a trailing
+  WAIT) is checked right after reason 16 from the instance's own program, before the new walk. The copy
+  hook's direct path draws only under a live lease: after a lapse nothing has noticed, a v1 frame's present
+  turns the drawing instances done with no notify and goes whole. `tools/verify.py` step 7 gains two
+  checks: Damage's own callee chain under the hook within the stock copy's 1,512 B (§5.2's estimate; the
+  spec's 1 KiB plant now fails it), and the engine thread's own stack — its Damage frames, the stock code
+  it calls at a constant address walked statically in the stock image (bl followed, the sp tracked;
+  register calls, calls outside the app and recursion listed), the exception frames — against its 2,048 B
+  less the top's 8-B round-down. `test_damage_ext.py` gains the rulings' pins and the C's readings the
+  rulings kept (a leading WAIT after a RETARGET, ease on every segment, the container's list first, the
+  overshoot clamp). Pin **`a5dea0e8…`**. Against the frozen vectors exactly the steps item 1 reaches differ
+  (`v3-close` 3–6, `v3-retarget` 10–19); items 8, 9 and the lease reach none, and wait for new inputs.
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).

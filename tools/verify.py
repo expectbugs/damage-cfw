@@ -25,7 +25,14 @@ patch list turns it into the custom image. This script proves, on this machine:
      the copy hook's frame, its static callees' deepest chains (bl and branches to other
      functions; calls through a register are listed, not followed), the hook's stock path
      a tail call `bx r0` to 0x0046CA15 with its frame released, and the task's worst path
-     56 + hook + max(stock copy chain, deepest callee) + exception frames against 0x800
+     56 + hook + max(stock copy chain, deepest callee) + exception frames against 0x800;
+     Damage's own callee chain under the hook within the stock copy's chain (§5.2's
+     estimate, so the engine path never sets a new worst; C1-R1 item 5); and the engine
+     thread's own stack (C1-R1 item 6): its Damage frames, the stock code it calls at a
+     constant address walked statically in the stock image as far as direct calls go
+     (bl followed, b followed as flow, the sp tracked; calls through a register, calls
+     outside the image and recursion listed, not followed) and the exception frames,
+     against its stack
   8. the masked section (Damage FIRMWARE.md §5.11 row 3; COMMON's bound): every
      function of that object holding `msr basepri` is disassembled (llvm-objdump) and
      printed; between each raise and its restore there must be a test and a write and no
@@ -38,7 +45,7 @@ patch list turns it into the custom image. This script proves, on this machine:
 Exit status is non-zero if any check fails. A pass does NOT authorise flashing:
 that takes Adam's in-the-moment go and the dry-run staircase (DAMAGE.md).
 """
-import hashlib, json, os, pathlib, re, subprocess, sys, tempfile, importlib.util
+import hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, importlib.util
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PATCHES = ROOT / "patches"
@@ -50,6 +57,7 @@ DEFAULT_AUDIT = pathlib.Path.home() / "damagewm/reference/evenRealities-openCFW/
 DEFAULT_CORPUS = pathlib.Path.home() / "damagewm/reference/evenRealities-openCFW/g2/research/corpus/apollo-main/ghidra/decomp/functions.jsonl"
 DEFAULT_INSTALLED = "damage"            # the branch whose pin is the image installed on the glasses (DAMAGE.md)
 LLVM_OBJDUMP = ["llvm-objdump", "/usr/lib/llvm/22/bin/llvm-objdump"]
+LLVM_OBJCOPY = ["llvm-objcopy", "/usr/lib/llvm/22/bin/llvm-objcopy"]
 
 # Step 7's figures (Damage FIRMWARE.md §5.2's table, graded there):
 TASK_STACK = 0x800        # V: the display task FUN_00473C44's stack, attr 0x0075381C, created at 0x00473962
@@ -58,8 +66,15 @@ STOCK_COPY_CHAIN = 1512   # I: the stock copy FUN_0046CA14's deepest static chai
 EXC_FRAMES = 210          # I: exception and context frames
 STOCK_COPY = 0x0046CA15   # the stock copy's entry (Thumb bit set), the hook's tail call
 HOOK = "display_copy_hook"
+REFRESH_HOOK = "damage_refresh_hook"
 ENGINE_FN = "damage_engine_present"
 THREAD_FN = "damage_engine_thread"
+# The engine thread's stack (C1-R1 item 6): DMG_ENG_STACK in the source, less the top's round-down —
+# prvInitialiseNewTask FUN_00454938 takes the top as (stack + depth*4 - 4) & ~7 (0x00454954..0x0045495E,
+# V, read for C1 F2b), so with the stack started 8-aligned (damage_engine_start) its top sits 8 B below
+# its end
+THREAD_STACK_DEFINE = re.compile(r"^#define\s+DMG_ENG_STACK\s+(\d+)u", re.M)
+THREAD_TOP_ROUND = 8
 
 def sha(b): return hashlib.sha256(b).hexdigest()
 
@@ -232,7 +247,10 @@ def main(argv):
         except Exception as exc:              # report, never mask
             r.check("the sources compiled for steps 7 and 8", False, f"{type(exc).__name__}: {exc}")
         if built is not None:
-            print("== 7. the display task's stack ==")
+            # the stock main app's code, for step 7's walk of the stock code Damage calls: file offsets
+            # [the payload past its preamble, the payload's end), run address = offset + DELTA
+            built["stock"] = (stock, app_start + pc.APP_PREAMBLE, app_start + old_ps, pc.DELTA, pathlib.Path(td))
+            print("== 7. the display task's stack, and the engine thread's ==")
             stack_check(built, r)
             print("== 8. the masked section ==")
             masked_check(built, r)
@@ -318,6 +336,207 @@ def reg_constants(insns, i, reg):
             elif mn.startswith("movt") and hi is None: hi = int(o[1].lstrip("#"), 0)
     return (hi << 16 | lo) if lo is not None and hi is not None else None
 
+NOT_WRITES = ("str", "cmp", "cmn", "tst", "teq", "push", "stm", "vst", "b", "cbz", "cbnz", "it", "dmb", "dsb", "isb")
+
+def reg_constant_fn(insns, i, reg):
+    """The constant a movw/movt pair put in `reg` before instruction i, searching back to the function's
+    start in code order and stopping at any other write of `reg`; None when none is found (a register
+    loaded otherwise, or a constant the compiler kept from a path this order does not show)."""
+    lo = hi = None
+    for _, mn, ops in reversed(insns[:i]):
+        o = [x.strip() for x in ops.split(",")]
+        if not o or o[0] != reg: continue
+        if mn.startswith("movw"):
+            if lo is None: lo = int(o[1].lstrip("#"), 0)
+        elif mn.startswith("movt"):
+            if hi is None: hi = int(o[1].lstrip("#"), 0)
+        elif not mn.startswith(NOT_WRITES):
+            break
+        if lo is not None and hi is not None: return hi << 16 | lo
+    return None
+
+class StockCode:
+    """The stock main app's instructions, by run address, decoded on demand with llvm-objdump from an ELF
+    wrapper of the app's code in the temporary directory (the stock image itself is only read). An
+    instruction decoded at an address control flow reaches is decoded right whatever window it came from:
+    Thumb decoding is fixed by its start."""
+    def __init__(self, stock, lo, hi, delta, td):
+        self.base, self.size, self.insn, self.decodes = lo + delta, hi - lo, {}, 0
+        (td / "stockapp.bin").write_bytes(stock[lo:hi])
+        tool = next((t for t in (shutil.which(x) or (x if os.path.isabs(x) and os.access(x, os.X_OK) else None)
+                                 for x in LLVM_OBJCOPY) if t), None)
+        if tool is None: raise RuntimeError(f"llvm-objcopy not found (looked for {', '.join(LLVM_OBJCOPY)})")
+        subprocess.run([tool, "-I", "binary", "-O", "elf32-littlearm",
+                        "--rename-section=.data=.text,alloc,load,readonly,code,contents", "stockapp.bin", "stockapp.elf"],
+                       check=True, cwd=td, capture_output=True)
+        self.elf, self.raw = td / "stockapp.elf", stock[lo:hi]
+    def inside(self, a): return 0 <= a - self.base < self.size
+    def at(self, a):
+        if a not in self.insn:
+            if not self.inside(a): return None
+            off = a - self.base
+            self.decodes += 1
+            d = subprocess.run([objdump_tool(), "-d", "--no-show-raw-insn", "--triple=thumbv8.1m.main", "--mcpu=cortex-m55",
+                                f"--start-address={off}", f"--stop-address={min(off + 0x200, self.size)}", str(self.elf)],
+                               capture_output=True, text=True, check=True)
+            prev = None
+            for line in d.stdout.splitlines():
+                m = INSN.match(line)
+                if not m: continue
+                ad = int(m.group(1), 16) + self.base
+                ops = re.sub(r"0x([0-9a-f]+)\s*<_binary_\w+?(\+0x[0-9a-f]+)?>",
+                             lambda k: "0x%08x" % ((int(k.group(1), 16) + self.base) & 0xFFFFFFFF), m.group(3).split("@")[0].strip())
+                if prev is not None and prev[0] not in self.insn: self.insn[prev[0]] = (prev[1], prev[2], ad - prev[0])
+                prev = (ad, m.group(2), ops)
+        return self.insn.get(a)
+    def u8(self, a): return self.raw[a - self.base]
+    def u16(self, a): return self.raw[a - self.base] | self.raw[a - self.base + 1] << 8
+
+COND = "(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)"
+def reglist(ops):
+    """(count, holds pc) of a register list {…}, ranges counted."""
+    m = re.search(r"\{([^}]*)\}", ops)
+    n = 0
+    for x in (m.group(1).split(",") if m else []):
+        k = re.match(r"\s*[rsd](\d+)\s*-\s*[rsd](\d+)", x)
+        n += int(k.group(2)) - int(k.group(1)) + 1 if k else 1
+    return n, bool(m) and "pc" in m.group(1)
+def immediate(ops):
+    m = re.search(r"#(-?0x[0-9a-f]+|-?\d+)", ops)
+    return int(m.group(1), 0) if m else None
+
+class StockWalk:
+    """The deepest static chain of stock code from an entry, for an estimate (graded I, as §5.2's walk):
+    control flow followed from the entry (conditional branches both ways, a b as flow, so a tail call is
+    walked in its caller's frame), the sp depth tracked through push/pop, sub/add sp, vpush/vpop, writeback
+    stores and an r7 frame pointer; bl walked as a call at the depth it is made from; a call that does not
+    return ends its path; jump tables bounded by their cmp. Listed, not followed: calls through a register,
+    calls outside the app, and recursion (the back edge cut). Anything else the walk cannot bound raises."""
+    def __init__(self, code):
+        self.code, self.memo, self.onpath, self.listed = code, {}, set(), []
+    def fn(self, entry):
+        """(bytes, chain, returns) for the function at `entry`."""
+        if entry in self.memo: return self.memo[entry]
+        if entry in self.onpath:
+            self.listed.append(f"recursion into 0x{entry:08x} (cut)"); return (0, [], True)
+        self.onpath.add(entry)
+        best, returns, seen = (0, [f"0x{entry:08x} 0"]), False, {}
+        work = [(entry, 0, None)]
+        def note(d, chain=None):
+            nonlocal best
+            if d > best[0]: best = (d, chain if chain is not None else [f"0x{entry:08x} {d}"])
+        while work:
+            a, d, r7 = work.pop()
+            cmp_reg = None
+            while True:
+                if seen.get(a, -1) >= d: break
+                seen[a] = d
+                i = self.code.at(a)
+                if i is None: raise RuntimeError(f"0x{a:08x} (in the walk of 0x{entry:08x}) is not code the walk can decode")
+                mn, ops, size = i
+                base = re.sub(r"\.(w|n)$", "", mn)
+                o = ops.replace(" ", "")
+                cond = re.fullmatch(r"(b|pop|bx|ldr|ldm)" + COND, base)
+                nxt = a + size
+                if base == "cmp" and re.fullmatch(r"r\d+,#(0x[0-9a-f]+|\d+)", o): cmp_reg = (a, o.split(",")[0], immediate(ops))
+                if base == "push" or (base.startswith("stmdb") and o.startswith("sp!")):
+                    d += 4 * reglist(ops)[0]
+                elif base == "vpush":
+                    d += (8 if "{d" in o else 4) * reglist(ops)[0]
+                elif base in ("sub", "subw") and o.startswith("sp,"):
+                    k = immediate(ops)
+                    if k is None or re.match(r"sp,(sp,)?r(?!7,)", o):
+                        raise RuntimeError(f"0x{a:08x} {mn} {ops}: sp moved by a register (a frame not bounded at build)")
+                    if o.startswith("sp,r7,"):
+                        if r7 is None: raise RuntimeError(f"0x{a:08x} {mn} {ops}: sp from r7, r7 not known")
+                        d = r7 + k
+                    else: d += k
+                elif base in ("add", "addw") and o.startswith("sp,"):
+                    k = immediate(ops)
+                    if k is None: raise RuntimeError(f"0x{a:08x} {mn} {ops}: sp moved by a register")
+                    d -= k
+                elif base == "str" and re.search(r"\[sp,#-\d+\]!", o):
+                    d += -int(re.search(r"\[sp,#(-\d+)\]!", o).group(1))
+                elif base == "mov" and o == "r7,sp": r7 = d
+                elif base == "add" and o.startswith("r7,sp,"): r7 = d - immediate(ops)
+                elif base == "mov" and o == "sp,r7":
+                    if r7 is None: raise RuntimeError(f"0x{a:08x}: sp from r7, r7 not known")
+                    d = r7
+                elif base in ("pop", "vpop") or (base.startswith("ldm") and o.startswith("sp!")):
+                    n, haspc = reglist(ops)
+                    d -= (8 if base == "vpop" and "{d" in o else 4) * n
+                    if haspc: returns = True; break
+                elif base == "ldr" and re.search(r"\[sp\],#\d+", o):
+                    d -= immediate(ops.split("]")[1])
+                    if o.startswith("pc,"): returns = True; break
+                elif base == "bx":
+                    if o.startswith("lr"): returns = True; break
+                    self.listed.append(f"0x{a:08x} bx {ops} (a tail call through a register)"); returns = True; break
+                elif cond and cond.group(1) in ("pop", "bx", "ldr", "ldm"):
+                    pass                                     # inside an IT block: a conditional return, the path goes on
+                elif base == "bl":
+                    t = int(re.search(r"0x[0-9a-f]+", ops).group(0), 16)
+                    if not self.code.inside(t):
+                        self.listed.append(f"0x{a:08x} bl 0x{t:08x} (outside the app: not walked)")
+                    else:
+                        c = self.fn(t)
+                        note(d + c[0], [f"0x{entry:08x} {d}"] + c[1])
+                        if not c[2]: break                   # a call that does not return: nothing after it runs
+                elif base == "blx":
+                    self.listed.append(f"0x{a:08x} blx {ops} (through a register)")
+                elif base in ("b", "cbz", "cbnz") or (cond and cond.group(1) == "b"):
+                    t = int(re.search(r"0x[0-9a-f]+", ops).group(0), 16)
+                    if base == "b": note(d); a = t; continue
+                    work.append((t, d, r7))
+                elif base in ("tbb", "tbh"):
+                    reg = re.search(r"\[pc,(r\d+)", o)
+                    if not (reg and cmp_reg and cmp_reg[1] == reg.group(1) and a - cmp_reg[0] <= 8):
+                        raise RuntimeError(f"0x{a:08x} {mn} {ops}: a jump table whose bound the walk cannot read")
+                    for j in range(cmp_reg[2] + 1):
+                        e = self.code.u8(a + 4 + j) if base == "tbb" else self.code.u16(a + 4 + 2 * j)
+                        work.append((a + 4 + 2 * e, d, r7))
+                    break
+                elif o.startswith("pc,") and base not in ("cmp", "cmn", "tst", "teq"):
+                    raise RuntimeError(f"0x{a:08x} {mn} {ops}: writes pc")
+                note(d)
+                if d > 0x1000: raise RuntimeError(f"0x{entry:08x}: a path deeper than 4 KiB (a loop that pushes?)")
+                a = nxt
+        self.onpath.discard(entry)
+        self.memo[entry] = (best[0], best[1], returns)
+        return self.memo[entry]
+
+def damage_worst(root, calls, fr, dis, walk):
+    """The deepest stack under the Damage function `root`: along every static Damage chain from it, the
+    frames so far plus, at each call through a register to a constant stock address, that stock code's
+    walked chain. (bytes, chain, listed) — listed: register calls with no constant, and what the stock walk
+    listed. Raises for a cycle or a frame the build does not bound."""
+    listed, memo, onpath = [], {}, set()
+    def go(f):
+        if f in memo: return memo[f]
+        if f in onpath: raise RuntimeError(f"a cycle in the static call graph through {f}: unbounded")
+        if f not in fr: raise RuntimeError(f"no -fstack-usage frame for {f}")
+        size, qual = fr[f]
+        if qual != "static": raise RuntimeError(f"{f}'s frame is {qual} ({size} B): not bounded at build")
+        onpath.add(f)
+        best = (size, [f"{f} {size}"])
+        insns = dis.get(f, [])
+        for i, (a, mn, ops) in enumerate(insns):
+            if mn.startswith("blx") or (mn.startswith("bx") and "lr" not in ops):
+                reg = ops.split()[0] if ops else "?"
+                k = reg_constant_fn(insns, i, reg)
+                if k is None or walk is None:
+                    listed.append(f"{f}: {mn} {reg}" + (f" = 0x{k:08x}" if k is not None else "") + " (not walked)"); continue
+                s = walk.fn(k & ~1)
+                if size + s[0] > best[0]: best = (size + s[0], [f"{f} {size}", f"stock 0x{k & ~1:08x} {s[0]}"] + s[1][1:])
+        for c in sorted(calls.get(f, ())):
+            d = go(c)
+            if size + d[0] > best[0]: best = (size + d[0], [f"{f} {size}"] + d[1])
+        onpath.discard(f)
+        memo[f] = best
+        return best
+    w = go(root)
+    return w[0], w[1], listed + (walk.listed if walk else [])
+
 def stack_check(b, r):
     fr = frames(b["su"])
     dis = parse_dis(b["dis"])
@@ -329,7 +548,7 @@ def stack_check(b, r):
             if t and t[1] != f: cs.add(t[1])             # a call, or a branch into another function (a tail call)
             elif mn.startswith("blx") or (mn.startswith("bx") and "lr" not in ops):
                 reg = ops.split()[0] if ops else "?"
-                k = reg_constants(insns, i, reg)
+                k = reg_constant_fn(insns, i, reg)
                 ind.append(f"{mn} {reg}" + (f" = 0x{k:08x}" if k is not None else ""))
         calls[f], indirect[f] = cs, ind
     memo, onpath = {}, set()
@@ -370,6 +589,13 @@ def stack_check(b, r):
         r.check(f"the display task's worst path {worst} B = {TASK_FRAME} + {hook} + max({STOCK_COPY_CHAIN} stock copy, "
                 f"{callee[0]} deepest callee; the engine path {eng[0]}) + {EXC_FRAMES} <= 0x{TASK_STACK:x}",
                 worst <= TASK_STACK, f"{worst - TASK_STACK} B over")
+        # C1-R1 item 5: the engine path never sets a new worst on the display task — Damage's own callee chain
+        # under the hook stays within the chain of the stock copy it stands beside (§5.2's figure, an
+        # estimate: a static walk of BL and tail branches, graded I there)
+        r.check(f"Damage's own callee chain under the copy hook, {callee[0]} B, stays within the stock copy's chain, "
+                f"{STOCK_COPY_CHAIN} B (an estimate: Damage FIRMWARE.md §5.2's static walk, graded I)",
+                callee[0] <= STOCK_COPY_CHAIN, f"{callee[0] - STOCK_COPY_CHAIN} B over: the engine path would set the "
+                "display task's worst")
         # the hook's stock path: a tail call — r0 = the stock copy, the frame released (pop restores lr,
         # not pc), then bx r0
         tails, inframe = 0, 0
@@ -385,13 +611,37 @@ def stack_check(b, r):
         r.check(f"the hook's stock path is a tail call: `pop {{…, lr}}; bx r0` to 0x{STOCK_COPY:08x} "
                 f"({tails} found), and its one in-frame copy is the fb == 0 path's ({inframe} found)",
                 tails >= 1 and inframe == 1)
-        thr = depth(THREAD_FN) if THREAD_FN in fr else None
-        if thr:
-            ti = walk_indirect(THREAD_FN, set())
-            r.note(f"the engine thread's own static Damage frames (its 2,048-B stack; not a check): {thr[0]} B = "
-                   + " -> ".join(thr[1]) + (" — through a register, not walked: " + "; ".join(ti) if ti else ""))
     except (RuntimeError, KeyError) as exc:
         r.check("the stack walk", False, f"{type(exc).__name__}: {exc}")
+    # C1-R1 item 6: the engine thread's own stack, a check. Its Damage frames (-fstack-usage), the stock code
+    # it calls at a constant address (the gate try, the queue put, the give, the flags wait) walked in the
+    # stock image, and the exception frames, against DMG_ENG_STACK less the top's round-down.
+    try:
+        m = THREAD_STACK_DEFINE.search((PATCHES / "damage_motion.c").read_text())
+        if not m: raise RuntimeError("DMG_ENG_STACK not found in patches/damage_motion.c")
+        room = int(m.group(1)) - THREAD_TOP_ROUND
+        stock, lo, hi, delta, td = b["stock"]
+        code = StockCode(stock, lo, hi, delta, td)          # one decode cache; a walk per root, so each lists all it skips
+        tw = damage_worst(THREAD_FN, calls, fr, dis, StockWalk(code))
+        total = tw[0] + EXC_FRAMES
+        r.note(f"the engine thread's deepest chain: {tw[0]} B = " + " -> ".join(tw[1]))
+        if tw[2]: r.note(f"not followed under the engine thread ({len(tw[2])}): " + "; ".join(tw[2]))
+        r.check(f"the engine thread's stack: {tw[0]} B (its Damage frames and the stock code it calls, walked) + "
+                f"{EXC_FRAMES} exception frames = {total} B <= {room} B ({m.group(1)} less the top's {THREAD_TOP_ROUND}-B "
+                f"round-down; an estimate, graded I as §5.2's)", total <= room, f"{total - room} B over")
+        # the class, as notes: the other Damage code on the display task with the stock code it calls walked
+        # the same way (not checks: C1-R1 item 5 bounds Damage's own chain under the hook, above)
+        sc = StockWalk(code).fn(STOCK_COPY - 1)
+        r.note(f"cross-check of the stock walk: the stock copy 0x{STOCK_COPY - 1:08x} walks to {sc[0]} B "
+               f"(§5.2's figure, used above: {STOCK_COPY_CHAIN})")
+        for root in (HOOK, REFRESH_HOOK):
+            if root not in fr: continue
+            dw = damage_worst(root, calls, fr, dis, StockWalk(code))
+            r.note(f"{root} with the stock code it calls at a constant address walked (not a check): {dw[0]} B = "
+                   + " -> ".join(dw[1]) + f"; {len(dw[2])} sites listed, not followed")
+        r.note(f"the stock walk decoded {len(code.insn):,} instructions in {code.decodes} windows")
+    except (RuntimeError, KeyError, subprocess.CalledProcessError, OSError) as exc:
+        r.check("the engine thread's stack walk", False, f"{type(exc).__name__}: {exc}")
 
 def masked_check(b, r):
     dis = parse_dis(b["dis"])

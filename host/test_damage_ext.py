@@ -317,11 +317,15 @@ def motion_checks(check, kf):
                    "".join("%x" % (15 - int(c, 16)) for c in px[0])])
 
     print("-- C1 F2a: CLOSE, and the closes a PLAY makes (§5.5, §5.6)")
-    lines = run(arm + ["tick 1500", play(0), "inst 0", "crc", "tick 1600", close(0), "inst 0", "crc", close(0), close(3)])
+    lines = run(arm + ["tick 1500", play(0), "inst 0", "crc", "tick 1600", close(0), "inst 0", "crc", close(0), close(3), "crc"])
     end_crc = insts(lines)[0][9]
-    check("CLOSE of a drawing instance empties the slot and sends outcome 1 with fields 1-11 (its END CRC, ordinal 0); it"
-          " does not present; a CLOSE of an empty slot sends nothing", (msends(lines), insts(lines)[1][0], presents(lines), rcs(lines)[-2:]),
-          ([motion(1, 1, 1600, slot=0, tag=0x1234, crc=end_crc, drawn=1)], 0, [presents(lines)[0]] * 2, [0, 0]))
+    p0 = presents(lines)[0]
+    # C1-R1 item 1 (the lead's ruling, 2026-11-15): an accepted CLOSE presents like every gated message; F2a's
+    # expectation here was "it does not present" ([p0, p0])
+    check("CLOSE of a drawing instance empties the slot and sends outcome 1 with fields 1-11 (its END CRC, ordinal 0); an"
+          " accepted CLOSE presents, alone its own present (C1-R1 item 1), a CLOSE of an empty slot too, and sends nothing",
+          (msends(lines), insts(lines)[1][0], presents(lines), rcs(lines)[-2:]),
+          ([motion(1, 1, 1600, slot=0, tag=0x1234, crc=end_crc, drawn=1)], 0, [p0, p0 + 1, p0 + 3], [0, 0]))
     P2 = prog(track([seg(FILL, 2, kind=9)], 2, (25, 12, 10, 4)))
     P3 = prog(track([seg(FILL, 2, kind=9)], 2, (200, 200, 10, 10)))
     lines = run(arm + [m19(64, P2), m19(96, P3), "tick 2000", play(0, tag=1), play(1, prog4=96, tag=2), "tick 2001",
@@ -600,6 +604,129 @@ def engine_checks(check, kf):
     check("30 the open (0-3) and drawing (4-7) slots and the thread (8) · 31 the last sequence · 32 the thread's puts · 33 the"
           " folds · 34 the last step µs, sent only once a step was drawn this boot (0 here: the host's cycle counter moves only"
           " in the panel transfer)", [a, b, c], [[0, 0, 0, 0, None], [0x111, 0, 1, 4, 0], [0x101, 1, 2, 4 + 1 + 1, 0]])
+
+# ---- C1 FX1: the lead's rulings on the meeting (C1-R1-decisions, 2026-11-15) — each from the ruling's text ----
+def fx1_checks(check, kf):
+    REC = bytes([8, 0, 4, 0, 0xFF, 0xFF, 0x2F])                       # an 8x4 record of level 15 at off4 4
+    P1 = prog(track([seg(FILL, 4, kind=5)], 2, (10, 10, 20, 8)),     # T 8: the FILL track's area at level 5, and
+              track([seg(DRAW, 8, src=4, xL=12, y=11, dxL=4, lvl0=15, lvl1=15)], NONE, (12, 11, 16, 6)))   # the record 12 -> 16
+    P3 = prog(track([seg(FILL, 2, kind=9)], 2, (200, 200, 10, 10)))  # T 2, apart from P1
+    arm = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(),
+           "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE).hex(), "msg " + kf, m19(4, REC), m19(16, P1), m19(96, P3)]
+    def row(x): return "5" * (x - 10) + "f" * 8 + "5" * (20 - (x - 10) - 8)   # P1's row y 11 over x 10..29
+    def val(lines, word): return [l.split()[1:] for l in lines if l.startswith(word + " ")]
+    def ppx(lines): return [x[0] for x in val(lines, "ppx")]
+    def pxs(lines): return [x[0] for x in val(lines, "px")]
+    def insts(lines): return [[int(v) for v in l.split()[2:]] for l in lines if l.startswith("inst ")]
+    def msends(lines): return [l for l in sends(lines) if l.split()[3][8:12] == "9207"]
+    def presents(lines): return [int(l.split()[4]) for l in lines if l.startswith("crc ")]
+    def paths(lines): return [dmg([l])["lastPath"] for l in lines if l.startswith("dmg ")]
+    def refs(lines): return [(dmg([l])["refMode"], dmg([l])["refReason"]) for l in lines if l.startswith("dmg ")]
+    hinted = "msg " + batch_hex(bytes([21]) + rect(0, 0, 8, 2) + bytes([3]), bytes([24, 0, 0, 1, 0]))
+    elsewhere9 = "msg " + (bytes([9]) + rect(300, 300, 8, 2) + rect(300, 310, 8, 2)).hex()   # v1 mode 9: no lease check
+
+    print("-- C1 FX1 item 1: an accepted CLOSE presents; a CLOSE that ends an open instance marks the panel stale")
+    lines = run(arm + ["tick 1000", play(0), "tick 1034", "wake", "ppx 10 11 20 1", "crc", "tick 1040", close(0), "ppx 10 11 20 1",
+                       "crc", "dmg"])
+    check("a CLOSE alone of an instance drawing step 2 presents: the panel shows the shadow's END (x 16), whole, not the"
+          " mid-motion step (x 13) the phone no longer expects", (ppx(lines), presents(lines)[1] - presents(lines)[0], paths(lines)),
+          ([row(13), row(16)], 1, [0]))
+    lines = run(arm + ["msg 0701", "msg " + kf, "tick 1000",
+                       "msg " + batch_hex(bytes([26, 2, 3]), bytes([21]) + rect(0, 0, 8, 2) + bytes([3]), bytes([24, 0, 0, 1, 0])), "dmg"])
+    check("a CLOSE of an empty slot ends nothing and marks nothing: the hinted batch it rides in keeps its hint (partial)",
+          paths(lines), [1])
+
+    print("-- C1 FX1 item 8: an unknown mode-26 sub — 3 bytes (else 1), then 12; no slot in its body")
+    lines = run(arm + ["tick 1100", "msg 1a03", "dmg", "msg 1a03ff", "dmg", "msg 1a05ff0000", "dmg", "msg 1aff00", "dmg"])
+    check("sub 3 in 2 bytes (1), sub 3 in 3 (12), sub 5 in 5 (1), sub 255 in 3 (12); each body outcome 2 with no slot",
+          (rcs(lines)[-4:], refs(lines), msends(lines)),
+          ([-1] * 4, [(26, 1), (26, 12), (26, 1), (26, 12)],
+           [motion(1, 2, 1100, reason=1), motion(2, 2, 1100, reason=12), motion(3, 2, 1100, reason=1), motion(4, 2, 1100, reason=12)]))
+
+    print("-- C1 FX1 item 9: RETARGET's shape right after 16, from the instance's validated program; [W], [X], [W, X] only")
+    sd = dict(src=4, xL=12, y=11, lvl0=15, lvl1=15)
+    two = prog(track([seg(DRAW, 4, **sd, pref0=pref(0)), seg(DRAW, 4, **sd)], 2, (10, 10, 20, 8)))
+    wonly = prog(track([seg(WAIT, 4)], 2, (200, 300, 10, 10)))
+    lines = run(arm + [m19(200, two), play(0, prog4=200, P=(4, 0, 0, 0)), "tick 1200", retarget(0, (999, 0, 0, 0)), "dmg", "inst 0",
+                       m19(300, wonly), play(1, prog4=300), retarget(1), "inst 1"])
+    check("a two-move program whose new P (src 999) would also fail the walk (5) is refused for its shape (12), the walk not"
+          " run; the instance as it was; a [WAIT] alone retargets (ordinal 1)",
+          (rcs(lines)[-5:], refs(lines), insts(lines)[0][:4], insts(lines)[1][:4]),
+          ([0, -1, 0, 0, 0], [(26, 12)], [1, 8, 1, 0], [1, 4, 1, 1]))
+    three = [prog(track([seg(WAIT, 2), seg(DRAW, 4, **sd), seg(WAIT, 2)], 2, (10, 10, 20, 8))),
+             prog(track([seg(WAIT, 2), seg(WAIT, 2), seg(DRAW, 4, **sd)], 2, (10, 10, 20, 8))),
+             prog(track([seg(WAIT, 2)], 2, (200, 300, 10, 10)), track([seg(DRAW, 4, **sd), seg(DRAW, 4, **sd)], 2, (10, 10, 20, 8)))]
+    got = [refs(run(arm + [m19(200, b), play(0, prog4=200), retarget(0), "dmg"]))[-1] for b in three]
+    check("three segments — [W, X, W] (a trailing WAIT), [W, W, X] — and a second track [X, X] behind a [W] are refused (12)",
+          got, [(26, 12)] * 3)
+
+    print("-- C1 FX1 item 20: the rows only one side stated")
+    P2 = prog(track([seg(FILL, 2, kind=9)], 2, (25, 12, 10, 4)))       # meets P1's area
+    P4 = prog(track([seg(FILL, 2, kind=9)], 2, (14, 14, 4, 2)))        # meets P1's, not P2's
+    lines = run(arm + [m19(64, P2), m19(300, P4), "tick 2000", play(3, prog4=64, tag=3), play(1, prog4=300, tag=1), "inst 1", "inst 3",
+                       "tick 2001", play(0, tag=9), "inst 1", "inst 3"])
+    i5 = insts(lines)
+    check("a PLAY's own closes run in one pass in slot order: slot 1, then slot 3 (sequence 1, 2), whatever order they opened in",
+          ([i[0] for i in i5[2:]], msends(lines)), ([0, 0], [motion(1, 1, 2001, slot=1, tag=1, drawn=1, crc=i5[0][9]),
+                                                         motion(2, 1, 2001, slot=3, tag=3, drawn=1, crc=i5[1][9])]))
+    PLV = prog(track([seg(REVEAL, 2, kind=3, src=9, xL=100, xR=104, y=100, dxL=4, dxR=6, dy=2)], 0, (96, 96, 24, 12), (100, 96, 24, 12)))
+    lv = [pxs(run([c.replace("lens R", "lens " + s) for c in arm] + [m19(400, PLV), play(0, prog4=400), "px 96 100 24 1",
+                                                                     "px 100 100 24 1"])) for s in "LR"]
+    check("a level source's width on a per-lens track is dxL (4) on both lenses, not dxR (6): LEFT at x 100, RIGHT at x 104",
+          [lv[0][0], lv[1][1]], ["0000" + "9999" + "0" * 16] * 2)
+    lines = run(arm + ["tick 1000", play(0), "tick 91001", elsewhere9, "inst 0", "dmg"])
+    check("the direct path draws only under a live lease: a v1 frame (mode 9, no lease check) after a lapse nothing has noticed"
+          " draws no step; the drawing instance turns done with no notify (d stays 1), as on the stock path (§5.6)",
+          (insts(lines)[0][:3], msends(lines)), ([2, 8, 1], []))
+    lines = run(arm + ["msg 0701", "msg " + kf, "tick 1000", play(0), "tick 90999", "hold 1", hinted, "tick 91001", "hold 0", "dmg",
+                       "inst 0"])
+    check("a hinted frame whose copy hook finds the lease lapsed turns the drawing instance done and goes whole: the copy put"
+          " END where the panel shows step d", (paths(lines), insts(lines)[0][:3]), ([0], [2, 8, 1]))
+    lines = run(arm + ["tick 1000", play(3, prog4=96, tag=3), play(0, tag=9), "tick 1034", "inst 0", "inst 3",
+                       "msg " + batch_hex(bytes([26, 2, 0]), bytes([21]) + rect(300, 300, 8, 2) + bytes([3])), "inst 3"])
+    i6 = insts(lines)
+    check("the order of sends within one message is the host's: the refresh hook's owed body (slot 3's last step, drawn by the"
+          " batch's present, sequence 2) before the ui_task's (the CLOSE's, sequence 1), sent at the end of image_worker",
+          (i6[2][:3], msends(lines)), ([2, 2, 2], [motion(2, 0, 1034, slot=3, tag=3, drawn=2, crc=i6[1][9]),
+                                                    motion(1, 1, 1034, slot=0, tag=9, drawn=1, crc=i6[0][9])]))
+
+    print("-- C1 FX1 items 2, 3, 4, 10: the C's readings, ruled as contract text, pinned here as well")
+    PR = prog(track([seg(FILL, 4, kind=5)], 2, (10, 10, 20, 8)),
+              track([seg(WAIT, 3), seg(DRAW, 8, src=4, xL=12, y=11, dxL=4, lvl0=15, lvl1=15, pref0=pref(5))], NONE, (12, 11, 16, 6)))
+    lines = run(arm + [m19(16, PR), "tick 1000", play(0, P=(4, 0, 0, 0)), "tick 1238", "wake", "inst 0", "ppx 10 11 20 1",
+                       retarget(0, (8, 0, 0, 0)), "ppx 10 11 20 1", "tick 1272", "wake", "ppx 10 11 20 1", "tick 1340", "wake",
+                       "ppx 10 11 20 1"])
+    check("item 2: after a RETARGET a leading WAIT runs again holding the state this lens last drew (x 15 at step 8), then the"
+          " track moves from it to the new final state (x 20: step 4 at x 16), not from the program's start (x 12)",
+          (insts(lines)[0][2], ppx(lines)), (8, [row(15), row(15), row(15), row(16)]))
+    tb = m19(0x100, table(1024, 4096))                                 # a valid table of n 2 at byte 1024
+    e3 = [refs(run(arm + [m19(0x100, table(1024, 2048, 4096)), m19(200, prog(track([seg(FILL, 2, kind=5, ease=2, table=0x100)], 2,
+                                                                                (10, 10, 20, 8)))), play(0, prog4=200), "dmg"])),
+          refs(run(arm + [m19(200, prog(track([seg(WAIT, 2, ease=2, table=0x3FFF)], 2, (10, 10, 20, 8)))), play(0, prog4=200), "dmg"])),
+          refs(run(arm + [m19(200, prog(track([seg(WAIT, 2, ease=3)], 2, (10, 10, 20, 8)))), play(0, prog4=200), "dmg"]))]
+    lines = run(arm + [tb, m19(200, prog(track([seg(WAIT, 2, ease=2, table=0x100)], 2, (10, 10, 20, 8)))), play(0, prog4=200), "inst 0"])
+    check("item 3: ease is checked on every segment and ease 2 names a table whatever the verb: a FILL's table of n 3 for 2"
+          " steps (5), a WAIT's table past the cache (5), a WAIT's ease 3 (5); a WAIT's valid table is in the first range"
+          " [800, 1030)", ([r[-1] for r in e3], insts(lines)[0][5:7]), ([(26, 5)] * 3, [800, 1030]))
+    z = zlib.compress(bytes(4))
+    lines = run(arm + ["msg " + batch_hex(bytes([25, 0x78])), "dmg", "msg " + batch_hex(bytes([26, 0])), "dmg", "msg 1000",
+                       "msg " + (bytes([16, 1, 25, 0x78])).hex(), "dmg", "msg " + (bytes([16, 1, 26, 0])).hex(), "dmg",
+                       "msg " + (bytes([16, 1, 26])).hex(), "dmg"])
+    check("item 4: inside a batch or a step the container's list decides first whatever the length: a 2-byte mode 25 in a batch"
+          " (8, the batch's byte); a 2-byte mode 26 in a batch is the batch's to carry (its own length, 1); in a step a 2-byte"
+          " mode 25, a 2-byte and a 1-byte mode 26 (8, the message's byte)", refs(lines), [(8, 8), (26, 1), (25, 8), (26, 8), (26, 8)])
+    # a 2x overshoot table (E[1] 8192): the program's own levels stay in 0..15 (12 passes), the restart path's do not
+    PO = prog(track([seg(DRAW, 2, src=4, xL=12, y=11, lvl0=15, lvl1=0, ease=2, table=0x100, pref0=pref(10))], 7, (10, 10, 20, 8)))
+    lines = run(arm + [m19(0x100, table(8192, 4096)), m19(200, PO), "tick 1000", play(0, prog4=200, P=(10, 0, 0, 0)),
+                       retarget(0, (12, 0, 0, 0)), "ppx 10 11 20 1", "inst 0"])
+    up = (rcs(lines)[-1], ppx(lines), insts(lines)[0][:4])
+    PS2 = prog(track([seg(DRAW, 2, kind=2, xL=10, y=10, lvl0=0, lvl1=0, ease=2, table=0x100, pref0=pref(10))], 7, (10, 10, 20, 8)))
+    lines = run(arm + [m19(0x100, table(8192, 4096)), m19(200, PS2), "msg " + (bytes([21]) + rect(10, 10, 20, 8) + bytes([8])).hex(),
+                       "tick 1000", play(0, prog4=200, cap4=0x200, P=(5, 0, 0, 0)), retarget(0, (2, 0, 0, 0)), "ppx 10 11 20 1"])
+    check("item 10: a RETARGET whose overshoot takes a level out of 0..15 on its restart path is clamped, not wrapped: from"
+          " level 5 toward 12 the 2x table gives 19, drawn at 15 (19's low four bits draw the record at 3); from level 10 toward"
+          " 2 it gives -6, drawn at 0 (a capture of level 8 drawn through -6's bits, inverse at 10, reads 4)",
+          (up, rcs(lines)[-1], ppx(lines)), ((0, ["77" + "f" * 8 + "7" * 10], [1, 2, 1, 1]), 0, ["0" * 20]))
 
 def main():
     run_vectors.build()
@@ -1133,6 +1260,7 @@ def main():
 
     motion_checks(check, kf)
     engine_checks(check, kf)
+    fx1_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

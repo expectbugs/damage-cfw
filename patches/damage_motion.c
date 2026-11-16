@@ -565,20 +565,19 @@ static void damage_motion_source_size(customCfwContext *ctx, const damage_track 
 
 /* Every step's values in range after substitution (12; A.9): steps 1..255, a FILL's level and a level
  * source's 0..15 with its width and height > 0, a DRAW's eased level 0..15 and a REVEAL's eased extent
- * 0..F at every j = 0..n, h0 = h1 = 0, T <= 255. A RETARGET's program: at most one non-WAIT segment after
- * an optional leading WAIT per track. Sets T. */
-static int damage_motion_values(customCfwContext *ctx, damage_instance *in, int retarget) {
+ * 0..F at every j = 0..n, h0 = h1 = 0, T <= 255. (A RETARGET's shape is checked earlier, right after 16:
+ * damage_motion_shape.) Sets T. */
+static int damage_motion_values(customCfwContext *ctx, damage_instance *in) {
     const uint8_t *rec = damage_motion_prog(ctx, in);
     uint32_t T = 0;
     for (uint32_t t = 0; t < in->tracks; t++) {
         const damage_track *tr = &in->track[t];
-        uint32_t total = 0, moving = 0;
+        uint32_t total = 0;
         for (uint32_t s = 0; s < tr->segs; s++) {
             damage_seg g;
             damage_motion_seg(rec + tr->seg_off + s * DMG_SEG_BYTES, in->param, tr->perlens, &g);
             if (g.steps == 0u || g.h0 != 0u || g.h1 != 0u) return 0;
             total += g.steps;
-            if (retarget && (g.verb != DMG_VERB_WAIT ? moving++ != 0u : (s != 0u))) return 0;
             if (g.verb == DMG_VERB_FILL && g.kind > 15u) return 0;
             if (g.verb == DMG_VERB_DRAW)
                 for (uint32_t j = 0; j <= g.steps; j++) {
@@ -873,12 +872,14 @@ typedef struct {
     damage_instance cand;     /* PLAY: the instance to open; RETARGET: the slot's, walked with its new P */
 } damage_motion_msg;
 
+/* A CLOSE, and an unknown sub (3..255), are 3 bytes, as §4 holds mode 23's other subs ("3 for any other
+ * sub (1)"); an unknown sub of the right length is then refused for its value (12), with no slot in its
+ * notify body (C1-R1 item 8). */
 static uint32_t damage_motion_need(const uint8_t *src, uint32_t srclen) {
     if (srclen < 2u) return 2u;
     if (src[1] == DMG_MOTION_PLAY) return DMG_MOTION_PLAY_LEN;
     if (src[1] == DMG_MOTION_RETARGET) return DMG_MOTION_RETARGET_LEN;
-    if (src[1] == DMG_MOTION_CLOSE) return DMG_MOTION_CLOSE_LEN;
-    return srclen;                                       /* an unknown sub: refused for its value below (12) */
+    return DMG_MOTION_CLOSE_LEN;
 }
 
 /* Before the word: no shadow (4, A.6) -> length (1) -> a self-test step (8) -> the lease (3). A step's
@@ -913,8 +914,27 @@ static void damage_motion_prepare(customCfwContext *ctx, const uint8_t *src, dam
     }
 }
 
+/* RETARGET's shape (C1-R1 item 9): every track of the instance's own program is [WAIT], [one non-WAIT] or
+ * [WAIT, one non-WAIT] — no trailing WAIT, no second move. Read from the program the instance was opened
+ * (or last retargeted) with, which its walk validated then and which no cache write has met since (one
+ * that met it closed the instance: 16); a verb is never substituted, so the answer is the same for any P
+ * and needs no new walk. With no cache an instance cannot be open (every release point that takes the
+ * cache ends them all); the walk would refuse it (5). */
+static int damage_motion_shape(customCfwContext *ctx, const damage_instance *in) {
+    if (ctx->texture_cache == 0) return 1;
+    const uint8_t *rec = damage_motion_prog(ctx, in);
+    for (uint32_t t = 0; t < in->tracks; t++) {
+        const damage_track *tr = &in->track[t];
+        const uint8_t *sp = rec + tr->seg_off;
+        if (tr->segs > 2u) return 0;
+        if (tr->segs == 2u && (sp[0] != DMG_VERB_WAIT || sp[DMG_SEG_BYTES] == DMG_VERB_WAIT)) return 0;
+    }
+    return 1;
+}
+
 /* Under the word: DRAW2 (9) -> ENGINE (15) -> slot, period (12; an unknown sub too; no range on P0..P3,
- * A.10) -> RETARGET of an empty slot (16) -> the record walk (5) -> areas (2) -> `none` backdrops (2) ->
+ * A.10) -> RETARGET of an empty slot (16) -> RETARGET's shape, from the instance's program (12, C1-R1
+ * item 9) -> the record walk (5) -> areas (2) -> `none` backdrops (2) ->
  * the values after substitution (12) -> a PLAY's capture range (5) / a RETARGET's new first range
  * against the capture range (5) -> the thread and its flags at first use (11). Only then is anything
  * closed, captured or written. */
@@ -928,11 +948,12 @@ static int damage_motion_check(customCfwContext *ctx, const uint8_t *src, damage
     if (m->slot >= DMG_ENG_SLOTS) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (m->sub == DMG_MOTION_PLAY && (src[3] < DMG_PERIOD_MIN || src[3] > DMG_PERIOD_MAX)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (m->sub == DMG_MOTION_RETARGET && ctx->eng_inst[m->slot].state == DMG_INST_EMPTY) { damage_refuse(src, DMG_REF_NO_INSTANCE); return -1; }
+    if (m->sub == DMG_MOTION_RETARGET && !damage_motion_shape(ctx, &ctx->eng_inst[m->slot])) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     damage_motion_prepare(ctx, src, m);
     if (!damage_motion_walk(ctx, &m->cand)) { damage_refuse(src, DMG_REF_RECORD); return -1; }
     if (!damage_motion_areas(&m->cand)) { damage_refuse(src, DMG_REF_BOUNDS); return -1; }
     if (!damage_motion_backdrops(&m->cand)) { damage_refuse(src, DMG_REF_BOUNDS); return -1; }
-    if (!damage_motion_values(ctx, &m->cand, m->sub == DMG_MOTION_RETARGET)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
+    if (!damage_motion_values(ctx, &m->cand)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (m->sub == DMG_MOTION_PLAY && !damage_motion_captures(ctx, &m->cand)) { damage_refuse(src, DMG_REF_RECORD); return -1; }
     if (m->sub == DMG_MOTION_RETARGET && damage_ranges_meet(m->cand.first_lo, m->cand.first_hi, m->cand.cap_lo, m->cand.cap_hi)) { damage_refuse(src, DMG_REF_RECORD); return -1; }
     if (!damage_engine_start(ctx)) { damage_refuse(src, DMG_REF_NO_MEMORY); return -1; }
@@ -985,10 +1006,13 @@ static void damage_motion_apply(customCfwContext *ctx, uint8_t *shadow, damage_m
 }
 
 /* Mode 26 (§5.5), from image_dispatch: `present` 1 at the top level, 0 inside a batch (the batch then
- * presents). A PLAY or RETARGET presents its END (step 1 is drawn by that present's copy hook, F2b);
- * a CLOSE does not present — the next present shows the shadow, whole. Every refusal records its
- * reason and captures an outcome-2 notify; every exit after the claim lets the word down, and the word
- * goes down before any present is queued. The notifies go at the end of image_worker. */
+ * presents). A PLAY or RETARGET presents its END (step 1 is drawn by that present's copy hook, F2b).
+ * An accepted CLOSE presents like every gated message — alone its own present, in a batch the batch's —
+ * and a CLOSE that ended an open instance has set the stale mark (damage_motion_close), so that present
+ * goes whole: the lens shows the shadow's END, never a mid-motion step the phone no longer expects
+ * (C1-R1 item 1). Every refusal records its reason and captures an outcome-2 notify; every exit after
+ * the claim lets the word down, and the word goes down before any present is queued. The notifies go
+ * at the end of image_worker. */
 static int damage_op_motion(uint8_t *state, const uint8_t *src, uint32_t srclen, int present, void *rl_) {
     cfw_rectlist *rl = (cfw_rectlist *)rl_;
     customCfwContext *ctx = getCustomCfwContext();
@@ -1006,10 +1030,10 @@ static int damage_op_motion(uint8_t *state, const uint8_t *src, uint32_t srclen,
     }
     damage_motion_apply(ctx, shadow, &m, rl);
     damage_engine_letdown(ctx);
-    if (m.sub == DMG_MOTION_CLOSE) return 0;
-    /* the thread replans whether or not this message's own present is queued (§5.2); from a task the
-     * set does not go through a queue and cannot fail for one (V, §5.2) */
-    DMG_OS_FLAGS_SET(ctx->eng_flags, DMG_ENG_FLAG_BIT);
+    /* a PLAY or RETARGET opened an instance: the thread replans whether or not this message's own present
+     * is queued (§5.2); from a task the set does not go through a queue and cannot fail for one (V, §5.2).
+     * A CLOSE opened nothing (and may come before any PLAY made the flags). */
+    if (m.sub != DMG_MOTION_CLOSE) DMG_OS_FLAGS_SET(ctx->eng_flags, DMG_ENG_FLAG_BIT);
     if (present) present_shadow(state, PANEL_W, PANEL_H, rl);
     return 0;
 }
@@ -1193,11 +1217,20 @@ static __attribute__((noinline)) uint32_t damage_engine_present(customCfwContext
         return path == DMG_PATH_DIRECT ? DMG_PRESENT_DREW : 0u;
     }
     uint32_t r = 0;
-    if (path == DMG_PATH_STOCK || fb == 0 || ctx->texture_cache == 0) {
+    /* the direct path draws only under a live lease (§5.6: "`direct_active` with a live lease"; C1-R1 item
+     * 20): a v1 frame (modes 3 and 9 check no lease) after a lapse nothing has noticed is copied as stock
+     * copies it, and for the engine its present is the stock path's — every drawing instance turns done,
+     * no notify. The test is the preserve path's (display_copy_hook), one read of the deadline. */
+    uint32_t deadline = ctx->direct_lease_deadline;
+    uint32_t lapsed = path == DMG_PATH_DIRECT && (deadline == 0u || (int32_t)(deadline - FW_MS_TICK) <= 0);
+    if (path == DMG_PATH_STOCK || lapsed || fb == 0 || ctx->texture_cache == 0) {
         /* the stock path; a framebuffer or a cache that is not there cannot be drawn into or from either
          * (a drawing instance always has its cache: every release point that takes it ends them all) */
         for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++)
             if (ctx->eng_inst[i].state == DMG_INST_DRAWING) ctx->eng_inst[i].state = DMG_INST_DONE;
+        /* the copy just put END where the panel shows step d: this refresh goes whole, as a lost claim's
+         * on the direct path does (no hint can reach here on the host: mode 24 settles a lapse first) */
+        if (lapsed) r = DMG_PRESENT_DREW;
     } else {
         uint32_t now = FW_MS_TICK, c_all = DMG_DWT_CYCCNT;
         for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
