@@ -226,6 +226,18 @@ commit.
   window (allocation and zeroing), the 2^31-tick gap's two caches in heap 13, and the held word an adopted
   context keeps (a comment-only commit: the patch set came back byte-identical). The host shim's `inflatelapse`
   carries settings requests. Pin **`0dab2154…`**; the 50 frozen vectors fill byte-identically.
+- **Build C1, the tool round after the focused read (FX7, 2026-11-17), not flashed — on `c1`:** the lead's
+  rulings (C1-R6 section A; the candidate's code does not change, pin **`0dab2154…`** stands). `tools/verify.py`:
+  the object is read with its relocations, so a call to a global function is in every call graph and a call whose
+  target is not read fails; a call register's constant, the hook's tail call, the raise's value and the saved
+  register are read along every path (a conditional return writes nothing on the path that goes on); a branch or
+  call from outside into a masked section fails; a call made while an argument register its callee reads holds
+  the busy word's address fails, and in `damage_engine_decide` the word's address is never taken; a non-branch
+  code site whose bytes differ from the installed build's fails unless it is named, with its reason, in
+  `NAMED_BYTE_CHANGES` (empty); `RECORD_CALLS` binds only to the call loaded through the record's entry.
+  `python3 tools/verify.py --selftest` keeps the readers' synthetic cases. Comments only in `patches/` (the
+  allocation window under a release and a fresh acquire, the held word's whole reach, mode 25's second flags
+  read); the regenerated patch set is byte-identical.
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).
