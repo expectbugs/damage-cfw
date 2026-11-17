@@ -1058,48 +1058,29 @@ class Flow:
                 work.append(p)
         return True
 
-def regs_read(fl, j):
-    """The registers instruction j of Flow fl may read, over-approximated: every register its operands name (ranges
-    counted), less the destinations of the common shapes (a load's, a pop's or ldm's list, a status, a data
-    operation's first operand once). A call reads r0-r3 and a return r0 and r1."""
-    c, ops = fl.core[j], fl.insns[j][2]
-    if call_kind(fl.insns, j, fl.name) is not None: return ["r0", "r1", "r2", "r3"]
-    if c in ("bx", "pop", "ldm") and (ops.strip() == "lr" or re.search(r"\bpc\b", ops)): return ["r0", "r1"]
-    text = re.sub(r"\{[^}]*\}", "", ops) if c.startswith(("pop", "ldm", "vpop", "vldm")) else ops
-    toks = []
-    for a, b, one in re.findall(r"\br(\d+)\s*-\s*r(\d+)\b|\b(r\d+|lr|sp|pc)\b", text):
-        toks += [f"r{k}" for k in range(int(a), int(b) + 1)] if a else [one]
-    o = [x.strip() for x in ops.split(",")]
-    if c.startswith("ldr"): drop = o[:2] if ACCESS.match(c) and ACCESS.match(c).group(3) == "d" else o[:1]
-    elif c.startswith("strex") or c in ("umull", "smull"): drop = o[:1] if c.startswith("strex") else o[:2]
-    elif NO_DEST.match(c) or c.startswith(("str", "stm", "push", "vst", "umlal", "smlal", "pop", "ldm", "vpop", "vldm",
-                                           "movt", "bfc", "bfi")): drop = []    # (the last three keep part of it)
-    else: drop = o[:1]
-    for d in drop:
-        if d in toks: toks.remove(d)
-    return toks
-
 def arg_live(flows, f, reg, onpath=()):
-    """C1-R6 A6-1: whether `reg` is an argument of the object's function f — on some path from its entry it may be read
-    before it is written (a call inside reads it when its callee does, or always through a register). True for a
-    function the object does not hold, and for recursion."""
+    """C1-R6 A6-1: whether `reg` (r0-r3) is an argument of the object's function f — on some path from its entry an
+    instruction may read it before one writes it. Over-approximated: an instruction that names it reads it, unless its
+    one mention is the register it writes (movt, bfc and bfi keep part of it: they read it); a return reads r0 and r1;
+    a call reads it when its callee does, always through a register. True for a function the object does not hold."""
     fl = flows.get(f)
-    if fl is None or f in onpath: return True
+    if fl is None or f in onpath or not fl.insns: return True
     succ = [[] for _ in fl.insns]
     for j, ps in enumerate(fl.pred):
         for p in ps: succ[p].append(j)
-    seen, work = set(), [0]
+    seen, work, k = set(), [0], int(reg[1:])
     while work:
         j = work.pop()
-        if j in seen or not fl.insns: continue
+        if j in seen: continue
         seen.add(j)
-        ck = call_kind(fl.insns, j, f)
-        if ck is not None:
-            if ck[0] != "direct" or arg_live(flows, ck[1], reg, onpath + (f,)): return True
-            if not fl.cond[j]: continue                            # the call writes r0-r3: this path ends here
-        elif reg in regs_read(fl, j): return True
-        elif fl.effect(j, reg) is not None and not fl.cond[j]: continue
-        work += succ[j]
+        c, ops, ck = fl.core[j], fl.insns[j][2], call_kind(fl.insns, j, f)
+        if ck is not None and (ck[0] != "direct" or arg_live(flows, ck[1], reg, onpath + (f,))): return True
+        writes = ck is not None or fl.effect(j, reg) is not None
+        if ck is None and k < 2 and (c == "bx" or c in ("pop", "ldm") and re.search(r"\bpc\b", ops)): return True
+        named = sum(1 for a, b, one in re.findall(r"\br(\d+)\s*-\s*r(\d+)\b|\b(r\d+)\b", ops)
+                    if (one == reg if one else int(a) <= k <= int(b)))
+        if ck is None and named > (1 if writes and c not in ("movt", "bfc", "bfi") else 0): return True
+        if not (writes and not fl.cond[j]): work += succ[j]
     return False
 
 def word_access(fl, i, off, size):
@@ -1441,6 +1422,10 @@ def selftest():
     t("5e: a call loaded through another offset does not", record_load(F(rows), 3, "r7", 0x0070B024, 0x2C), False)
     rows[2:4] = [(0x8, "ldr", "r1, [r1]"), (0xa, "ldr", "r7, [r1, #0x2c]"), (0xc, "blx", "r7")]
     t("5e: nor one loaded from another record", record_load(F(rows), 4, "r7", 0x0070B024, 0x2C), False)
+    # A6-1: the call check's arguments are the registers the callee reads before writing them
+    flg = {"g": Flow("g", [(0x0, "ldrb", "r1, [r0]"), (0x2, "adds", "r2, r1, #0x1"), (0x4, "bx", "lr")])}
+    t("A6-1: the callee's arguments are what it reads before writing", [q for q in ("r0", "r1", "r2", "r3")
+                                                                        if arg_live(flg, "g", q)], ["r0"])
     # A6-1: the source rule's reading of an address taken
     for s, want in (("p = &ctx->eng_busy;", True), ("x(&(ctx->eng_busy));", True), ("q = &((T *)p)->eng_busy;", True),
                     ("n = offsetof(T, eng_busy);", True), ("ctx->eng_busy = 1u;", False), ("if (ctx->eng_busy == 0u)", False),
