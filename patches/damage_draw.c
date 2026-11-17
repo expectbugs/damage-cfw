@@ -415,7 +415,9 @@ static int damage_op_string(customCfwContext *ctx, uint8_t *shadow, uint32_t str
  * which takes the heap's mutex with no time limit, and the zeroing of the whole cache — about the
  * inflate's length for a 256 KiB cache (modeled, C1-R5 A-N3) — and the entries' check pass on every
  * write. A release point there leaves a cache with no lease until the next fresh acquire, mode 11 or
- * a restart; under CACHE_KEEP the next acquire carries it, holding exactly the write the phone sent.
+ * a restart; a release and a fresh acquire both inside the window publish the cache into the new session
+ * (the old session's size and write; its op 5 answers ALLOCATED) until its next release point (C1-R6
+ * A6-4); under CACHE_KEEP the next acquire carries it, holding exactly the write the phone sent.
  * One after the publication takes the new pointer, and the loop's `cache == 0` test refuses the
  * write (5). `msg` is the message whose mode byte a refusal records. Like mode 12 the
  * whole list is checked first and an all-empty list is a no-op; the cache is allocated at the
@@ -567,7 +569,7 @@ static int damage_op_zwrite(customCfwContext *ctx, const uint8_t *src, uint32_t 
     if (srclen < 3u) { damage_refuse(src, DMG_REF_LENGTH); return -1; }
     if (!present || ctx->dmg_st_active) { damage_refuse(src, DMG_REF_MODE); return -1; }
     if (!cfw_fb_lease_active()) { damage_refuse(src, DMG_REF_NO_LEASE); return -1; }
-    uint32_t flags = ctx->dmg_flags;                     /* read once per message (§5.8) */
+    uint32_t flags = ctx->dmg_flags;                     /* read once here; mode 25 reads them again after its inflate (C1-R5 A-N8) */
     if (!(flags & DMG_FLAG_DRAW2)) { damage_refuse(src, DMG_REF_DRAW2); return -1; }
     if (!(flags & DMG_FLAG_ZWRITE)) { damage_refuse(src, DMG_REF_FLAG); return -1; }
     uint32_t got = 0;

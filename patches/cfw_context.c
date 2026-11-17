@@ -12,7 +12,9 @@
  * first check comes later than the previous boot's last record (a short previous boot). If the
  * engine's busy word was held when that restart came (a fault inside a held section), the adopted
  * context keeps it held, and nothing in the new boot lets it down: every cache write (modes 12, 19,
- * 25) and every keyframe over an open slot is refused 14 until the glasses restart (C1-R5 A-S1). A
+ * 25) and every keyframe over an open slot is refused 14, as is every mode 26 (PLAY, RETARGET,
+ * CLOSE); every release point only marks the word PENDING, so the cache is never withdrawn and op 5
+ * answers ALLOCATED; all of it until the glasses restart (C1-R5 A-S1, C1-R6 A6-4). A
  * live context whose last get is 2^31 ticks (~24 days) back would also read as ahead — a get comes
  * with every lease message and every wear event, so that takes 2^31 ticks with neither — and a new
  * context is then made beside it: the old one's cache (up to 256 KiB) and the new session's must each
