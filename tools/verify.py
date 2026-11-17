@@ -951,13 +951,13 @@ def word_access(fl, i, off, size):
     if w == size and imm == 0 and any(v[0] == "unknown" for v in vals): return (kind, ex, "unresolved")
     return None
 
-def exclusive_shape(fl, i, off, size, want):
+def exclusive_shape(fl, i, off, size, want, base=0):
     """C1-R5 A-S2 (c): the exclusive store at i is a compare-exchange's. Along every path back from it (at most 64
     paths of 64 instructions), the nearest ldrex of the word, with no other exclusive store and no call between;
     on the path the ldrex's register is tested against an immediate (cmp rV, #k; or cbz / cbnz rV for 0) before it
     is written again, and the path leaves the test on its EQUAL side; k is IDLE or ACTIVE (`want`: {k: the value a
     store after that test must write}) and the register the store writes holds that value on every path. Returns
-    the problems ([] = the shape holds)."""
+    the problems ([] = the shape holds); addresses are printed at run address base + offset."""
     probs, paths, stack = [], [], [[i]]
     while stack:
         path = stack.pop()
@@ -967,9 +967,9 @@ def exclusive_shape(fl, i, off, size, want):
             x = word_access(fl, j, off, size) if c.startswith("ldrex") else None
             if x and x[2] == "word": paths.append(path); continue
             if c.startswith("strex") or IS_CALL.match(c):
-                probs.append(f"0x{fl.insns[j][0]:x} {fl.insns[j][1]} comes before any ldrex of the word on a path"); continue
+                probs.append(f"0x{base + fl.insns[j][0]:08x} {fl.insns[j][1]} comes before any ldrex of the word on a path"); continue
         if len(path) > 64 or not fl.pred[j]:
-            probs.append(f"no ldrex of the word within 64 instructions on a path back from 0x{fl.insns[i][0]:x}"); continue
+            probs.append(f"no ldrex of the word within 64 instructions on a path back from 0x{base + fl.insns[i][0]:08x}"); continue
         for p in fl.pred[j]:
             if p not in path: stack.append(path + [p])
         if len(paths) + len(stack) > 64:
@@ -997,7 +997,7 @@ def exclusive_shape(fl, i, off, size, want):
                 break
             elif c.startswith(("cmp", "cmn", "tst", "teq", "it")) or c.startswith("b") and fl.target[j] is not None:
                 break                                            # the flags change, or a branch on another test
-        where = f"the path 0x{fl.insns[fwd[0]][0]:x} .. 0x{fl.insns[i][0]:x}"
+        where = f"the path 0x{base + fl.insns[fwd[0]][0]:08x} .. 0x{base + fl.insns[i][0]:08x}"
         if k is None or side is None: probs.append(f"{where}: the loaded value is not tested against an immediate before the store")
         elif not side: probs.append(f"{where}: the store runs when the loaded value differs from {k}")
         elif k not in want: probs.append(f"{where}: the loaded value is compared with {k}, neither IDLE nor ACTIVE")
@@ -1108,7 +1108,7 @@ def masked_check(b, r):
             if not x[1] and not inside: outside_plain.append(where)
             if x[1]:
                 nx += 1
-                shapes += [f"{where}: {p}" for p in exclusive_shape(fl, i, *busy, want)]
+                shapes += [f"{where}: {p}" for p in exclusive_shape(fl, i, *busy, want, base)]
     r.check(f"every store to the busy word outside the masked section is an exclusive store, a claim's or a let-down's "
             f"compare-exchange ({n} stores listed above, {len(outside_plain)} plain outside)", n > 0 and not outside_plain,
             "; ".join(outside_plain) or "no store to the word found at all")
