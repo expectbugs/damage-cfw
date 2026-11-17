@@ -25,7 +25,8 @@ patch list turns it into the custom image. This script proves, on this machine:
      block): a person reads the symbols against FORK.md §3.1; (C1-R5 A-N6) and FAILS unless it
      lands on the function its description names ("bl NAME", "b.w NAME"), and a site that is a BL or
      B.W on the installed build must still be one, of the same kind, its description naming the
-     same target
+     same target; (C1-R6 note 5d) any other code site whose bytes differ from the installed build's
+     FAILS unless it is named, with its reason, in NAMED_BYTE_CHANGES
   7. the display task's stack (Damage FIRMWARE.md §5.2, §5.10; HANDOFF §81 ruling 6):
      the patch sources compiled again with the build's flags plus -fstack-usage into a
      temporary directory (the code must equal the committed block: codegen unchanged),
@@ -42,7 +43,10 @@ patch list turns it into the custom image. This script proves, on this machine:
      against its stack; (C1-R5 A-N7) a call through a register in Damage's own code under
      the thread whose constant is not found FAILS, and the copy hook and the refresh hook,
      with the stock code they call walked the same way, are each checked against
-     0x800 - 56 - 210
+     0x800 - 56 - 210; (C1-R6 A6-2) the object is disassembled with its relocations, so a call to
+     a global function is in every call graph, a call whose target is not read FAILS, a call
+     register's constant is read along every path (resolved only when every path gives the one
+     constant), and RECORD_CALLS binds only to the call loaded through the record's entry
   8. the masked section (Damage FIRMWARE.md §5.11 row 3; COMMON's bound): every
      function of that object holding `msr basepri` is disassembled (llvm-objdump) and
      printed; between each raise and its restore there must be a test and a write and no
@@ -57,9 +61,13 @@ patch list turns it into the custom image. This script proves, on this machine:
      shape (an ldrex of it, the value tested against IDLE or ACTIVE, the other value
      stored on the equal side), and in the sources the word is named only in the claim and
      the let-down (as an __atomic_compare_exchange_n's word), in damage_engine_decide, and
-     in its declaration
+     in its declaration; (C1-R6) the raise's value and the saved register are read along
+     every path, a branch or call from outside into a section FAILS (note 5c), the word's
+     address is taken only as a compare-exchange's word, and a call made while an argument
+     register its callee reads holds the word's address FAILS (A6-1)
 
     python3 tools/verify.py                       # stock image at ./g2_2.2.6.10.bin
+    python3 tools/verify.py --selftest            # steps 7 and 8's readers on synthetic code
     python3 tools/verify.py --stock PATH --no-regen
     python3 tools/verify.py --installed REF       # compare the sites with another ref's patch set
 
@@ -243,7 +251,7 @@ def main(argv):
         else:
             inst_sites = code_sites(inst_spec["patches"])
     cand_sites = code_sites(spec["patches"])
-    new_sites, changed, named_bad, kind_bad = [], 0, [], []
+    new_sites, changed, named_bad, kind_bad, nb_bad, nb_named = [], 0, [], [], [], []
     for p in spec["patches"]:
         off = p["offset"]
         if p["old"] == "":
@@ -283,6 +291,10 @@ def main(argv):
             q = inst_sites.get(off) if inst_sites is not None and off in cand_sites else None
             if q is not None and len(q["old"]) == len(p["old"]):
                 ib = thumb_branch(bytes.fromhex(q["new"]), run)
+                # C1-R6 note 5d: a site that is a BL or B.W on both builds is judged by the checks above; any other site
+                # writes the installed build's bytes, unless it is named with its reason in NAMED_BYTE_CHANGES
+                if q["new"] != p["new"] and (br is None or ib is None):
+                    (nb_named if run in NAMED_BYTE_CHANGES else nb_bad).append(f"0x{run:08x} {p['desc']}")
                 if ib is not None:
                     if br is None or br[0] != ib[0]:
                         kind_bad.append(f"0x{run:08x}: a {ib[0]} on the installed build, "
@@ -313,6 +325,12 @@ def main(argv):
         r.check("every code site that is a direct call or branch on the installed build is one here, of the same kind, "
                 "its description naming the same target (C1-R5 A-N6)", not kind_bad, "; ".join(kind_bad) +
                 " — a person reviews the change against FORK.md §3.1")
+        if nb_named: r.note("named in NAMED_BYTE_CHANGES: " + "; ".join(f"{x} ({NAMED_BYTE_CHANGES[int(x.split()[0], 16)]})" for x in nb_named))
+        stale = [f"0x{a:08x}" for a in NAMED_BYTE_CHANGES if not any(x.startswith(f"0x{a:08x}") for x in nb_named)]
+        r.check(f"every code site that is not a direct call or branch has the installed build's bytes, or is named with its "
+                f"reason in NAMED_BYTE_CHANGES ({len(nb_named)} named; C1-R6 note 5d)", not nb_bad and not stale,
+                ("changed: " + "; ".join(nb_bad) + " — a person reviews it against FORK.md §3.1 and names it in "
+                 "verify.py with its reason" if nb_bad else "") + (" named but not changed: " + ", ".join(stale) if stale else ""))
 
     if built is not None:
         # the stock main app's code, for step 7's walk of the stock code Damage calls: file offsets
@@ -357,7 +375,9 @@ def compile_for_checks(td, spec, r, pcm, old_ps):
             "-fstack-usage changed the code: steps 6 to 8 describe the sources, not the image")
     if not su.exists():
         r.check("-fstack-usage wrote its report", False, f"no {su.name}"); return None
-    dis = subprocess.run([objdump_tool(), "-d", "--no-show-raw-insn", str(obj)], capture_output=True, text=True)
+    # C1-R6 A6-2 (b): with relocations (-r). A call to a global function is a relocation in the object, its field
+    # showing `bl <self+off>`; parse_dis takes the target from the relocation, so every call graph below sees it.
+    dis = subprocess.run([objdump_tool(), "-dr", "--no-show-raw-insn", str(obj)], capture_output=True, text=True)
     if dis.returncode != 0:
         r.check("llvm-objdump ran", False, dis.stderr.strip()[-300:]); return None
     return {"obj": obj, "su": su.read_text(), "funcs": funcs, "base": base, "dis": dis.stdout,
@@ -397,6 +417,12 @@ def thumb_branch(b, pc):
 # patch_compress.py: enc_bw(EVENAI_ENTRY_SITE, evenai_entry_addr), the trampoline faceclaw_evenai_display_entry).
 DESC_TARGETS = {"even_ai_display_ctrl entry -> conditional Faceclaw lease trampoline": ("b.w", "faceclaw_evenai_display_entry")}
 
+# C1-R6 note 5d: the code sites that are not a direct call or branch and whose bytes differ from the installed build's,
+# each named here by its run address with its reason, after a person has read it against FORK.md §3.1 (a boot-time
+# reservation, the connection profile's words, a container bound: a change there changes the stock code's behaviour).
+# Empty: the candidate changes none. The next build that needs such a site adds it here, in view.
+NAMED_BYTE_CHANGES = {}
+
 def desc_target(desc):
     """(kind, symbol) a site's description names, else None."""
     m = re.match(r"(bl|b\.w)\s+([A-Za-z_]\w*)", desc)
@@ -411,15 +437,32 @@ def symbol_at(syms, a):
 INSN = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$")
 FUNC = re.compile(r"^([0-9a-f]+) <([^>]+)>:$")
 
+RELOC = re.compile(r"^\s+([0-9a-f]+):\s+(R_ARM_\w+)\s+(\S+)\s*$")
+BRANCH_RELOC = re.compile(r"^R_ARM_THM_(CALL|JUMP\d+)$")
+
 def parse_dis(text):
-    """{function: [(addr, mnemonic, operands)]} from llvm-objdump -d output of one object."""
-    out, cur = {}, None
+    """{function: [(addr, mnemonic, operands)]} from llvm-objdump -dr output of one object. C1-R6 A6-2 (b): a
+    relocation line names what the instruction above it really refers to. A call or branch's operands become its
+    target from the relocation (`0xADDR <symbol>`; a symbol that is no function of this object leaves no target, which
+    step 7 FAILS); any other relocated instruction keeps its destination and its source becomes `<reloc TYPE symbol>`
+    (a movw/movt pair's operand is a pc-relative fixup's part, not a constant)."""
+    out, cur, entry, rel = {}, None, {}, []
     for line in text.splitlines():
         m = FUNC.match(line)
-        if m: cur = m.group(2); out[cur] = []; continue
+        if m: cur = m.group(2); out[cur] = []; entry[cur] = int(m.group(1), 16); continue
+        m = RELOC.match(line)
+        if m and cur is not None and out[cur]:
+            rel.append((cur, len(out[cur]) - 1, m.group(2), m.group(3))); continue
         m = INSN.match(line)
         if m and cur is not None:
             out[cur].append((int(m.group(1), 16), m.group(2), m.group(3).split("@")[0].strip()))
+    for f, k, typ, sym in rel:
+        a, mn, ops = out[f][k]
+        if BRANCH_RELOC.match(typ):
+            ops = f"0x{entry[sym]:x} <{sym}>" if sym in entry else f"<reloc {typ} {sym}: no function of this object>"
+        else:
+            ops = ops.split(",")[0].strip() + f", <reloc {typ} {sym}>"
+        out[f][k] = (a, mn, ops)
     return out
 
 BRANCH = re.compile(r"^(b|bl|blx|cbz|cbnz)(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?(\.w|\.n)?$")
@@ -441,33 +484,32 @@ def frames(su_text):
             out[parts[0].rsplit(":", 1)[-1]] = (int(parts[1]), parts[2].strip())
     return out
 
-def reg_constants(insns, i, reg):
-    """The constant a movw/movt pair put in `reg` before instruction i (searching back a few), or None."""
-    lo = hi = None
-    for _, mn, ops in reversed(insns[max(0, i - 8):i]):
-        o = [x.strip() for x in ops.split(",")]
-        if len(o) == 2 and o[0] == reg:
-            if mn.startswith("movw") and lo is None: lo = int(o[1].lstrip("#"), 0)
-            elif mn.startswith("movt") and hi is None: hi = int(o[1].lstrip("#"), 0)
-    return (hi << 16 | lo) if lo is not None and hi is not None else None
+def call_constant(fl, i, reg):
+    """C1-R6 A6-2 (a): the constant `reg` holds at instruction i of Flow fl (a call through it), read along every path
+    back (a movw/movt pair, a move, an add of an immediate): the value when every path gives that one constant, else
+    None (a path that loads it, reaches the function's entry or cannot be read). Code order, which this replaces, took
+    the pair nearest the call and missed a path that branched past it (focused read A, plant n7g)."""
+    v = fl.values(i, reg)
+    k = next(iter(v)) if len(v) == 1 else None
+    return k[1] if k is not None and k[0] == "const" else None
 
-NOT_WRITES = ("str", "cmp", "cmn", "tst", "teq", "push", "stm", "vst", "b", "cbz", "cbnz", "it", "dmb", "dsb", "isb")
-
-def reg_constant_fn(insns, i, reg):
-    """The constant a movw/movt pair put in `reg` before instruction i, searching back to the function's
-    start in code order and stopping at any other write of `reg`; None when none is found (a register
-    loaded otherwise, or a constant the compiler kept from a path this order does not show)."""
-    lo = hi = None
-    for _, mn, ops in reversed(insns[:i]):
-        o = [x.strip() for x in ops.split(",")]
-        if not o or o[0] != reg: continue
-        if mn.startswith("movw"):
-            if lo is None: lo = int(o[1].lstrip("#"), 0)
-        elif mn.startswith("movt"):
-            if hi is None: hi = int(o[1].lstrip("#"), 0)
-        elif not mn.startswith(NOT_WRITES):
-            break
-        if lo is not None and hi is not None: return hi << 16 | lo
+def call_kind(insns, i, name):
+    """What instruction i of function `name` is as a call: ("reg", register) for a call or tail call through a
+    register (blx, bx other than bx lr), ("direct", symbol) for a bl or a branch into another function, ("none",
+    why) for a call or a write of pc whose target is not read (a relocation to no function of this object; a mov,
+    add or ldr into pc that is no return), else None."""
+    _, mn, ops = insns[i]
+    o = ops.replace(" ", "")
+    if mn.startswith("blx") or (mn.startswith("bx") and not o.startswith("lr")):
+        return ("reg", ops.split()[0] if ops else "?")
+    t = branch_target(mn, ops)
+    if t is not None:
+        if t[1] != name: return ("direct", t[1])
+        if not IS_CALL.match(re.sub(r"\.(w|n)$", "", mn)): return None          # flow inside the function
+        return ("direct", name) if t[2] == 0 else ("none", f"{mn} {ops} (a call into its own function's middle)")
+    if BRANCH.match(mn): return ("none", f"{mn} {ops} (a call or branch whose target is not read)")
+    if o.startswith("pc,") and not re.match(r"(cmp|cmn|tst|teq)", mn) and not re.fullmatch(r"pc,\[sp\],#\d+", o):
+        return ("none", f"{mn} {ops} (writes pc: a jump the call graph cannot follow)")
     return None
 
 class StockCode:
@@ -624,28 +666,42 @@ class StockWalk:
 # a constant, resolved by name (a person read the source): damage_refresh_hook's partial path calls the active panel
 # record's +0x2C entry (damage_ext.c: `*(panel_partial_fn *)(ops + 0x2cu)`, taken only when ops == DMG_PANEL_JBD4010),
 # so its callee is the word at DMG_PANEL_JBD4010 + 0x2C in the stock image (JBD4010 FUN_00592CB4, damage_ext.c's
-# comment). Each entry answers ONE such call in its function; a second one is not resolved.
+# comment). Each entry answers ONE such call in its function; a second one is not resolved. C1-R6 note 5e: an entry binds
+# only to a call whose register is loaded, on every path, by `ldr rN, [rM, #0x2C]` with rM holding the record's address
+# (a constant on every path) — not to the first call the walk could not resolve.
 RECORD_CALLS = {"damage_refresh_hook": ("DMG_PANEL_JBD4010", 0x2C, "damage_ext.c")}
 
 def record_calls(code):
-    """{function: [stock entry]} for RECORD_CALLS, the record's address read from its define in the patch source and
-    the entry from the stock image; raises when either is not found."""
+    """{function: [(record address, entry offset, stock entry)]} for RECORD_CALLS, the record's address read from its
+    define in the patch source and the entry from the stock image; raises when either is not found."""
     out = {}
     for f, (name, off, src) in RECORD_CALLS.items():
         m = re.search(rf"^#define\s+{name}\s+(0x[0-9a-fA-F]+)u?\b", (PATCHES / src).read_text(), re.M)
         if not m: raise RuntimeError(f"{name} not found in patches/{src}")
         a = int(m.group(1), 16) + off
         if not (code.inside(a) and code.inside(a + 3)): raise RuntimeError(f"{name} + 0x{off:x} = 0x{a:08x} is not in the stock app")
-        out[f] = [int.from_bytes(code.raw[a - code.base:a - code.base + 4], "little")]
+        out[f] = [(int(m.group(1), 16), off, int.from_bytes(code.raw[a - code.base:a - code.base + 4], "little"))]
     return out
 
-def damage_worst(root, calls, fr, dis, walk, named=None):
+def record_load(fl, i, reg, rec, off):
+    """C1-R6 note 5e: on every path back from instruction i, `reg` was loaded by `ldr reg, [rM, #off]` and rM held
+    `rec` (a constant on every path)."""
+    srcs = fl.origins(i, reg)
+    for j in srcs:
+        mem = MEM.search(fl.insns[j][2]) if isinstance(j, int) else None
+        if not mem or fl.core[j] != "ldr" or mem.group(2) or mem.group(3) is not None: return False
+        parts = [x.strip() for x in mem.group(1).split(",")]
+        if len(parts) != 2 or not parts[1].startswith("#") or int(parts[1][1:], 0) != off: return False
+        if call_constant(fl, j, parts[0]) != rec: return False
+    return bool(srcs)
+
+def damage_worst(root, calls, fr, flows, walk, named=None):
     """The deepest stack under the Damage function `root`: along every static Damage chain from it, the
     frames so far plus, at each call through a register to a constant stock address, that stock code's
     walked chain. (bytes, chain, listed, unresolved) — listed: what the stock walk listed (stock code's own calls
     through a register, calls outside the app, recursion); unresolved: Damage code's calls through a register whose
-    constant was not found, which the total cannot count (C1-R5 A-N7: a check FAILS on them). Raises for a cycle or
-    a frame the build does not bound."""
+    constant was not found on every path, and calls whose target is not read, which the total cannot count (C1-R5
+    A-N7: a check FAILS on them). Raises for a cycle or a frame the build does not bound."""
     listed, unresolved, memo, onpath = [], [], {}, set()
     named = {f: list(v) for f, v in (named or {}).items()}
     def go(f):
@@ -656,18 +712,23 @@ def damage_worst(root, calls, fr, dis, walk, named=None):
         if qual != "static": raise RuntimeError(f"{f}'s frame is {qual} ({size} B): not bounded at build")
         onpath.add(f)
         best = (size, [f"{f} {size}"])
-        insns = dis.get(f, [])
-        for i, (a, mn, ops) in enumerate(insns):
-            if mn.startswith("blx") or (mn.startswith("bx") and "lr" not in ops):
-                reg = ops.split()[0] if ops else "?"
-                k = reg_constant_fn(insns, i, reg)
-                if k is None and walk is not None and named.get(f):
-                    k = named[f].pop(0)
-                    listed.append(f"{f}: {mn} {reg} = 0x{k:08x} (a stock record's entry, resolved by name: RECORD_CALLS)")
-                if k is None or walk is None:
-                    unresolved.append(f"{f}: {mn} {reg}" + (f" = 0x{k:08x}" if k is not None else "") + " (not walked)"); continue
-                s = walk.fn(k & ~1)
-                if size + s[0] > best[0]: best = (size + s[0], [f"{f} {size}", f"stock 0x{k & ~1:08x} {s[0]}"] + s[1][1:])
+        fl = flows.get(f)
+        for i in range(len(fl.insns) if fl else 0):
+            ck = call_kind(fl.insns, i, f)
+            if ck is None or ck[0] == "direct": continue
+            if ck[0] == "none": unresolved.append(f"{f}: {ck[1]}"); continue
+            mn, reg = fl.insns[i][1], ck[1]
+            k = call_constant(fl, i, reg)
+            if k is None and walk is not None:
+                hit = next((e for e in named.get(f, ()) if record_load(fl, i, reg, e[0], e[1])), None)
+                if hit is not None:
+                    named[f].remove(hit); k = hit[2]
+                    listed.append(f"{f}: {mn} {reg} = 0x{k:08x} (a stock record's entry, loaded from 0x{hit[0]:08x} + "
+                                  f"0x{hit[1]:x}, resolved by name: RECORD_CALLS)")
+            if k is None or walk is None:
+                unresolved.append(f"{f}: {mn} {reg}" + (f" = 0x{k:08x}" if k is not None else "") + " (not walked)"); continue
+            s = walk.fn(k & ~1)
+            if size + s[0] > best[0]: best = (size + s[0], [f"{f} {size}", f"stock 0x{k & ~1:08x} {s[0]}"] + s[1][1:])
         for c in sorted(calls.get(f, ())):
             d = go(c)
             if size + d[0] > best[0]: best = (size + d[0], [f"{f} {size}"] + d[1])
@@ -680,17 +741,33 @@ def damage_worst(root, calls, fr, dis, walk, named=None):
 def stack_check(b, r):
     fr = frames(b["su"])
     dis = parse_dis(b["dis"])
-    calls, indirect = {}, {}
-    for f, insns in dis.items():
+    flows = {f: Flow(f, insns) for f, insns in dis.items()}
+    calls, indirect, untargeted, nreg, nconst = {}, {}, [], 0, 0
+    for f, fl in flows.items():
         cs, ind = set(), []
-        for i, (a, mn, ops) in enumerate(insns):
-            t = branch_target(mn, ops)
-            if t and t[1] != f: cs.add(t[1])             # a call, or a branch into another function (a tail call)
-            elif mn.startswith("blx") or (mn.startswith("bx") and "lr" not in ops):
-                reg = ops.split()[0] if ops else "?"
-                k = reg_constant_fn(insns, i, reg)
-                ind.append(f"{mn} {reg}" + (f" = 0x{k:08x}" if k is not None else ""))
+        for i in range(len(fl.insns)):
+            ck = call_kind(fl.insns, i, f)
+            if ck is None: continue
+            if ck[0] == "direct": cs.add(ck[1])        # a call, or a branch into another function (a tail call)
+            elif ck[0] == "none": untargeted.append(f"{f}: {ck[1]}")
+            else:
+                k = call_constant(fl, i, ck[1])
+                nreg += 1; nconst += k is not None
+                ind.append(f"{fl.insns[i][1]} {ck[1]}" + (f" = 0x{k:08x}" if k is not None else ""))
         calls[f], indirect[f] = cs, ind
+    # C1-R6 A6-2 (b): every call graph below reads the relocations; a call whose target is not read FAILS here
+    relocated = {int(m.group(1), 16) for m in map(RELOC.match, b["dis"].splitlines()) if m and BRANCH_RELOC.match(m.group(2))}
+    reach, todo = set(), [HOOK, REFRESH_HOOK, THREAD_FN]
+    while todo:
+        f = todo.pop()
+        if f in reach or f not in dis: continue
+        reach.add(f); todo += sorted(calls.get(f, ()))
+    near = [f"{f} 0x{a:x}" for f in sorted(reach) for a, _, _ in dis[f] if a in relocated]
+    r.note(f"calls and branches read from their relocations: {len(relocated)} in the object, {len(near)} in the "
+           f"{len(reach)} functions reachable from {HOOK}, {REFRESH_HOOK} and {THREAD_FN}" + (": " + ", ".join(near) if near else "")
+           + f"; calls through a register: {nreg}, {nconst} resolved to one constant on every path")
+    r.check(f"every call and branch in the built object has its target read (C1-R6 A6-2 b: {len(relocated)} from "
+            f"relocations)", not untargeted, "; ".join(untargeted))
     memo, onpath = {}, set()
     def depth(f):
         """(bytes, chain) of f's deepest static chain, f's own frame included."""
@@ -737,14 +814,14 @@ def stack_check(b, r):
                 callee[0] <= STOCK_COPY_CHAIN, f"{callee[0] - STOCK_COPY_CHAIN} B over: the engine path would set the "
                 "display task's worst")
         # the hook's stock path: a tail call — r0 = the stock copy, the frame released (pop restores lr,
-        # not pc), then bx r0
+        # not pc), then bx r0. C1-R6 A6-2's class: r0's constant and the pop are read along every path back from
+        # the bx, not in code order (the 8, then 6, instructions before it)
         tails, inframe = 0, 0
-        insns = dis[HOOK]
-        for i, (a, mn, ops) in enumerate(insns):
-            if mn == "bx" and ops.split()[0] == "r0" and reg_constants(insns, i, "r0") == STOCK_COPY:
-                between = [x for x in insns[max(0, i - 6):i]]
-                if any(m.startswith("pop") and "lr" in o and "pc" not in o for _, m, o in between): tails += 1
-            if mn == "blx" and ops.split()[0] == "r0" and reg_constants(insns, i, "r0") == STOCK_COPY:
+        fl = flows[HOOK]
+        for i, (a, mn, ops) in enumerate(fl.insns):
+            if mn == "bx" and ops.split()[0] == "r0" and call_constant(fl, i, "r0") == STOCK_COPY and fl.released(i):
+                tails += 1
+            if mn == "blx" and ops.split()[0] == "r0" and call_constant(fl, i, "r0") == STOCK_COPY:
                 inframe += 1
         # §5.2 (V): the stock path is a tail call and the one in-frame stock copy is the fb == 0 path's; a
         # second in-frame copy is a stock path that stopped being a tail call (its copy runs under the hook)
@@ -762,7 +839,7 @@ def stack_check(b, r):
         room = int(m.group(1)) - THREAD_TOP_ROUND
         stock, lo, hi, delta, td = b["stock"]
         code = StockCode(stock, lo, hi, delta, td)          # one decode cache; a walk per root, so each lists all it skips
-        tw = damage_worst(THREAD_FN, calls, fr, dis, StockWalk(code))
+        tw = damage_worst(THREAD_FN, calls, fr, flows, StockWalk(code))
         total = tw[0] + EXC_FRAMES
         r.note(f"the engine thread's deepest chain: {tw[0]} B = " + " -> ".join(tw[1]))
         if tw[2]: r.note(f"not followed under the engine thread ({len(tw[2])}): " + "; ".join(tw[2]))
@@ -783,7 +860,7 @@ def stack_check(b, r):
         for root in (HOOK, REFRESH_HOOK):
             if root not in fr:
                 r.check(f"{root} has a frame in the build", False, "no -fstack-usage frame"); continue
-            dw = damage_worst(root, calls, fr, dis, StockWalk(code), record_calls(code))
+            dw = damage_worst(root, calls, fr, flows, StockWalk(code), record_calls(code))
             r.note(f"{root} with the stock code it calls at a constant address walked: {dw[0]} B = "
                    + " -> ".join(dw[1]) + f"; {len(dw[2])} stock sites listed, not followed")
             r.check(f"{root}'s walked depth {dw[0]} B <= {bound} B = 0x{TASK_STACK:x} - {TASK_FRAME} task frame - "
@@ -822,7 +899,7 @@ class Flow:
         self.name, self.insns, n = name, insns, len(insns)
         self.pred, self.cond, self.core = [[] for _ in range(n)], [False] * n, []
         self.at = {a: i for i, (a, _, _) in enumerate(insns)}
-        self.memo, self.target = {}, [None] * n
+        self.memo, self.target, self.open = {}, [None] * n, set()
         left = 0
         for i, (a, mn, ops) in enumerate(insns):
             b = re.sub(r"\.(w|n)$", "", mn)
@@ -842,8 +919,9 @@ class Flow:
 
     def effect(self, i, loc):
         """How instruction i writes `loc` (a register, or ("slot", k): the stack word at sp + k): None when it does
-        not; ("copy", src, k): loc = src + k; ("root",): a base pointer; ("const", k); ("other", why): not an
-        address off a struct's base; ("index", why): a base plus a register; ("unknown", why)."""
+        not; ("copy", src, k): loc = src + k; ("root",): a base pointer; ("const", k); ("movt", hi): the high half
+        written, the low half kept; ("saved", i): BASEPRI read by an mrs; ("other", why): not an address off a
+        struct's base; ("index", why): a base plus a register; ("unknown", why)."""
         a, mn, ops = self.insns[i]
         c = self.core[i]
         o = [x.strip() for x in ops.split(",")]
@@ -863,7 +941,12 @@ class Flow:
         if IS_CALL.match(c):
             if loc not in CALL_CLOBBERED: return None
             return ("root",) if loc == "r0" else ("unknown", f"{where}: the call writes {loc}")
+        if "<reloc" in ops:                                    # C1-R6 A6-2 (b): a fixup's part, not a constant
+            return ("other", f"{where}: a relocation") if o[0] == loc and not NO_DEST.match(c) else None
         if c.startswith(("pop", "ldm")):
+            # C1-R6 note 5a: a pop or ldm that loads pc returns; it is a predecessor only as a conditional one (an IT
+            # block's), and on the path that goes on it did not run: it writes nothing there
+            if re.search(r"\bpc\b", ops): return None
             if not re.search(rf"[{{,]\s*{loc}\s*[,}}]", ops): return None
             return ("unknown", f"{where}: restored") if (c.startswith("pop") or o[0].startswith("sp")) else ("root",)
         acc = ACCESS.match(c)
@@ -890,6 +973,9 @@ class Flow:
             if re.fullmatch(r"r\d+|lr", o[1]): return ("copy", o[1], 0)
         if c in ("mov", "movs", "movw") and len(o) == 2 and o[1].startswith("#"): return ("const", int(o[1].lstrip("#"), 0) & 0xFFFFFFFF)
         if c in ("mvn", "mvns") and len(o) == 2 and o[1].startswith("#"): return ("const", ~int(o[1].lstrip("#"), 0) & 0xFFFFFFFF)
+        # C1-R6 A6-2 (a): movt keeps the low half, so `values` combines it with what the register held before
+        if c == "movt" and len(o) == 2 and o[1].startswith("#"): return ("movt", int(o[1].lstrip("#"), 0) & 0xFFFF)
+        if c == "mrs" and o[1:] == ["basepri"]: return ("saved", i)     # step 8: the value a restore must write back
         if c in ("movt", "adr"): return ("other", "a constant")
         if c in ("add", "adds", "addw", "sub", "subs", "subw"):
             sign = -1 if c.startswith("sub") else 1
@@ -904,9 +990,12 @@ class Flow:
 
     def values(self, i, loc, delta=0):
         """What `loc` holds, plus delta, just before instruction i, along every path back: a set of ("off", d) — a
-        base pointer plus d —, ("const", k), ("other", why), ("index", why), ("unknown", why)."""
+        base pointer plus d —, ("const", k), ("saved", j) — BASEPRI as the mrs at j read it —, ("other", why),
+        ("index", why), ("unknown", why)."""
         key0 = (i, loc)
+        if key0 in self.open: return {("unknown", "a movt inside a loop")}
         if key0 not in self.memo:
+            self.open.add(key0)
             out, seen, work, steps = set(), {}, [(i, loc, 0)], 0
             while work:
                 j, l, d = work.pop()
@@ -925,10 +1014,93 @@ class Flow:
                     if e[0] == "copy": work.append((p, e[1], d + e[2]))
                     elif e[0] == "root": out.add(("off", d))
                     elif e[0] == "const": out.add(("const", (e[1] + d) & 0xFFFFFFFF))
+                    elif e[0] == "movt":
+                        out |= {("const", ((v[1] & 0xFFFF | e[1] << 16) + d) & 0xFFFFFFFF) if v[0] == "const"
+                                else ("other", "a constant") for v in self.values(p, l)}
                     else: out.add(e)
             self.memo[key0] = frozenset(out)
+            self.open.discard(key0)
         return {(("off", v[1] + delta) if v[0] == "off" else ("const", (v[1] + delta) & 0xFFFFFFFF) if v[0] == "const"
                  else v) for v in self.memo[key0]}
+
+    def origins(self, i, loc):
+        """The instructions whose write `loc` holds just before i, along every path back through moves and stack
+        spills (a copy with no offset): a set of indexes, with "entry" for a path that reaches the function's entry
+        (C1-R6 note 5e)."""
+        out, seen, work = set(), set(), [(i, loc)]
+        while work:
+            j, l = work.pop()
+            if (j, l) in seen: continue
+            seen.add((j, l))
+            if j == 0: out.add("entry")
+            for p in self.pred[j]:
+                e = self.effect(p, l)
+                if e is None or self.cond[p]: work.append((p, l))
+                if e is None: continue
+                if e[0] == "copy" and e[2] == 0: work.append((p, e[1]))
+                else: out.add(p)
+        return out
+
+    def released(self, i):
+        """On every path back from instruction i, a pop of lr (and not of pc) comes before any push and before the
+        function's entry: i runs with the frame released (C1-R6 A6-2's class: the hook's tail call)."""
+        seen, work = set(), [i]
+        while work:
+            j = work.pop()
+            if j == 0: return False
+            for p in self.pred[j]:
+                if p in seen: continue
+                seen.add(p)
+                c, ops = self.core[p], self.insns[p][2]
+                if c.startswith("pop") and re.search(r"\blr\b", ops) and not re.search(r"\bpc\b", ops) and not self.cond[p]:
+                    continue
+                if c.startswith("push") or (c.startswith("stmdb") and ops.replace(" ", "").startswith("sp!")): return False
+                work.append(p)
+        return True
+
+def regs_read(fl, j):
+    """The registers instruction j of Flow fl may read, over-approximated: every register its operands name (ranges
+    counted), less the destinations of the common shapes (a load's, a pop's or ldm's list, a status, a data
+    operation's first operand once). A call reads r0-r3 and a return r0 and r1."""
+    c, ops = fl.core[j], fl.insns[j][2]
+    if call_kind(fl.insns, j, fl.name) is not None: return ["r0", "r1", "r2", "r3"]
+    if c in ("bx", "pop", "ldm") and (ops.strip() == "lr" or re.search(r"\bpc\b", ops)): return ["r0", "r1"]
+    text = re.sub(r"\{[^}]*\}", "", ops) if c.startswith(("pop", "ldm", "vpop", "vldm")) else ops
+    toks = []
+    for a, b, one in re.findall(r"\br(\d+)\s*-\s*r(\d+)\b|\b(r\d+|lr|sp|pc)\b", text):
+        toks += [f"r{k}" for k in range(int(a), int(b) + 1)] if a else [one]
+    o = [x.strip() for x in ops.split(",")]
+    if c.startswith("ldr"): drop = o[:2] if ACCESS.match(c) and ACCESS.match(c).group(3) == "d" else o[:1]
+    elif c.startswith("strex") or c in ("umull", "smull"): drop = o[:1] if c.startswith("strex") else o[:2]
+    elif NO_DEST.match(c) or c.startswith(("str", "stm", "push", "vst", "umlal", "smlal", "pop", "ldm", "vpop", "vldm",
+                                           "movt", "bfc", "bfi")): drop = []    # (the last three keep part of it)
+    else: drop = o[:1]
+    for d in drop:
+        if d in toks: toks.remove(d)
+    return toks
+
+def arg_live(flows, f, reg, onpath=()):
+    """C1-R6 A6-1: whether `reg` is an argument of the object's function f — on some path from its entry it may be read
+    before it is written (a call inside reads it when its callee does, or always through a register). True for a
+    function the object does not hold, and for recursion."""
+    fl = flows.get(f)
+    if fl is None or f in onpath: return True
+    succ = [[] for _ in fl.insns]
+    for j, ps in enumerate(fl.pred):
+        for p in ps: succ[p].append(j)
+    seen, work = set(), [0]
+    while work:
+        j = work.pop()
+        if j in seen or not fl.insns: continue
+        seen.add(j)
+        ck = call_kind(fl.insns, j, f)
+        if ck is not None:
+            if ck[0] != "direct" or arg_live(flows, ck[1], reg, onpath + (f,)): return True
+            if not fl.cond[j]: continue                            # the call writes r0-r3: this path ends here
+        elif reg in regs_read(fl, j): return True
+        elif fl.effect(j, reg) is not None and not fl.cond[j]: continue
+        work += succ[j]
+    return False
 
 def word_access(fl, i, off, size):
     """("load" | "store", exclusive, "word" | "unresolved") when instruction i of Flow fl reads or writes bytes that
@@ -1007,10 +1179,14 @@ def exclusive_shape(fl, i, off, size, want, base=0):
 
 def masked_check(b, r):
     dis = parse_dis(b["dis"])
+    flows = {f: Flow(f, insns) for f, insns in dis.items()}
     base = b["base"]
     found = 0
     busy = b.get("busy")
     sections = {}                                        # function -> [(i0, i1)] of its masked sections
+    # C1-R6 note 5c: every direct branch and call in the object, (function, address, target), to find one that enters a
+    # section from outside it
+    jumps = [(g, a, t[0]) for g, gi in dis.items() for a, mn, ops in gi for t in [branch_target(mn, ops)] if t]
     for f, insns in dis.items():
         msr = [i for i, (_, mn, ops) in enumerate(insns) if mn.startswith("msr") and "basepri" in ops]
         if not msr: continue
@@ -1042,22 +1218,33 @@ def masked_check(b, r):
                 if mn.startswith(("ldr", "ldrex")): loads += 1
                 if mn.startswith(("str", "strex")): stores += 1
             # the raise sets 0x30 (ulPortRaiseBASEPRI's value, FUN_005FA0A4) and the restore writes back the
-            # register an earlier `mrs rX, basepri` saved
+            # register an earlier `mrs rX, basepri` saved. C1-R6 A6-2's class: both read along every path back (Flow),
+            # not as the nearest `mov rX, #imm` and any earlier mrs in code order
+            fl = flows[f]
             rr = insns[i0][2].split(",")[-1].strip()
             sr = insns[i1][2].split(",")[-1].strip()
-            val = next((int(o.split(",")[1].strip().lstrip("#"), 0) for _, m, o in reversed(insns[:i0])
-                        if m.startswith("mov") and o.split(",")[0].strip() == rr and "#" in o), None)
-            saved = any(m.startswith("mrs") and o.replace(" ", "") == f"{sr},basepri" for _, m, o in insns[:i0])
-            if val != 0x30: bad.append(f"the raise writes {rr} = {val if val is None else hex(val)}, not 0x30")
-            if not saved: bad.append(f"the restore writes {sr}, which no earlier `mrs {sr}, basepri` saved")
+            val = fl.values(i0, rr)
+            sv = fl.values(i1, sr)
+            if val != {("const", 0x30)}:
+                bad.append(f"the raise writes {rr} = {', '.join(sorted(hex(v[1]) if v[0] == 'const' else v[0] for v in val))} "
+                           "on the paths into it, not 0x30 on every one")
+            if not sv or any(v[0] != "saved" for v in sv) or sv != fl.values(i0, sr):
+                bad.append(f"the restore writes {sr}, which is not, on every path, the BASEPRI an `mrs {sr}, basepri` "
+                           "saved before the raise")
             r.check(f"{f}: the section 0x{base + a0:08x}..0x{base + a1:08x} ({len(inside)} instructions; raised to "
                     f"0x30, restored from the saved value) holds a test and a write ({tests} tests, {loads} loads, "
                     f"{stores} stores) and no call, return or branch out", not bad and tests > 0 and stores > 0,
                     "; ".join(bad) or "no test or no write inside: not a decision")
+            # C1-R6 note 5c: "inside" below is the address range between the raise and the restore; that is the code
+            # that runs raised only while nothing enters the range except through the raise
+            entries = [f"0x{base + a:08x} ({g}) -> 0x{base + t:08x}" for g, a, t in jumps
+                       if a0 < t <= a1 and not (g == f and a0 <= a < a1)]
+            r.check(f"{f}: the section 0x{base + a0:08x}..0x{base + a1:08x} is entered only through its raise (no call or "
+                    f"branch from outside it lands inside it; C1-R6 note 5c)", not entries,
+                    "; ".join(entries) + " — code there would run without the raise, yet counts as inside the section")
             sections.setdefault(f, []).append((i0, i1))
             # C1-R2 A-N2: the decision is about the busy word — its load and its store lie inside this section
             if busy is not None:
-                fl = Flow(f, insns)
                 acc = [word_access(fl, i, *busy) for i in range(i0 + 1, i1)]
                 wl = [base + insns[i0 + 1 + j][0] for j, x in enumerate(acc) if x and x[2] == "word" and x[0] == "load"]
                 ws = [base + insns[i0 + 1 + j][0] for j, x in enumerate(acc) if x and x[2] == "word" and x[0] == "store"]
@@ -1089,10 +1276,22 @@ def masked_check(b, r):
     idle, active = (int(lv[k].group(1)) for k in ("IDLE", "ACTIVE"))
     want = {idle: active, active: idle}
     print(f"    stores to {BUSY_FIELD} (offset 0x{busy[0]:x}) in the build:")
-    outside_plain, unresolved, shapes, n, nx = [], [], [], 0, 0
+    outside_plain, unresolved, shapes, n, nx, passed, ncalls, dead = [], [], [], 0, 0, [], 0, []
     for f, insns in dis.items():
-        fl = Flow(f, insns)
+        fl = flows[f]
         for i, (a, mn, ops) in enumerate(insns):
+            # C1-R6 A6-1: a call (or tail call) made while an argument register holds the word's address hands the word
+            # to code whose stores step 8 reads as through a base pointer (offset 0), not as the word (plant s2h). An
+            # argument register is one the callee may read before writing it (arg_live): a compare-exchange inlined
+            # before a call leaves the word's address in a register the callee never reads
+            ck = call_kind(insns, i, f)
+            if ck is not None:
+                ncalls += 1
+                held = [q for q in ("r0", "r1", "r2", "r3")
+                        if any(v[0] == "off" and busy[0] <= v[1] < busy[0] + busy[1] for v in fl.values(i, q))]
+                live = [q for q in held if ck[0] != "direct" or arg_live(flows, ck[1], q)]
+                if live: passed.append(f"{f} 0x{base + a:08x} {mn} {ops}: {', '.join(live)} = the word's address")
+                elif held: dead.append(f"{f} 0x{base + a:08x} -> {ck[1]}: {', '.join(held)}")
             if not fl.core[i].startswith("str"): continue
             x = word_access(fl, i, *busy)
             if not x: continue
@@ -1118,12 +1317,46 @@ def masked_check(b, r):
     r.check(f"every exclusive store to the busy word ({nx}) is a compare-exchange's: an ldrex of the word, its value "
             f"tested against IDLE ({idle}, the store writes ACTIVE) or ACTIVE ({active}, the store writes IDLE), the "
             f"store on the equal side", nx > 0 and not shapes, "; ".join(shapes) or "no exclusive store to the word")
+    if dead: r.note(f"the word's address left in a register the callee does not read ({len(dead)}): " + "; ".join(dead))
+    r.check(f"no call is made with the busy word's address in an argument register ({ncalls} calls and tail calls read, "
+            f"r0-r3 on every path; C1-R6 A6-1)", not passed,
+            "; ".join(passed) + " — the callee writes the word as through a base pointer, which step 8 does not place")
 
 # C1-R5 A-S2 (a): the busy word in the sources. Every mention of it under patches/ (comments aside) lies in the claim
 # or the let-down, as the word of an __atomic_compare_exchange_n, or in damage_engine_decide (the masked section), or
-# is its one declaration in the context's struct — whatever registers the compiler picks.
-BUSY_CX = ("damage_engine_claim", "damage_engine_letdown")
+# is its one declaration in the context's struct — whatever registers the compiler picks. C1-R6 A6-1: in
+# damage_engine_decide its address is never taken (a helper handed `&ctx->eng_busy` wrote it outside the section and
+# passed step 8: focused read A, plant s2h).
+BUSY_CX =("damage_engine_claim", "damage_engine_letdown")
 BUSY_DECIDE = "damage_engine_decide"
+
+def busy_address_taken(text, s):
+    """C1-R6 A6-1: whether the mention of the word at offset s of (comment-blanked) text is used for its address: an
+    `&` before the member access that names it (`&ctx->eng_busy`, `&(ctx->eng_busy)`, `&((T *)p)->eng_busy`), or a
+    mention not reached through `->` or `.` at all (offsetof and the like: an address made by hand). A binary `&` before
+    it reads as taken too: the rule fails closed."""
+    def back(j):
+        while j > 0 and text[j - 1].isspace(): j -= 1
+        return j
+    j = back(s)
+    if text[j - 2:j] == "->": j -= 2
+    elif text[j - 1:j] == ".": j -= 1
+    else: return True
+    while True:                                   # the postfix expression the member access is made on
+        j = back(j)
+        if j > 0 and (text[j - 1].isalnum() or text[j - 1] == "_"):
+            while j > 0 and (text[j - 1].isalnum() or text[j - 1] == "_"): j -= 1
+        elif j > 0 and text[j - 1] in ")]":
+            close, depth = text[j - 1], 0
+            while j > 0:
+                j -= 1
+                depth += (text[j] == close) - (text[j] == {")": "(", "]": "["}[close])
+                if depth == 0: break
+        elif text[j - 2:j] == "->": j -= 2
+        elif text[j - 1:j] == ".": j -= 1
+        else: break
+    while j > 0 and text[j - 1] == "(": j = back(j - 1)
+    return j > 0 and text[j - 1] == "&" and text[j - 2:j] != "&&"
 
 def c_blank_comments(text):
     """The text with every comment's characters (newlines kept) made spaces, so offsets and lines stay."""
@@ -1164,15 +1397,57 @@ def busy_source_check(r):
                     if not re.search(r"__atomic_compare_exchange_n\s*\(\s*&\s*\w+\s*->\s*$", text[max(0, m.start() - 120):m.start()]):
                         bad.append(f"{at} in {where}: not the word of an __atomic_compare_exchange_n")
                 elif where == BUSY_DECIDE:
-                    pass
+                    # C1-R6 A6-1: the decision reads and writes the word itself; its address leaves the function only
+                    # as a compare-exchange's word in the claim or the let-down
+                    if busy_address_taken(text, m.start()): bad.append(f"{at} in {where}: its address is taken")
                 elif where == "struct" and path.name == "cfw_context.h" and re.fullmatch(r"\s*volatile\s+uint8_t\s+" + BUSY_FIELD + r"\s*;\s*", stmt):
                     pass
                 else:
                     bad.append(f"{at} in {where}")
     r.check(f"the busy word in the sources: {len(seen)} mention(s), each in {' or '.join(BUSY_CX)} as an "
-            f"__atomic_compare_exchange_n's word, in {BUSY_DECIDE}, or its declaration in cfw_context.h ("
+            f"__atomic_compare_exchange_n's word, in {BUSY_DECIDE} with its address not taken, or its declaration in "
+            f"cfw_context.h ("
             + "; ".join(seen) + ")", bool(seen) and not bad, "; ".join(bad) + " — the word is touched only by the claim, "
             "the let-down and the decision (§5.11 row 3)")
 
+def selftest():
+    """The kept tests of steps 7 and 8's readers on synthetic code (C1-R6: note 5a's probe from focused read A, and one
+    case each for A6-1's source rule, A6-2 (a) and (b) and note 5e). `python3 tools/verify.py --selftest`."""
+    def F(rows): return Flow("syn", [(a, mn, ops) for a, mn, ops in rows])
+    ok = []
+    def t(name, got, want): ok.append(got == want); print(f"  {'PASS' if got == want else 'FAIL'}  {name}" + ("" if got == want else f": got {got!r}, want {want!r}"))
+    # note 5a: a conditional return before a byte store through the register the pop would restore
+    fl = F([(0x0, "push", "{r4, lr}"), (0x2, "mov", "r4, r0"), (0x4, "cmp", "r1, #0x0"), (0x6, "it", "eq"),
+            (0x8, "popeq", "{r4, pc}"), (0xa, "strb", "r1, [r4]"), (0xc, "pop", "{r4, pc}")])
+    t("5a: a conditional pop of pc writes nothing on the path that goes on", fl.values(5, "r4"), {("off", 0)})
+    t("5a: so the store is placed (a base pointer at offset 0), not unresolved", word_access(fl, 5, 0xd88, 1), None)
+    # A6-2 (a): a call register a load gives on one path and a movw/movt pair on the other (plant n7g's shape)
+    rows = [(0x0, "push", "{r4, lr}"), (0x2, "cmp", "r0, #0x0"), (0x4, "beq", "0xe <syn+0xe>"), (0x6, "ldr", "r1, [r0, #0x10]"),
+            (0x8, "b", "0x16 <syn+0x16>"), (0xa, "nop", ""), (0xe, "movw", "r1, #0xa565"), (0x12, "movt", "r1, #0x4c"),
+            (0x16, "blx", "r1"), (0x18, "pop", "{r4, pc}")]
+    t("A6-2 a: one path loads the callee: not resolved", call_constant(F(rows), 8, "r1"), None)
+    rows[3] = (0x6, "movw", "r1, #0xa565"); rows[4:5] = [(0x8, "movt", "r1, #0x4c"), (0xc, "b", "0x16 <syn+0x16>")]
+    t("A6-2 a: both paths give the one constant: resolved", call_constant(F(rows), 9, "r1"), 0x004CA565)
+    # A6-2 (b): a call to a global function is read from its relocation; a relocated movw is no constant
+    d = parse_dis("00000000 <f>:\n       0:      \tbl\t0x0 <f> @ imm = #-0x4\n\t\t\t00000000:  R_ARM_THM_CALL\tg\n"
+                  "       4:      \tmovw\tr0, #0xfff0\n\t\t\t00000004:  R_ARM_THM_MOVW_PREL_NC\ttbl\n       8:      \tbx\tlr\n\n"
+                  "0000000c <g>:\n       c:      \tbx\tlr\n")
+    t("A6-2 b: the relocated bl calls g", call_kind(d["f"], 0, "f"), ("direct", "g"))
+    t("A6-2 b: the relocated movw is not a constant", {v[0] for v in Flow("f", d["f"]).values(2, "r0")}, {"other"})
+    # note 5e: the record's entry binds to the call loaded from the record's address plus its offset, and to no other
+    rows = [(0x0, "movw", "r0, #0xb024"), (0x4, "movt", "r0, #0x70"), (0x8, "ldr", "r7, [r0, #0x2c]"), (0xa, "blx", "r7")]
+    t("5e: the call loaded through the record's entry binds", record_load(F(rows), 3, "r7", 0x0070B024, 0x2C), True)
+    rows[2] = (0x8, "ldr", "r7, [r0, #0x28]")
+    t("5e: a call loaded through another offset does not", record_load(F(rows), 3, "r7", 0x0070B024, 0x2C), False)
+    rows[2:4] = [(0x8, "ldr", "r1, [r1]"), (0xa, "ldr", "r7, [r1, #0x2c]"), (0xc, "blx", "r7")]
+    t("5e: nor one loaded from another record", record_load(F(rows), 4, "r7", 0x0070B024, 0x2C), False)
+    # A6-1: the source rule's reading of an address taken
+    for s, want in (("p = &ctx->eng_busy;", True), ("x(&(ctx->eng_busy));", True), ("q = &((T *)p)->eng_busy;", True),
+                    ("n = offsetof(T, eng_busy);", True), ("ctx->eng_busy = 1u;", False), ("if (ctx->eng_busy == 0u)", False),
+                    ("a[i].eng_busy = 0;", False), ("v = c && ctx->eng_busy;", False)):
+        t(f"A6-1: {s!r} takes the address: {want}", busy_address_taken(s, s.index("eng_busy")), want)
+    print(f"selftest: {sum(ok)} of {len(ok)} pass")
+    return 0 if all(ok) else 1
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(selftest() if sys.argv[1:] == ["--selftest"] else main(sys.argv[1:]))
