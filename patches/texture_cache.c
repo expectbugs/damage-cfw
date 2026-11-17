@@ -243,7 +243,11 @@ static int cfw_texture_cache_update(const uint8_t *src, uint32_t len) {
     if (ctx == 0) return -1;
     if (ctx->texture_cache == 0) {
         /* Damage op 5 (damage_ext.c): the session's size, 64 KiB unless asked otherwise. The
-         * v1 window this mode and modes 13/14 address stays the first 64 KiB. */
+         * v1 window this mode and modes 13/14 address stays the first 64 KiB. A release point
+         * between the lease check above and the pointer's publication below (heap 13's malloc,
+         * its mutex taken with no time limit, then the zeroing) leaves a cache with no lease until
+         * the next fresh acquire, mode 11 or a restart: modes 19 and 25 have the same window
+         * (damage_draw.c, damage_cache_write_list; C1-R5 A-N3). */
         uint32_t size = damage_cache_size(ctx);
         uint8_t *cache = (uint8_t *)cfw_heap13_malloc(size);
         if (cache == 0) { damage_refuse(msg, DMG_REF_NO_MEMORY); return -1; }

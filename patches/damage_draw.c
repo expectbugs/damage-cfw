@@ -407,8 +407,14 @@ static int damage_op_string(customCfwContext *ctx, uint8_t *shadow, uint32_t str
  * row "mode 25's inflate"). The lease is checked here for both (C1-R2 A-N1): a release point can land
  * during mode 25's inflate, a lapse noticed on another task or an FB_RELEASE, and take the cache; the
  * write below would then allocate a new cache with no lease, kept until the next fresh acquire. With
- * the check here mode 25 has the window modes 12 and 19 have, the list's bound pass between this
- * check and the allocation, not the inflate's. `msg` is the message whose mode byte a refusal records. Like mode 12 the
+ * the check here mode 25 has the window modes 12 and 19 have, not the inflate's: between this check
+ * and the pointer's publication sit, on a session's first (allocating) write, heap 13's malloc,
+ * which takes the heap's mutex with no time limit, and the zeroing of the whole cache — about the
+ * inflate's length for a 256 KiB cache (modeled, C1-R5 A-N3) — and the entries' check pass on every
+ * write. A release point there leaves a cache with no lease until the next fresh acquire, mode 11 or
+ * a restart; under CACHE_KEEP the next acquire carries it, holding exactly the write the phone sent.
+ * One after the publication takes the new pointer, and the loop's `cache == 0` test refuses the
+ * write (5). `msg` is the message whose mode byte a refusal records. Like mode 12 the
  * whole list is checked first and an all-empty list is a no-op; the cache is allocated at the
  * session's size on the first write that carries data. C1 (§5.6, §5.11 row 3): the writes run under
  * the engine's busy word — allocated before the claim (heap 13's lock is never taken while the word

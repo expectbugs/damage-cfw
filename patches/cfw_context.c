@@ -9,9 +9,16 @@
  * written by another task in between cannot make a live context look stale. Reads only: peek runs
  * from boot on every stock refresh (the copy hook), and after a restart the old block may already
  * belong to stock's allocator. The miss, as §5.9 states it: a context survives when the new boot's
- * first check comes later than the previous boot's last record (a short previous boot). A live
- * context whose last get is 2^31 ticks (~24 days) back would also read as ahead. Shared by peek and
- * by settings_ext.c's faceclaw_context_if_valid, its twin. */
+ * first check comes later than the previous boot's last record (a short previous boot). If the
+ * engine's busy word was held when that restart came (a fault inside a held section), the adopted
+ * context keeps it held, and nothing in the new boot lets it down: every cache write (modes 12, 19,
+ * 25) and every keyframe over an open slot is refused 14 until the glasses restart (C1-R5 A-S1). A
+ * live context whose last get is 2^31 ticks (~24 days) back would also read as ahead — a get comes
+ * with every lease message and every wear event, so that takes 2^31 ticks with neither — and a new
+ * context is then made beside it: the old one's cache (up to 256 KiB) and the new session's must each
+ * fit heap 13's arena as one block, or the new session's cache writes are refused 11 until a restart,
+ * and the old context's slots and scratch stay allocated (C1-R5 A-N4). Shared by peek and by
+ * settings_ext.c's faceclaw_context_if_valid, its twin. */
 static inline int cfw_context_live(const customCfwContext *ctx) {
     if (((uintptr_t)ctx & 3) != 0 || (uintptr_t)ctx - 0x20000000u >= 0x00800000u ||
         ctx->magic != CFW_CTX_MAGIC)
