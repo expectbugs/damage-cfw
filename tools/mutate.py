@@ -537,7 +537,9 @@ def run_masked(work):
         finally:
             os.dup2(saved, 2)
             os.close(saved)
-        dis = subprocess.run([vm.objdump_tool(), "-d", "--no-show-raw-insn", str(pathlib.Path(td) / "patches_main.o")],
+        # with relocations, as verify.py reads the object since C1-R6 A6-2 (b): without them a call to a global
+        # function reads as a call into its caller's middle, and step 8's A6-1 check fails the unmutated base
+        dis = subprocess.run([vm.objdump_tool(), "-dr", "--no-show-raw-insn", str(pathlib.Path(td) / "patches_main.o")],
                              capture_output=True, text=True)
         if dis.returncode != 0:
             return None, "llvm-objdump failed: " + dis.stderr.strip()[-200:]
