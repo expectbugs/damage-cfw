@@ -100,8 +100,12 @@
  *                    3, DMG_FEATURES): run_vectors.py runs a vector carrying a "features" key only on a build
  *                    whose bits are the key's
  *   threadfail 0|1   C1 (F3): 1 makes osThreadNew answer a null handle (bit 1 of `engnull`; the flags kept)
- *   inflatelapse N   C1 (FX3): the next inflate call sets the tick to N and runs the lease check first, as
- *                    another task noticing a lapse during the ui_task's inflate (mode 25's window)
+ *   inflatelapse N [HEX...]  C1 (FX3): the next inflate call sets the tick to N and runs the lease check first, as
+ *                    another task noticing a lapse during the ui_task's inflate (mode 25's window); C1 (FX5,
+ *                    C1-R5 A-N8): then each HEX (at most 4, a whole sid-0x09 request as `settings` takes it)
+ *                    goes through settings_decode_wrapper, as the settings task handling it during the
+ *                    inflate (an FB_RELEASE and a fresh acquire, a FLAGS_SET); "error inflatelapse hex" if one
+ *                    is not hex or there are more than 4
  *   cachepoke OFF HEX  C1 (FX3): bytes into the cache with no close and no generation bump — a planted
  *                    state no cache write can make (close-on-meet); answers nothing, "error cachepoke" with
  *                    no cache or past its end
@@ -218,14 +222,24 @@ static int h_inflate_init2(void *strm, int bits, const char *ver, int size) {
 }
 /* C1 FX3 `inflatelapse N`: the next inflate call first sets the tick to N and runs the lease check, as
  * another task that notices the lapse while the ui_task is inside an inflate (mode 25's window, C1-R2
- * A-N1); then the inflate runs. One call only. */
-static int inflate_lapse;
+ * A-N1); C1 FX5 (C1-R5 A-N8): then the settings requests the command carried go through
+ * settings_decode_wrapper in order, as the settings task handling them during the inflate; then the
+ * inflate runs. One call only. */
+#define INFLATE_DOOR_MSGS 4
+static int inflate_lapse, inflate_door_n;
 static uint32_t inflate_lapse_tick;
+static uint8_t inflate_door_msg[INFLATE_DOOR_MSGS][256];
+static size_t inflate_door_len[INFLATE_DOOR_MSGS];
 static int h_inflate(void *strm, int flush) {
     if (inflate_lapse) {
         inflate_lapse = 0;
         *(volatile uint32_t *)(uintptr_t)FW_MS_TICK_ADDR = inflate_lapse_tick;
         cfw_fb_lease_active();
+        for (int k = 0; k < inflate_door_n; k++) {
+            uint32_t stream[4] = {0, (uint32_t)(uintptr_t)inflate_door_msg[k], (uint32_t)inflate_door_len[k], 0};   /* pb_istream_t */
+            settings_decode_wrapper(stream, 0, 0);
+        }
+        inflate_door_n = 0;
     }
     return inflate((z_streamp)strm, flush);
 }
@@ -665,8 +679,19 @@ int main(void) {
             for (unsigned i = 0; c && i < len && off + i < size; i++) printf("%02x", c[off + i]);
             printf("\n");
         } else if (!strncmp(line, "inflatelapse ", 13)) {
+            char *rest = 0;
+            int ok = 1;
+            inflate_lapse_tick = (uint32_t)strtoul(line + 13, &rest, 10);
+            inflate_door_n = 0;
+            for (char *tok = strtok(rest, " \r\n"); tok; tok = strtok(0, " \r\n")) {
+                if (inflate_door_n == INFLATE_DOOR_MSGS ||
+                    !unhex(tok, inflate_door_msg[inflate_door_n], sizeof inflate_door_msg[0], &inflate_door_len[inflate_door_n])) {
+                    ok = 0; break;
+                }
+                inflate_door_n++;
+            }
+            if (!ok) { inflate_door_n = 0; printf("error inflatelapse hex\n"); continue; }
             inflate_lapse = 1;
-            inflate_lapse_tick = (uint32_t)strtoul(line + 13, 0, 10);
         } else if (!strncmp(line, "cachepoke ", 10)) {
             /* C1 FX3: bytes into the cache with no close and no generation bump — a planted state (a
              * cache write closes every instance whose read ranges it meets, so none can reach it) */

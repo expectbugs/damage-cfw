@@ -74,6 +74,10 @@ flashed or sent to a device. It is display-rendering test tooling.
   sweep found unpinned: no shadow (4) in every shadow mode, §5.5's order where two neighbours both fail, a live
   keyframe that cannot claim the word, a mode 26 dropped for a pending frame, peek writing nothing, the
   allocation refusals (11) and the walk's bounds at the cache's end.
+- C1 FX5 (the lead's rulings on review pass 2, C1-R5 A-N8): `inflatelapse N HEX…` also hands each HEX (at most 4,
+  a whole sid-0x09 request as `settings` takes it) to `settings_decode_wrapper` after the lease check, as the settings
+  task handling it during mode 25's inflate. `test_damage_ext.py` uses it for a release and a fresh acquire, and for a
+  FLAGS_SET of DRAW2 alone, during the inflate: mode 25's list write is then refused 9 and 15, and writes nothing.
 
 ## The vectors
 

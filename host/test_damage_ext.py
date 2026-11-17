@@ -762,6 +762,25 @@ def fx3_checks(check, kf):
           [(rcs(x)[-1], refs(x)[-1], caches(x)) for x in (lines, l2, l3)],
           [(-1, (25, 3), [(0, 0)]), (-1, (25, 3), [(1, 1), (0, 1)]), (-1, (25, 3), [(1, 1), (1, 1)])])
 
+    print("-- C1 FX5 A-N8: mode 25 checks DRAW2 and ZWRITE again after its inflate, after the lease (9, then 15)")
+    # through the inflate door: the settings task handles an FB_RELEASE and a fresh FB_ACQUIRE while the ui_task
+    # inflates (review pass 2 finding 8), so the lease re-check passes with a session that armed nothing; or a
+    # FLAGS_SET that leaves DRAW2 and drops ZWRITE. An acquire while the lease is held is a renewal (the control).
+    fsz = "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ZWRITE).hex()
+    fszk = "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ZWRITE | FLAG_CACHE_KEEP).hex()
+    reacq = f"inflatelapse 1000 {FC_RELEASE.hex()} {FC_ACQUIRE.hex()}"
+    runs = [run(a25 + [fsz, reacq, zw, "dmg"]),
+            run(a25 + [fsz, w19, "dmg", reacq, zw, "dmg"]),
+            run(a25 + [fszk, w19, "dmg", reacq, zw, "dmg"]),
+            run(a25 + [fsz, "inflatelapse 1000 " + control(OP_FLAGS_SET, FLAG_DRAW2).hex(), zw, "dmg"]),
+            run(a25 + [fsz, "inflatelapse 1000 " + FC_ACQUIRE.hex(), zw, "dmg"])]
+    check("a release and a fresh acquire during mode 25's inflate: the list write is refused 9 (DRAW2, after the lease) and"
+          " allocates nothing — with no cache yet; with one, which the release freed; with CACHE_KEEP latched the kept"
+          " cache is not written (gen stays 1); a FLAGS_SET of DRAW2 alone during it: refused 15 (ZWRITE); a renewal"
+          " during it: written (gen 1)",
+          [(rcs(x)[-1], refs(x)[-1] if rcs(x)[-1] else None, caches(x)) for x in runs],
+          [(-1, (25, 9), [(0, 0)]), (-1, (25, 9), [(1, 1), (0, 1)]), (-1, (25, 9), [(1, 1), (1, 1)]),
+           (-1, (25, 15), [(0, 0)]), (0, None, [(1, 1)])])
     print("-- C1 FX3 R2 B: every close of an open instance sets the stale mark (close-on-meet, a live keyframe)")
     # the instance draws step 2 (T 8) when the close lands; nothing else draws after it, so only the mark makes the next
     # hinted batch go whole; the batch after that keeps its hint (the mark is spent)

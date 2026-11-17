@@ -210,6 +210,22 @@ commit.
   hinted batch, the extent's lower clamp (reached only through a planted table, the shim's `cachepoke`: no
   input the checks accept reaches it) and the survival check at the tick's wrap as built. Pin
   **`fa931b60…`**, a 77,368-B block.
+- **Build C1, the fix round after review pass 2 (FX5, 2026-11-17), not flashed — on `c1`:** the lead's rulings
+  (C1-R5 section A; no new mechanism in the firmware). Mode 25's list write checks DRAW2 and ZWRITE again after
+  its inflate, after the lease, in §5.9's order (refused 9, then 15): a release and a fresh acquire during the
+  inflate no longer let the old session's list into a session that armed nothing. `tools/verify.py`: step 8
+  reads what a register holds along the function's control flow (every path; moves, immediate adds, writeback,
+  str/strd spills), fails a store of the busy word's width at offset 0 that it cannot place, requires every
+  exclusive store to the word to have a compare-exchange's shape (an ldrex of it, the value tested against IDLE
+  or ACTIVE, the other value stored on the equal side), and holds a source rule (the word named only in the
+  claim and the let-down as an `__atomic_compare_exchange_n`'s word, in `damage_engine_decide` and in its
+  declaration); step 6 fails a branch site that does not land on the function its description names, or that is
+  a BL or B.W on the installed build and is not one of the same kind, naming the same target, here; step 7 fails a
+  call through a register in Damage's code under the engine thread that it cannot walk, and checks the copy
+  hook's and the refresh hook's walked depths against 0x800 − 56 − 210. Comments name the cache-with-no-lease
+  window (allocation and zeroing), the 2^31-tick gap's two caches in heap 13, and the held word an adopted
+  context keeps (a comment-only commit: the patch set came back byte-identical). The host shim's `inflatelapse`
+  carries settings requests. Pin **`0dab2154…`**; the 50 frozen vectors fill byte-identically.
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).

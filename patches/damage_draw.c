@@ -402,9 +402,12 @@ static int damage_op_string(customCfwContext *ctx, uint8_t *shadow, uint32_t str
 }
 
 /* Mode 19's checks and semantics on an entry list {[off4 u16][len u16][data]}… over the session's
- * cache size — mode 19's own list (gates = 1) and mode 25's inflated one (gates = 0: mode 25 checked
- * the lease and DRAW2 before its inflate, Damage FIRMWARE.md §5.9). One function, not a copy (§5.11
- * row "mode 25's inflate"). The lease is checked here for both (C1-R2 A-N1): a release point can land
+ * cache size — mode 19's own list (zwrite = 0) and mode 25's inflated one (zwrite = 1: mode 25 checked
+ * the lease, DRAW2 and ZWRITE before its inflate, Damage FIRMWARE.md §5.9, and checks all three again
+ * here). One function, not a copy (§5.11 row "mode 25's inflate"). The lease is checked here for both
+ * (C1-R2 A-N1), then DRAW2 for both and ZWRITE for mode 25 (C1-R5 A-N8), in §5.9's order: a release point
+ * clears both flags, and one followed by a fresh acquire during mode 25's inflate passes the lease
+ * check with a session that armed nothing, which the flags then refuse (9, then 15). A release point can land
  * during mode 25's inflate, a lapse noticed on another task or an FB_RELEASE, and take the cache; the
  * write below would then allocate a new cache with no lease, kept until the next fresh acquire. With
  * the check here mode 25 has the window modes 12 and 19 have, not the inflate's: between this check
@@ -421,9 +424,9 @@ static int damage_op_string(customCfwContext *ctx, uint8_t *shadow, uint32_t str
  * is held), each entry closes the open instances whose read ranges it meets before it lands, one
  * bump per message, and every exit after the claim lets the word down. */
 static int damage_cache_write_list(customCfwContext *ctx, const uint8_t *msg, const uint8_t *list, uint32_t listlen,
-                                   int gates) {
-    /* the contract's order: every entry's shape (1), the lease (3), DRAW2 (9), every entry inside the
-     * session's cache (5); a list with no data is then accepted and writes nothing */
+                                   int zwrite) {
+    /* the contract's order: every entry's shape (1), the lease (3), DRAW2 (9), for mode 25 ZWRITE (15),
+     * every entry inside the session's cache (5); a list with no data is then accepted and writes nothing */
     uint32_t pos = 0;
     while (pos < listlen) {
         if (listlen - pos < 4u) { damage_refuse(msg, DMG_REF_LENGTH); return -1; }
@@ -433,7 +436,9 @@ static int damage_cache_write_list(customCfwContext *ctx, const uint8_t *msg, co
         pos += len;
     }
     if (!cfw_fb_lease_active()) { damage_refuse(msg, DMG_REF_NO_LEASE); return -1; }   /* mode 25: again, after its inflate */
-    if (gates && !damage_draw2_armed(ctx)) { damage_refuse(msg, DMG_REF_DRAW2); return -1; }
+    uint32_t flags = ctx->dmg_flags;             /* after the lease check; mode 25: again, after its inflate (A-N8) */
+    if (!(flags & DMG_FLAG_DRAW2)) { damage_refuse(msg, DMG_REF_DRAW2); return -1; }
+    if (zwrite && !(flags & DMG_FLAG_ZWRITE)) { damage_refuse(msg, DMG_REF_FLAG); return -1; }
     uint32_t size = damage_cache_size(ctx);      /* read after the lease check: a lapse it settled took the size */
     int has_data = 0;
     pos = 0;
@@ -486,7 +491,7 @@ static int damage_cache_write_list(customCfwContext *ctx, const uint8_t *msg, co
 
 /* Mode 19: [19]{[off4 u16][len u16][data]}… over the session's cache size. */
 static int damage_op_cache_write(customCfwContext *ctx, const uint8_t *src, uint32_t srclen) {
-    return damage_cache_write_list(ctx, src, src + 1, srclen - 1u, 1);
+    return damage_cache_write_list(ctx, src, src + 1, srclen - 1u, 0);
 }
 
 /* ---- mode 25, the deflated cache write (Damage FIRMWARE.md §5.9, C1) ----------------------------
@@ -494,8 +499,9 @@ static int damage_op_cache_write(customCfwContext *ctx, const uint8_t *src, uint
  * Order: length >= 3 (1) -> not in a batch or a step (8) -> the lease (3) -> DRAW2 (9) -> ZWRITE
  * (15) -> the inflate: its state and the 16 KiB output from arena 13 (11), a stream that does not
  * end cleanly or runs past 16,384 B (13) -> then mode 19's own checks and semantics on the list
- * (damage_cache_write_list: the entries' shape (1), the lease again (3, C1-R2 A-N1), the entries
- * inside the cache (5); an empty list writes nothing and does not bump; one bump per message).
+ * (damage_cache_write_list: the entries' shape (1), the lease again (3, C1-R2 A-N1), DRAW2 and ZWRITE
+ * again (9, 15, C1-R5 A-N8), the entries inside the cache (5); an empty list writes nothing and does
+ * not bump; one bump per message).
  * The top level only, not gated (a cache write, as 12 and 19). A batch or a self-test step refuses
  * it before it gets here (their allow-lists, zlib_glue.c, record 8 as they do for 19, §4); the (8)
  * below is the re-check on the byte that dispatches. Bytes after the stream's end are not read, as
@@ -568,7 +574,7 @@ static int damage_op_zwrite(customCfwContext *ctx, const uint8_t *src, uint32_t 
     unsigned why = DMG_REF_STREAM;
     uint8_t *list = damage_zwrite_inflate(src + 1, srclen - 1u, &got, &why);
     if (list == 0) { damage_refuse(src, why); return -1; }
-    int r = damage_cache_write_list(ctx, src, list, got, 0);
+    int r = damage_cache_write_list(ctx, src, list, got, 1);
     cfw_heap13_free(list);                               /* after the let-down: outside the word */
     return r;
 }
