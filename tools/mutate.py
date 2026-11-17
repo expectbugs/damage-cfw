@@ -104,7 +104,8 @@ EXTRA = [
                              "(void)seen; return __atomic_exchange_n(&ctx->eng_busy, (uint8_t)DMG_BUSY_ACTIVE, "
                              "__ATOMIC_SEQ_CST) == DMG_BUSY_IDLE;")],
       "a claim is ONE compare-exchange IDLE -> ACTIVE (a plain exchange overwrites PENDING, losing a release point)",
-      "T 'a claim while PENDING fails and leaves the word PENDING'; step 8 cannot (an exchange is an exclusive store)",
+      "T 'a claim while PENDING fails and leaves the word PENDING'; step 8 too since C1-R5 A-S2 (the source rule; the "
+      "exclusive store's shape: no compare)",
       arm=True),
     X("decide-unmasked", M, [("    uint32_t saved = damage_mask_raise();\n    uint8_t word = ctx->eng_busy;",
                               "    uint32_t saved = damage_mask_raise();\n    damage_mask_restore(saved);\n"
@@ -115,7 +116,8 @@ EXTRA = [
     X("pending-unsettled", M, [("uint8_t *cache = damage_engine_decide(ctx, DMG_ENG_SETTLE);",
                                 "uint8_t *cache = 0; ctx->eng_busy = DMG_BUSY_IDLE;")],
       "PENDING settled by the holder at its let-down (instances end, the owed cache taken and freed)",
-      "T 'the holder's let-down settles'; step 8 too (a plain store to the word outside the section)", arm=True),
+      "T 'the holder's let-down settles'; step 8 too (a plain store to the word outside the section; since C1-R5 A-S2 "
+      "also the source rule)", arm=True),
     X("pending-no-owe", M, [("        if (op == DMG_ENG_CACHE) ctx->eng_cache_owed = 1;   /* held: the holder settles */",
                              "")],
       "a release point that finds the word held records that the cache goes",

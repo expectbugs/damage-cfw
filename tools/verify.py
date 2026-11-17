@@ -22,7 +22,10 @@ patch list turns it into the custom image. This script proves, on this machine:
      code site that is a BL or B.W prints the symbol its branch lands on in the built object
      (the sources compiled as for steps 7 and 8; C1-R2 A-N3), and FAILS unless it lands on a
      function's entry in the built block (a redirect into a function's middle or out of the
-     block): a person reads the symbols against FORK.md §3.1
+     block): a person reads the symbols against FORK.md §3.1; (C1-R5 A-N6) and FAILS unless it
+     lands on the function its description names ("bl NAME", "b.w NAME"), and a site that is a BL or
+     B.W on the installed build must still be one, of the same kind, its description naming the
+     same target
   7. the display task's stack (Damage FIRMWARE.md §5.2, §5.10; HANDOFF §81 ruling 6):
      the patch sources compiled again with the build's flags plus -fstack-usage into a
      temporary directory (the code must equal the committed block: codegen unchanged),
@@ -36,7 +39,10 @@ patch list turns it into the custom image. This script proves, on this machine:
      constant address walked statically in the stock image as far as direct calls go
      (bl followed, b followed as flow, the sp tracked; calls through a register, calls
      outside the image and recursion listed, not followed) and the exception frames,
-     against its stack
+     against its stack; (C1-R5 A-N7) a call through a register in Damage's own code under
+     the thread whose constant is not found FAILS, and the copy hook and the refresh hook,
+     with the stock code they call walked the same way, are each checked against
+     0x800 - 56 - 210
   8. the masked section (Damage FIRMWARE.md §5.11 row 3; COMMON's bound): every
      function of that object holding `msr basepri` is disassembled (llvm-objdump) and
      printed; between each raise and its restore there must be a test and a write and no
@@ -44,7 +50,14 @@ patch list turns it into the custom image. This script proves, on this machine:
      the load AND the store of the engine's busy word itself (its offset from a probe compile
      of cfw_context.h) inside each section; every other store to that word in the build is
      listed, and one that is not an exclusive store (a claim's or a let-down's compare-
-     exchange) outside the masked section FAILS
+     exchange) outside the masked section FAILS; (C1-R5 A-S2) what a register holds is read
+     back along the function's control flow (every path, through moves, adds, writeback and
+     stack spills), a store of the word's width at offset 0 through a register that walk
+     cannot read FAILS, every exclusive store to the word must have a compare-exchange's
+     shape (an ldrex of it, the value tested against IDLE or ACTIVE, the other value
+     stored on the equal side), and in the sources the word is named only in the claim and
+     the let-down (as an __atomic_compare_exchange_n's word), in damage_engine_decide, and
+     in its declaration
 
     python3 tools/verify.py                       # stock image at ./g2_2.2.6.10.bin
     python3 tools/verify.py --stock PATH --no-regen
@@ -230,7 +243,7 @@ def main(argv):
         else:
             inst_sites = code_sites(inst_spec["patches"])
     cand_sites = code_sites(spec["patches"])
-    new_sites, changed = [], 0
+    new_sites, changed, named_bad, kind_bad = [], 0, [], []
     for p in spec["patches"]:
         off = p["offset"]
         if p["old"] == "":
@@ -259,6 +272,25 @@ def main(argv):
                 print(f"               {br[0]} -> 0x{br[1]:08x} {where}")
                 if land is None or land[1] != 0:
                     off_entry.append(f"0x{run:08x} {br[0]} -> 0x{br[1]:08x} {where}")
+                # C1-R5 A-N6: the symbol it lands on is the one its description names
+                want = desc_target(p["desc"])
+                if want is None:
+                    named_bad.append(f"0x{run:08x} {br[0]}: its description names no target ({p['desc']!r})")
+                elif land is not None and blob_syms is not None and (want != (br[0], land[0])):
+                    named_bad.append(f"0x{run:08x} {br[0]} lands on {land[0]}, its description names {want[0]} {want[1]}")
+            # C1-R5 A-N6: against the installed build's same site — a direct call or branch stays one, of the same
+            # kind, and its description names the same target
+            q = inst_sites.get(off) if inst_sites is not None and off in cand_sites else None
+            if q is not None and len(q["old"]) == len(p["old"]):
+                ib = thumb_branch(bytes.fromhex(q["new"]), run)
+                if ib is not None:
+                    if br is None or br[0] != ib[0]:
+                        kind_bad.append(f"0x{run:08x}: a {ib[0]} on the installed build, "
+                                        + ("not a BL or B.W here (a BLX, a conditional branch or other bytes)" if br is None
+                                           else f"a {br[0]} here"))
+                    elif desc_target(q["desc"]) != desc_target(p["desc"]):
+                        kind_bad.append(f"0x{run:08x}: the installed build's description names "
+                                        f"{desc_target(q['desc'])}, this one's {desc_target(p['desc'])}")
         else:
             print(f"    metadata @file 0x{off:07x}  {p['desc']}")
     if not funcs: r.note(f"decompile corpus not found at {corpus_path}: function names omitted")
@@ -274,6 +306,13 @@ def main(argv):
     r.check(f"every code site that is a BL or B.W lands on a function's entry in the built block ({branch_sites} "
             f"branch sites, each printed with its symbol)", blob_syms is not None and not off_entry,
             "; ".join(off_entry) or "the built object was not compiled: no symbols")
+    r.check(f"every branch site lands on the function its description names ({branch_sites} sites; C1-R5 A-N6)",
+            blob_syms is not None and branch_sites > 0 and not named_bad,
+            "; ".join(named_bad) or "the built object was not compiled: no symbols")
+    if inst_sites is not None:
+        r.check("every code site that is a direct call or branch on the installed build is one here, of the same kind, "
+                "its description naming the same target (C1-R5 A-N6)", not kind_bad, "; ".join(kind_bad) +
+                " — a person reviews the change against FORK.md §3.1")
 
     if built is not None:
         # the stock main app's code, for step 7's walk of the stock code Damage calls: file offsets
@@ -352,6 +391,16 @@ def thumb_branch(b, pc):
     i1, i2 = 1 - (((hw2 >> 13) & 1) ^ s), 1 - (((hw2 >> 11) & 1) ^ s)
     off = (s << 24) | (i1 << 23) | (i2 << 22) | ((hw1 & 0x3FF) << 12) | ((hw2 & 0x7FF) << 1)
     return kind, pc + 4 + (off - (1 << 25) if s else off)
+
+# C1-R5 A-N6: the target a site's description names — "bl NAME …" or "b.w NAME …", as patches/patch_compress.py writes
+# them beside each enc_bl / enc_bw. One description predates that form; its target is read here by name (a person read
+# patch_compress.py: enc_bw(EVENAI_ENTRY_SITE, evenai_entry_addr), the trampoline faceclaw_evenai_display_entry).
+DESC_TARGETS = {"even_ai_display_ctrl entry -> conditional Faceclaw lease trampoline": ("b.w", "faceclaw_evenai_display_entry")}
+
+def desc_target(desc):
+    """(kind, symbol) a site's description names, else None."""
+    m = re.match(r"(bl|b\.w)\s+([A-Za-z_]\w*)", desc)
+    return (m.group(1), m.group(2)) if m else DESC_TARGETS.get(desc)
 
 def symbol_at(syms, a):
     """(name, offset into it) of the built block's function holding run address a, else None."""
@@ -571,12 +620,34 @@ class StockWalk:
         self.memo[entry] = (best[0], best[1], returns)
         return self.memo[entry]
 
-def damage_worst(root, calls, fr, dis, walk):
+# C1-R5 A-N7: a call through a register in Damage code whose callee is read from a stock record rather than built from
+# a constant, resolved by name (a person read the source): damage_refresh_hook's partial path calls the active panel
+# record's +0x2C entry (damage_ext.c: `*(panel_partial_fn *)(ops + 0x2cu)`, taken only when ops == DMG_PANEL_JBD4010),
+# so its callee is the word at DMG_PANEL_JBD4010 + 0x2C in the stock image (JBD4010 FUN_00592CB4, damage_ext.c's
+# comment). Each entry answers ONE such call in its function; a second one is not resolved.
+RECORD_CALLS = {"damage_refresh_hook": ("DMG_PANEL_JBD4010", 0x2C, "damage_ext.c")}
+
+def record_calls(code):
+    """{function: [stock entry]} for RECORD_CALLS, the record's address read from its define in the patch source and
+    the entry from the stock image; raises when either is not found."""
+    out = {}
+    for f, (name, off, src) in RECORD_CALLS.items():
+        m = re.search(rf"^#define\s+{name}\s+(0x[0-9a-fA-F]+)u?\b", (PATCHES / src).read_text(), re.M)
+        if not m: raise RuntimeError(f"{name} not found in patches/{src}")
+        a = int(m.group(1), 16) + off
+        if not (code.inside(a) and code.inside(a + 3)): raise RuntimeError(f"{name} + 0x{off:x} = 0x{a:08x} is not in the stock app")
+        out[f] = [int.from_bytes(code.raw[a - code.base:a - code.base + 4], "little")]
+    return out
+
+def damage_worst(root, calls, fr, dis, walk, named=None):
     """The deepest stack under the Damage function `root`: along every static Damage chain from it, the
     frames so far plus, at each call through a register to a constant stock address, that stock code's
-    walked chain. (bytes, chain, listed) — listed: register calls with no constant, and what the stock walk
-    listed. Raises for a cycle or a frame the build does not bound."""
-    listed, memo, onpath = [], {}, set()
+    walked chain. (bytes, chain, listed, unresolved) — listed: what the stock walk listed (stock code's own calls
+    through a register, calls outside the app, recursion); unresolved: Damage code's calls through a register whose
+    constant was not found, which the total cannot count (C1-R5 A-N7: a check FAILS on them). Raises for a cycle or
+    a frame the build does not bound."""
+    listed, unresolved, memo, onpath = [], [], {}, set()
+    named = {f: list(v) for f, v in (named or {}).items()}
     def go(f):
         if f in memo: return memo[f]
         if f in onpath: raise RuntimeError(f"a cycle in the static call graph through {f}: unbounded")
@@ -590,8 +661,11 @@ def damage_worst(root, calls, fr, dis, walk):
             if mn.startswith("blx") or (mn.startswith("bx") and "lr" not in ops):
                 reg = ops.split()[0] if ops else "?"
                 k = reg_constant_fn(insns, i, reg)
+                if k is None and walk is not None and named.get(f):
+                    k = named[f].pop(0)
+                    listed.append(f"{f}: {mn} {reg} = 0x{k:08x} (a stock record's entry, resolved by name: RECORD_CALLS)")
                 if k is None or walk is None:
-                    listed.append(f"{f}: {mn} {reg}" + (f" = 0x{k:08x}" if k is not None else "") + " (not walked)"); continue
+                    unresolved.append(f"{f}: {mn} {reg}" + (f" = 0x{k:08x}" if k is not None else "") + " (not walked)"); continue
                 s = walk.fn(k & ~1)
                 if size + s[0] > best[0]: best = (size + s[0], [f"{f} {size}", f"stock 0x{k & ~1:08x} {s[0]}"] + s[1][1:])
         for c in sorted(calls.get(f, ())):
@@ -601,7 +675,7 @@ def damage_worst(root, calls, fr, dis, walk):
         memo[f] = best
         return best
     w = go(root)
-    return w[0], w[1], listed + (walk.listed if walk else [])
+    return w[0], w[1], listed + (walk.listed if walk else []), unresolved
 
 def stack_check(b, r):
     fr = frames(b["su"])
@@ -695,84 +769,241 @@ def stack_check(b, r):
         r.check(f"the engine thread's stack: {tw[0]} B (its Damage frames and the stock code it calls, walked) + "
                 f"{EXC_FRAMES} exception frames = {total} B <= {room} B ({m.group(1)} less the top's {THREAD_TOP_ROUND}-B "
                 f"round-down; an estimate, graded I as §5.2's)", total <= room, f"{total - room} B over")
-        # the class, as notes: the other Damage code on the display task with the stock code it calls walked
-        # the same way (not checks: C1-R1 item 5 bounds Damage's own chain under the hook, above)
+        # C1-R5 A-N7: a call through a register in Damage's own code under the thread whose constant was not found
+        # is stock code the total does not count
+        r.check(f"every call through a register in Damage's code under the engine thread is walked ({len(tw[3])} not)",
+                not tw[3], "; ".join(tw[3]) + " — its callee's stack is not in the total")
         sc = StockWalk(code).fn(STOCK_COPY - 1)
         r.note(f"cross-check of the stock walk: the stock copy 0x{STOCK_COPY - 1:08x} walks to {sc[0]} B "
                f"(§5.2's figure, used above: {STOCK_COPY_CHAIN})")
+        # C1-R5 A-N7: the Damage code the display task calls at its copy and refresh sites (both in the task's
+        # FUN_00473C44, frame TASK_FRAME), with the stock code it calls at a constant address walked the same way,
+        # is checked against the task's stack, as the thread is: 0x800 - 56 - 210
+        bound = TASK_STACK - TASK_FRAME - EXC_FRAMES
         for root in (HOOK, REFRESH_HOOK):
-            if root not in fr: continue
-            dw = damage_worst(root, calls, fr, dis, StockWalk(code))
-            r.note(f"{root} with the stock code it calls at a constant address walked (not a check): {dw[0]} B = "
-                   + " -> ".join(dw[1]) + f"; {len(dw[2])} sites listed, not followed")
+            if root not in fr:
+                r.check(f"{root} has a frame in the build", False, "no -fstack-usage frame"); continue
+            dw = damage_worst(root, calls, fr, dis, StockWalk(code), record_calls(code))
+            r.note(f"{root} with the stock code it calls at a constant address walked: {dw[0]} B = "
+                   + " -> ".join(dw[1]) + f"; {len(dw[2])} stock sites listed, not followed")
+            r.check(f"{root}'s walked depth {dw[0]} B <= {bound} B = 0x{TASK_STACK:x} - {TASK_FRAME} task frame - "
+                    f"{EXC_FRAMES} exception frames (an estimate, graded I as §5.2's), every call through a register in "
+                    f"its Damage code walked ({len(dw[3])} not)", dw[0] <= bound and not dw[3],
+                    (f"{dw[0] - bound} B over; " if dw[0] > bound else "") + "; ".join(dw[3]))
         r.note(f"the stock walk decoded {len(code.insn):,} instructions in {code.decodes} windows")
     except (RuntimeError, KeyError, subprocess.CalledProcessError, OSError) as exc:
         r.check("the engine thread's stack walk", False, f"{type(exc).__name__}: {exc}")
 
-# C1-R2 A-N2: which loads and stores reach the busy word. A memory operand [rN, #imm] (or [rN], or a post-indexed
-# [rN], #k) addresses imm plus what rN holds over the struct's base: an `add rN, rM, #k` found by a back search in
-# code order (through a `mov` and one spill to a stack slot), else 0 — rN taken as the struct's base. So
-# `ldrb r2, [r0, #0xd88]` and `addw r6, r4, #0xd88 … strexb r1, r0, [r6]` both reach offset 0xd88. A register
-# whose value the search does not find is taken as a base; an exclusive store through one is listed as not
-# resolved (a person reads it).
-ACCESS = re.compile(r"^(ldr|str)(ex)?(b|h|d|sb|sh)?" + COND + r"?$")
+# C1-R2 A-N2, C1-R5 A-S2: which loads and stores reach the busy word. A memory operand [rN, #imm] (or [rN], or a
+# post-indexed [rN], #k) addresses imm plus what rN holds. What rN holds is read back along the function's control flow
+# (Flow below: every path that reaches the access, not code order — a code-order search stopped at another path's
+# epilogue or at a spill it could not follow, and passed a store it could not place, review pass 2 finding 2), through
+# moves, adds and subtracts of an immediate, writeback, and spills to stack slots (str and strd). Each path ends at a
+# base pointer (the function's argument, a call's result, a pointer loaded from memory: the struct's base, offset 0),
+# a constant, the stack or a pc-relative address (not the struct), a base plus a register (an element of an array or a
+# buffer: the compiler reaches a field at a constant offset with an immediate, which the step checks the word's offset
+# fits), or something the walk cannot read (a call-clobbered register, a value a pop restored, any other operation).
+IS_CALL = re.compile(r"^blx?" + COND + r"?$")
+SP_SLOT = re.compile(r"^\[sp(?:,\s*#(0x[0-9a-f]+|\d+))?\]$")
+MEM = re.compile(r"\[([^\]]*)\](!?)(?:\s*,\s*#(-?0x[0-9a-f]+|-?\d+))?")
+CALL_CLOBBERED = ("r0", "r1", "r2", "r3", "r12", "lr")
 WIDTH = {None: 4, "b": 1, "sb": 1, "h": 2, "sh": 2, "d": 8}
-NO_DEST = re.compile(r"^(str|stm|push|vst|cmp|cmn|tst|teq|it|dmb|dsb|isb|nop|cbz|cbnz|msr|clrex|pld|bkpt|udf|svc|"
-                     r"b|bl|bx|blx)" + COND + r"?$")
+ACCESS = re.compile(r"^(ldr|str)(ex)?(b|h|d|sb|sh)?$")
+NO_DEST = re.compile(r"^(str\w*|stm\w*|push|vst\w*|cmp|cmn|tst|teq|it[te]*|dmb|dsb|isb|nop|cbz|cbnz|msr|clrex|pld|bkpt|"
+                     r"udf|svc|b|bx|wfi|wfe|sev|cpsie|cpsid)$")
 
-def reg_offset(insns, i, reg, depth=0):
-    """What `reg` holds over a struct's base before instruction i: the immediate of the `add reg, rM, #k` that
-    last wrote it (in code order), followed through `mov reg, rM` and `ldr reg, [sp, #k]` back to the
-    matching `str rM, [sp, #k]`; None when the last write is anything else or none is found."""
-    if depth > 4: return None
-    for j in range(i - 1, -1, -1):
-        _, mn, ops = insns[j]
+class Flow:
+    """One function of the build as llvm-objdump lists it, with each instruction's predecessors: the fallthrough
+    (none after an unconditional b, bx, a pop or ldm of pc, a load of pc), the branches inside the function, and an
+    IT block's instructions marked conditional (a conditional write may or may not happen; a conditional return
+    falls through). Calls return. Read by `values` and `exclusive_shape` (C1-R5 A-S2)."""
+    LIMIT = 200000                          # search steps per question; past it the answer is "unknown" (a FAIL)
+    def __init__(self, name, insns):
+        self.name, self.insns, n = name, insns, len(insns)
+        self.pred, self.cond, self.core = [[] for _ in range(n)], [False] * n, []
+        self.at = {a: i for i, (a, _, _) in enumerate(insns)}
+        self.memo, self.target = {}, [None] * n
+        left = 0
+        for i, (a, mn, ops) in enumerate(insns):
+            b = re.sub(r"\.(w|n)$", "", mn)
+            if left: self.cond[i], left = True, left - 1
+            m = re.fullmatch(r"it([te]{0,3})", b)
+            if m: left = 1 + len(m.group(1))
+            core = re.sub(COND + r"$", "", b) if self.cond[i] else b
+            self.core.append(core)
+            t = branch_target(mn, ops)
+            if t and not IS_CALL.match(b) and t[1] == name and t[0] in self.at:
+                self.target[i] = self.at[t[0]]
+                self.pred[self.at[t[0]]].append(i)
+            ends = not self.cond[i] and (b in ("b", "bx", "udf", "bkpt") or
+                                         (b.startswith(("pop", "ldm")) and re.search(r"\bpc\b", ops) is not None) or
+                                         (b.startswith("ldr") and ops.startswith("pc")))
+            if not ends and i + 1 < n: self.pred[i + 1].append(i)
+
+    def effect(self, i, loc):
+        """How instruction i writes `loc` (a register, or ("slot", k): the stack word at sp + k): None when it does
+        not; ("copy", src, k): loc = src + k; ("root",): a base pointer; ("const", k); ("other", why): not an
+        address off a struct's base; ("index", why): a base plus a register; ("unknown", why)."""
+        a, mn, ops = self.insns[i]
+        c = self.core[i]
         o = [x.strip() for x in ops.split(",")]
-        base = re.sub(r"\.(w|n)$", "", mn)
-        if base in ("bl", "blx") and reg in ("r0", "r1", "r2", "r3", "r12", "lr"): return None   # a call writes them
-        if base.startswith(("pop", "ldm")) and re.search(rf"[{{,]\s*{reg}\s*[,}}]", ops): return None
-        if base.startswith("ldrd") and len(o) > 1 and o[1] == reg: return None
-        if base.startswith(("strex", "ldrex")) and o and o[0] == reg: return None
-        if not o or o[0] != reg or NO_DEST.match(base): continue
-        if base in ("add", "addw") and len(o) == 3 and o[2].startswith("#"):
-            return int(o[2].lstrip("#"), 0)
-        if base == "mov" and len(o) == 2 and re.fullmatch(r"r\d+|lr", o[1]):
-            return reg_offset(insns, j, o[1], depth + 1)
-        m = re.fullmatch(r"\[sp(?:, #(0x[0-9a-f]+|\d+))?\]", ", ".join(o[1:]))
-        if base == "ldr" and m:
-            slot = int(m.group(1), 0) if m.group(1) else 0
-            for k in range(j - 1, -1, -1):
-                _, mk, ok = insns[k]
-                q = [x.strip() for x in ok.split(",")]
-                mm = re.fullmatch(r"\[sp(?:, #(0x[0-9a-f]+|\d+))?\]", ", ".join(q[1:]))
-                if re.sub(r"\.(w|n)$", "", mk) == "str" and mm and (int(mm.group(1), 0) if mm.group(1) else 0) == slot:
-                    return reg_offset(insns, k, q[0], depth + 1)
+        where = f"0x{a:x} {mn} {ops}"
+        mem = MEM.search(ops)
+        if isinstance(loc, tuple):                            # a stack slot: written by a store to [sp, #k]
+            if not (c.startswith("str") and mem and SP_SLOT.match("[" + mem.group(1) + "]") and not mem.group(2)
+                    and mem.group(3) is None):
+                return None
+            k = int(SP_SLOT.match("[" + mem.group(1) + "]").group(1) or "0", 0)
+            if c == "str" and k == loc[1]: return ("copy", o[0], 0)
+            if c == "strd" and k == loc[1]: return ("copy", o[0], 0)
+            if c == "strd" and k + 4 == loc[1]: return ("copy", o[1], 0)
+            w = {"strb": 1, "strh": 2, "strd": 8}.get(c, 4)
+            if k < loc[1] + 4 and loc[1] < k + w: return ("unknown", f"{where}: a part of the slot")
             return None
-        return None
-    return None
+        if IS_CALL.match(c):
+            if loc not in CALL_CLOBBERED: return None
+            return ("root",) if loc == "r0" else ("unknown", f"{where}: the call writes {loc}")
+        if c.startswith(("pop", "ldm")):
+            if not re.search(rf"[{{,]\s*{loc}\s*[,}}]", ops): return None
+            return ("unknown", f"{where}: restored") if (c.startswith("pop") or o[0].startswith("sp")) else ("root",)
+        acc = ACCESS.match(c)
+        if acc and mem:
+            base = [x.strip() for x in mem.group(1).split(",")]
+            wb = mem.group(2) == "!" or mem.group(3) is not None
+            if wb and base[0] == loc:                          # writeback: the base moves by the immediate
+                k = int(mem.group(3), 0) if mem.group(3) is not None else (int(base[1].lstrip("#"), 0) if len(base) > 1 else 0)
+                return ("copy", loc, k)
+            if acc.group(1) == "str":
+                return ("other", "a status") if acc.group(2) and o[0] == loc else None
+            dests = o[:2] if acc.group(3) == "d" else o[:1]
+            if loc not in dests: return None
+            if acc.group(2): return ("root",)                 # ldrex: a value loaded
+            if base[0] == "pc": return ("other", "a literal")
+            if base[0] == "sp" and not wb and acc.group(3) in (None, "d") and len(base) <= 2:
+                k = int(base[1].lstrip("#"), 0) if len(base) == 2 else 0
+                return ("copy", ("slot", k + (4 if acc.group(3) == "d" and loc == o[1] else 0)), 0)
+            if base[0] == "sp": return ("unknown", f"{where}: from the stack")
+            return ("root",)
+        if not o or o[0] != loc or NO_DEST.match(c): return None
+        if c in ("mov", "movs") and len(o) == 2:
+            if o[1] == "sp": return ("other", "the stack")
+            if re.fullmatch(r"r\d+|lr", o[1]): return ("copy", o[1], 0)
+        if c in ("mov", "movs", "movw") and len(o) == 2 and o[1].startswith("#"): return ("const", int(o[1].lstrip("#"), 0) & 0xFFFFFFFF)
+        if c in ("mvn", "mvns") and len(o) == 2 and o[1].startswith("#"): return ("const", ~int(o[1].lstrip("#"), 0) & 0xFFFFFFFF)
+        if c in ("movt", "adr"): return ("other", "a constant")
+        if c in ("add", "adds", "addw", "sub", "subs", "subw"):
+            sign = -1 if c.startswith("sub") else 1
+            if len(o) == 3 and o[2].startswith("#"):
+                if o[1] in ("sp", "pc"): return ("other", "the stack" if o[1] == "sp" else "pc-relative")
+                return ("copy", o[1], sign * int(o[2].lstrip("#"), 0))
+            if len(o) == 2 and o[1].startswith("#"): return ("copy", loc, sign * int(o[1].lstrip("#"), 0))
+            if "sp" in o[1:] or "pc" in o[1:]: return ("other", "the stack" if "sp" in o[1:] else "pc-relative")
+            return ("index", where)
+        if c in ("mla", "mls"): return ("index", where)
+        return ("unknown", where)
 
-def word_access(insns, i, off, size):
-    """("load" | "store", exclusive, resolved) when instruction i reads or writes bytes that overlap
-    [off, off + size) of the struct its base register points at, else None. `resolved` is False for an
-    exclusive access of the word's own width through a register whose value the back search did not
-    find (it may or may not be the word)."""
-    _, mn, ops = insns[i]
-    m = ACCESS.match(re.sub(r"\.(w|n)$", "", mn))
-    if not m: return None
-    mem = re.search(r"\[([^\]]*)\]", ops)
-    if not mem: return None
+    def values(self, i, loc, delta=0):
+        """What `loc` holds, plus delta, just before instruction i, along every path back: a set of ("off", d) — a
+        base pointer plus d —, ("const", k), ("other", why), ("index", why), ("unknown", why)."""
+        key0 = (i, loc)
+        if key0 not in self.memo:
+            out, seen, work, steps = set(), {}, [(i, loc, 0)], 0
+            while work:
+                j, l, d = work.pop()
+                if (j, l) in seen:
+                    if seen[(j, l)] != d: out.add(("index", "a value that changes around a loop"))
+                    continue
+                seen[(j, l)] = d
+                steps += 1
+                if steps > self.LIMIT: out.add(("unknown", "the walk was cut")); break
+                if j == 0:                                    # the function's entry: an argument
+                    out.add(("unknown", "a stack slot read before any store") if isinstance(l, tuple) else ("off", d))
+                for p in self.pred[j]:
+                    e = self.effect(p, l)
+                    if e is None or self.cond[p]: work.append((p, l, d))   # not written, or only when its condition holds
+                    if e is None: continue
+                    if e[0] == "copy": work.append((p, e[1], d + e[2]))
+                    elif e[0] == "root": out.add(("off", d))
+                    elif e[0] == "const": out.add(("const", (e[1] + d) & 0xFFFFFFFF))
+                    else: out.add(e)
+            self.memo[key0] = frozenset(out)
+        return {(("off", v[1] + delta) if v[0] == "off" else ("const", (v[1] + delta) & 0xFFFFFFFF) if v[0] == "const"
+                 else v) for v in self.memo[key0]}
+
+def word_access(fl, i, off, size):
+    """("load" | "store", exclusive, "word" | "unresolved") when instruction i of Flow fl reads or writes bytes that
+    overlap [off, off + size) of a struct its base register points at ("word"), or when it is an access of the word's
+    own width at offset 0 through a register the walk cannot read on some path ("unresolved": it may be the word;
+    C1-R5 A-S2); else None. A register offset ([rN, rM]) is an element of an array, not a field (the step checks the
+    word's offset fits an immediate)."""
+    _, mn, ops = fl.insns[i]
+    m = ACCESS.match(fl.core[i])
+    mem = MEM.search(ops)
+    if not m or not mem: return None
     parts = [x.strip() for x in mem.group(1).split(",")]
     if parts[0] in ("sp", "pc"): return None
     if len(parts) == 1: imm = 0
     elif parts[1].startswith("#"): imm = int(parts[1][1:], 0)
-    else: return None                                    # a register offset: not a field access
-    k = reg_offset(insns, i, parts[0])
-    kind, ex = ("load" if m.group(1) == "ldr" else "store"), bool(m.group(2))
-    if k is None and ex and imm == 0 and WIDTH[m.group(3)] == size:
-        return (kind, ex, False)          # the C reaches the word only by its own width: a wider exclusive is another field
-    a = (k or 0) + imm
-    if a < off + size and off < a + WIDTH[m.group(3)]: return (kind, ex, True)
+    else: return None
+    kind, ex, w = ("load" if m.group(1) == "ldr" else "store"), bool(m.group(2)), WIDTH[m.group(3)]
+    vals = fl.values(i, parts[0], imm)
+    if any(v[0] == "off" and v[1] < off + size and off < v[1] + w for v in vals): return (kind, ex, "word")
+    if w == size and imm == 0 and any(v[0] == "unknown" for v in vals): return (kind, ex, "unresolved")
     return None
+
+def exclusive_shape(fl, i, off, size, want):
+    """C1-R5 A-S2 (c): the exclusive store at i is a compare-exchange's. Along every path back from it (at most 64
+    paths of 64 instructions), the nearest ldrex of the word, with no other exclusive store and no call between;
+    on the path the ldrex's register is tested against an immediate (cmp rV, #k; or cbz / cbnz rV for 0) before it
+    is written again, and the path leaves the test on its EQUAL side; k is IDLE or ACTIVE (`want`: {k: the value a
+    store after that test must write}) and the register the store writes holds that value on every path. Returns
+    the problems ([] = the shape holds)."""
+    probs, paths, stack = [], [], [[i]]
+    while stack:
+        path = stack.pop()
+        j = path[-1]
+        if j != i:
+            c = fl.core[j]
+            x = word_access(fl, j, off, size) if c.startswith("ldrex") else None
+            if x and x[2] == "word": paths.append(path); continue
+            if c.startswith("strex") or IS_CALL.match(c):
+                probs.append(f"0x{fl.insns[j][0]:x} {fl.insns[j][1]} comes before any ldrex of the word on a path"); continue
+        if len(path) > 64 or not fl.pred[j]:
+            probs.append(f"no ldrex of the word within 64 instructions on a path back from 0x{fl.insns[i][0]:x}"); continue
+        for p in fl.pred[j]:
+            if p not in path: stack.append(path + [p])
+        if len(paths) + len(stack) > 64:
+            probs.append("more than 64 paths back: the shape is not read"); break
+    o = [x.strip() for x in fl.insns[i][2].split(",")]
+    stored = fl.values(i, o[1])
+    for path in paths:
+        fwd = path[::-1]                                         # ldrex ... store
+        rv = [x.strip() for x in fl.insns[fwd[0]][2].split(",")][0]
+        k = side = None
+        for n, j in enumerate(fwd[1:-1], 1):
+            c, ops = fl.core[j], fl.insns[j][2]
+            q = [x.strip() for x in ops.split(",")]
+            if k is None:
+                if c in ("cbz", "cbnz") and q[0] == rv:
+                    k, taken = 0, fl.target[j] == fwd[n + 1] and fwd[n + 1] != j + 1
+                    side = taken == (c == "cbz")
+                    break
+                if c == "cmp" and len(q) == 2 and q[0] == rv and q[1].startswith("#"):
+                    k = int(q[1].lstrip("#"), 0); continue
+                if fl.effect(j, rv) is not None: break
+            elif re.fullmatch(r"b(eq|ne)", c) and not fl.cond[j]:
+                taken = fl.target[j] == fwd[n + 1] and fwd[n + 1] != j + 1
+                side = taken == (c == "beq")
+                break
+            elif c.startswith(("cmp", "cmn", "tst", "teq", "it")) or c.startswith("b") and fl.target[j] is not None:
+                break                                            # the flags change, or a branch on another test
+        where = f"the path 0x{fl.insns[fwd[0]][0]:x} .. 0x{fl.insns[i][0]:x}"
+        if k is None or side is None: probs.append(f"{where}: the loaded value is not tested against an immediate before the store")
+        elif not side: probs.append(f"{where}: the store runs when the loaded value differs from {k}")
+        elif k not in want: probs.append(f"{where}: the loaded value is compared with {k}, neither IDLE nor ACTIVE")
+        elif stored != {("const", want[k])}: probs.append(f"{where}: compared with {k}, the store writes "
+                                                         f"{sorted(map(str, stored))}, not {want[k]}")
+    return probs
 
 def masked_check(b, r):
     dis = parse_dis(b["dis"])
@@ -826,40 +1057,122 @@ def masked_check(b, r):
             sections.setdefault(f, []).append((i0, i1))
             # C1-R2 A-N2: the decision is about the busy word — its load and its store lie inside this section
             if busy is not None:
-                acc = [word_access(insns, i, *busy) for i in range(i0 + 1, i1)]
-                wl = [base + insns[i0 + 1 + j][0] for j, x in enumerate(acc) if x and x[2] and x[0] == "load"]
-                ws = [base + insns[i0 + 1 + j][0] for j, x in enumerate(acc) if x and x[2] and x[0] == "store"]
+                fl = Flow(f, insns)
+                acc = [word_access(fl, i, *busy) for i in range(i0 + 1, i1)]
+                wl = [base + insns[i0 + 1 + j][0] for j, x in enumerate(acc) if x and x[2] == "word" and x[0] == "load"]
+                ws = [base + insns[i0 + 1 + j][0] for j, x in enumerate(acc) if x and x[2] == "word" and x[0] == "store"]
                 r.check(f"{f}: the section loads and stores the busy word itself ({BUSY_FIELD}, offset 0x{busy[0]:x}, "
                         f"{busy[1]} B): {len(wl)} load(s) at " + (", ".join(f"0x{a:08x}" for a in wl) or "-") +
                         f"; {len(ws)} store(s) at " + (", ".join(f"0x{a:08x}" for a in ws) or "-"), bool(wl) and bool(ws),
                         "the section's test or write is not on the word: a read hoisted out of the section, or a store "
                         "to another byte, decides nothing about the word")
     r.check(f"the build has its masked section ({found} function(s) hold `msr basepri`)", found >= 1)
+    busy_source_check(r)
     if busy is None:
         r.check(f"the stores to the busy word ({BUSY_FIELD}) listed", False, "its offset was not found (the probe compile)")
         return
+    # C1-R5 A-S2: step 8 reads a field only where the compiler reaches it with an immediate (an add, or the access's
+    # own offset); a register offset is read as an element of an array. That holds while the offset fits 12 bits.
+    r.check(f"the busy word's offset 0x{busy[0]:x} fits a 12-bit immediate (addw), so the compiler reaches it with an "
+            f"immediate, never an index register", busy[0] < 0x1000, "the word moved past 4 KiB into the context: step 8's "
+            "reading of a register offset as an array element no longer covers it")
     # every other store to the word in the build: a claim's and a let-down's compare-exchange (exclusive stores,
     # inlined at each claim site) and the masked section's own; a plain store anywhere else writes the word without
-    # holding it (§5.11 row 3: a claim is ONE compare-exchange from IDLE)
+    # holding it (§5.11 row 3: a claim is ONE compare-exchange from IDLE). C1-R5 A-S2: a store of the word's width at
+    # offset 0 through a register the walk cannot read FAILS (it may be the word), and every exclusive store to the
+    # word has a compare-exchange's shape — an ldrex of the word, its value tested against IDLE (the store writes
+    # ACTIVE: a claim) or ACTIVE (the store writes IDLE: a let-down), the store on the equal side.
+    hdr = (PATCHES / "cfw_context.h").read_text()
+    lv = {k: re.search(rf"^#define\s+DMG_BUSY_{k}\s+(\d+)u", hdr, re.M) for k in ("IDLE", "ACTIVE")}
+    if not all(lv.values()):
+        r.check("DMG_BUSY_IDLE and DMG_BUSY_ACTIVE read from cfw_context.h", False, "a define not found"); return
+    idle, active = (int(lv[k].group(1)) for k in ("IDLE", "ACTIVE"))
+    want = {idle: active, active: idle}
     print(f"    stores to {BUSY_FIELD} (offset 0x{busy[0]:x}) in the build:")
-    outside_plain, unresolved, n = [], [], 0
+    outside_plain, unresolved, shapes, n, nx = [], [], [], 0, 0
     for f, insns in dis.items():
+        fl = Flow(f, insns)
         for i, (a, mn, ops) in enumerate(insns):
-            x = word_access(insns, i, *busy)
-            if not x or x[0] != "store": continue
-            if not x[2]:
-                unresolved.append(f"{f} 0x{base + a:08x} {mn} {ops}"); continue
+            if not fl.core[i].startswith("str"): continue
+            x = word_access(fl, i, *busy)
+            if not x: continue
+            where = f"{f} 0x{base + a:08x} {mn} {ops}"
+            if x[2] == "unresolved":
+                print(f"      {base + a:08x}  {mn:10s} {ops:24s} {f}  (NOT RESOLVED: "
+                      + "; ".join(sorted(v[1] for v in fl.values(i, MEM.search(ops).group(1).split(',')[0].strip()) if v[0] == "unknown"))[:160] + ")")
+                unresolved.append(where); continue
             inside = any(i0 < i < i1 for i0, i1 in sections.get(f, ()))
             n += 1
             print(f"      {base + a:08x}  {mn:10s} {ops:24s} {f}  ({'exclusive' if x[1] else 'plain'}, "
                   f"{'inside' if inside else 'outside'} the masked section)")
-            if not x[1] and not inside: outside_plain.append(f"{f} 0x{base + a:08x} {mn} {ops}")
-    if unresolved:
-        r.note(f"{len(unresolved)} exclusive store(s) through a register whose value the check did not find (may or may "
-               "not be the word): " + "; ".join(unresolved))
+            if not x[1] and not inside: outside_plain.append(where)
+            if x[1]:
+                nx += 1
+                shapes += [f"{where}: {p}" for p in exclusive_shape(fl, i, *busy, want)]
     r.check(f"every store to the busy word outside the masked section is an exclusive store, a claim's or a let-down's "
             f"compare-exchange ({n} stores listed above, {len(outside_plain)} plain outside)", n > 0 and not outside_plain,
             "; ".join(outside_plain) or "no store to the word found at all")
+    r.check(f"every store of the word's width ({busy[1]} B) at offset 0 is placed: the register it goes through is "
+            f"read on every path ({len(unresolved)} not resolved)", not unresolved,
+            "; ".join(unresolved) + " — may be the word: resolve it, or review it by name")
+    r.check(f"every exclusive store to the busy word ({nx}) is a compare-exchange's: an ldrex of the word, its value "
+            f"tested against IDLE ({idle}, the store writes ACTIVE) or ACTIVE ({active}, the store writes IDLE), the "
+            f"store on the equal side", nx > 0 and not shapes, "; ".join(shapes) or "no exclusive store to the word")
+
+# C1-R5 A-S2 (a): the busy word in the sources. Every mention of it under patches/ (comments aside) lies in the claim
+# or the let-down, as the word of an __atomic_compare_exchange_n, or in damage_engine_decide (the masked section), or
+# is its one declaration in the context's struct — whatever registers the compiler picks.
+BUSY_CX = ("damage_engine_claim", "damage_engine_letdown")
+BUSY_DECIDE = "damage_engine_decide"
+
+def c_blank_comments(text):
+    """The text with every comment's characters (newlines kept) made spaces, so offsets and lines stay."""
+    return re.sub(r"/\*.*?\*/|//[^\n]*", lambda m: re.sub(r"[^\n]", " ", m.group(0)), text, flags=re.S)
+
+def busy_source_check(r):
+    seen, bad = [], []
+    for path in sorted(PATCHES.glob("*.[ch]")):
+        text = c_blank_comments(path.read_text())
+        # a preprocessor line (continuations included) is no function's: a mention there FAILS; then it is blanked,
+        # so a macro's parentheses do not name the block after it
+        for m in re.finditer(r"^[ \t]*#(?:[^\n]*\\\n)*[^\n]*", text, re.M):
+            for k in re.finditer(r"\b" + BUSY_FIELD + r"\b", m.group(0)):
+                line = text.count("\n", 0, m.start() + k.start()) + 1
+                seen.append(f"{path.name}:{line} a preprocessor line"); bad.append(f"{path.name}:{line} in a preprocessor line")
+        text = re.sub(r"^[ \t]*#(?:[^\n]*\\\n)*[^\n]*", lambda m: re.sub(r"[^\n]", " ", m.group(0)), text, flags=re.M)
+        depth, top, owner = 0, 0, None
+        for m in re.finditer(r"[{};]|\b" + BUSY_FIELD + r"\b", text):
+            tok = m.group(0)
+            if tok == "{":
+                if depth == 0:
+                    head = text[top:m.start()]
+                    fn = re.findall(r"([A-Za-z_]\w*)\s*\(", head)
+                    owner = fn[-1] if "(" in head and fn else ("struct" if re.search(r"\bstruct\b", head) else "-")
+                depth += 1
+            elif tok == "}":
+                depth -= 1
+                if depth == 0: top, owner = m.end(), None
+            elif tok == ";":
+                if depth == 0: top = m.end()
+            else:
+                line = text.count("\n", 0, m.start()) + 1
+                at = f"{path.name}:{line}"
+                where = owner if depth > 0 else "file scope"
+                seen.append(f"{at} {where}")
+                stmt = text[text.rfind("\n", 0, m.start()) + 1:text.find("\n", m.end())]
+                if where in BUSY_CX:
+                    if not re.search(r"__atomic_compare_exchange_n\s*\(\s*&\s*\w+\s*->\s*$", text[max(0, m.start() - 120):m.start()]):
+                        bad.append(f"{at} in {where}: not the word of an __atomic_compare_exchange_n")
+                elif where == BUSY_DECIDE:
+                    pass
+                elif where == "struct" and path.name == "cfw_context.h" and re.fullmatch(r"\s*volatile\s+uint8_t\s+" + BUSY_FIELD + r"\s*;\s*", stmt):
+                    pass
+                else:
+                    bad.append(f"{at} in {where}")
+    r.check(f"the busy word in the sources: {len(seen)} mention(s), each in {' or '.join(BUSY_CX)} as an "
+            f"__atomic_compare_exchange_n's word, in {BUSY_DECIDE}, or its declaration in cfw_context.h ("
+            + "; ".join(seen) + ")", bool(seen) and not bad, "; ".join(bad) + " — the word is touched only by the claim, "
+            "the let-down and the decision (§5.11 row 3)")
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
