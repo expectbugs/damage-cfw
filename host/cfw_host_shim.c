@@ -114,6 +114,9 @@
  *   cachetail OFF HEX  C1 instruments: bytes into the zeroed slack every heap-13 block carries past its end, at
  *                    OFF past the cache's end — what a read past the cache would find (the walk's bound guards);
  *                    "error cachetail" with no cache or past the slack
+ *   C2 F1 (Damage FIRMWARE.md §6): `input DEV ID VALUE` (a record through the input hook; answers "input RV"),
+ *                    `page 0|1`, `kcount`, `sendfail 0|1`, `sendword`, `bind`, `blist N`, `bentry N`, `loc N`, `ctxany`,
+ *                    `bindseq N`, `door HEX`, `doorword` — each described where it is handled (host/README.md lists them)
  * Every message the patch code sends answers "send TYPE SID HEX" — from the RIGHT lens
  * only: the stock senders refuse on the left lens (FUN_00475b14 -> FUN_0046f258 -> 8), and
  * so does h_send, so a test sees what the phone would.

@@ -34,6 +34,7 @@ import run_vectors
 SKIP = {"v1-lease"}          # the lapse inside it refuses the step itself, not the message: no self-test form
 LIVE = (12, 19, 25)          # the cache writes: sent live, never in a step (25: C1, Damage FIRMWARE.md §5.9)
 MOTION = 26                  # C1's mode 26: no self-test form (Damage FIRMWARE.md §5.10)
+BIND = 27                    # C2's mode 27: refused 8 in a step (§6.3), so no self-test form either
 
 def _modes(msg):
     """The mode bytes of one message: its own and, for a batch (mode 8: [8][count][len16 LE][sub]...,
@@ -53,11 +54,14 @@ def _modes(msg):
     return out
 
 def no_form(vec):
-    """Why a vector has no self-test form by rule (C1), or None."""
+    """Why a vector has no self-test form by rule (C1; C2: an input or page op, or a mode-27 message), or None."""
     for st in vec["steps"]:
         for op in st["ops"]:
             if "wake" in op: return "an engine wake"
+            if "input" in op: return "an input op"
+            if "page" in op: return "a page op"
             if "msg" in op and MOTION in _modes(op["msg"]): return "a mode-26 message"
+            if "msg" in op and BIND in _modes(op["msg"]): return "a mode-27 message"
     return None
 ZERO_CRC = f"{zlib.crc32(bytes(153600)) & 0xFFFFFFFF:08x}"
 FC_ACQUIRE = bytes([ord('F'), ord('C'), 1, 5, 1, 0]).hex()
@@ -118,7 +122,7 @@ def main(argv):
     feats = run_vectors.build_features()
     bad = 0
     ran = 0
-    skips = {"by name": [], "engine (C1)": [], "features": [], "lease release": []}
+    skips = {"by name": [], "engine (C1) or input (C2)": [], "features": [], "lease release": []}
     for f in files:
         vec = json.loads(f.read_text())
         if vec["name"] in SKIP:
@@ -130,7 +134,7 @@ def main(argv):
             print(f"  skip  {vec['name']} (written for features {sets}, this build reports {feats})"); continue
         why = no_form(vec)
         if why:
-            skips["engine (C1)"].append(vec["name"])
+            skips["engine (C1) or input (C2)"].append(vec["name"])
             print(f"  skip  {vec['name']} (no self-test form: {why})"); continue
         bad_before = bad
         skipped = False

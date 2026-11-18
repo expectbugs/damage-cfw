@@ -79,6 +79,25 @@ flashed or sent to a device. It is display-rendering test tooling.
   task handling it during mode 25's inflate. `test_damage_ext.py` uses it for a release and a fresh acquire, and for a
   FLAGS_SET of DRAW2 alone, during the inflate: mode 25's list write is then refused 9 and 15, and writes nothing.
 
+- C2 F1 (Damage `FIRMWARE.md` §6, local input): the stock input dispatcher `FUN_00442D86` (0x00442D87) is a counting
+  stub answering 0x2A that checks it was handed the `input` command's record pointer (0x2034DC30), length and bytes
+  unchanged, and reads the engine's busy word at each call; `FW_MODE` answers a variable `page 0|1` sets (1 the
+  EvenHub page, the default). Commands: `input DEV ID VALUE` (one record through `damage_input_hook` on this
+  process's lens; answers `input RV`, the hook's return), `page 0|1`, `kcount` (the dispatcher's calls since the last
+  ask, how many found the word held, how many were handed another record), `sendfail 0|1` (every send's put fails,
+  -1; the attempt prints as `unsent …`), `sendword` (sends since the last ask, how many found the word held), `bind`
+  (table live, S, fields 35, 38, 39, 37 and whether it is sent), `blist N`, `bentry N`, `loc N` (slot N's state,
+  local flag, d, T, tag), `ctxany` (the context's slot word holds a block), `bindseq N` (S planted, to reach the
+  16-bit wrap), `door HEX` and `doorword` (a whole sid-0x09 request run once at the host-only door a holder of the
+  word passes just before its let-down — mode 27 and the fire — and the word as the door saw it). The door is the
+  `DMG_HOST_DOOR()` macro in `damage_input.c`, empty on the glasses (the build is byte-identical without it).
+  `test_damage_ext.py` gains mode 27's checks, the fire's, HOLD's, COMMIT · DISCARD · SETTLE's and the release
+  points'. `run_vectors.py`: a vector's `features` may be a list; the ops `{"input": [devType, eventId, value]}`
+  (`"only": "L"` for LEFT alone) and `{"page": true|false}`; `N` carries RIGHT's notify-115 bodies too (fields 15 and
+  16 dropped); a vector written for bit-10 builds only gains `K` (`{L, R}`: the dispatcher's calls in the step); a
+  vector with the key fails the run if the dispatcher or a send ran with the word held. `run_self_test.py` skips a
+  vector with an `input` or `page` op or a mode-27 message (no self-test form).
+
 ## The vectors
 
 They live in Damage (`~/damagewm/firmware/vectors/`, format `FIRMWARE.md` §9). Damage writes their

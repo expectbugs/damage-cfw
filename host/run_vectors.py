@@ -38,6 +38,18 @@ exit is non-zero (with --write its file is not written). Every step of a vector 
     "G": {"L": g, "R": g} each lens's field 17 (the cache generation) after the step
 A vector without the key gets none of the three: v1 and v2 are build-neutral (C1-decisions A.1).
 
+C2 (Damage FIRMWARE.md §6.10, §9; the build spec's 9.2 and 9.7 as ruled). A vector's "features" may be a list:
+the builds it answers alike on; it runs on a build whose bits equal one of them. New ops:
+    {"input": [devType, eventId, value]}   the record through the input hook on both lenses, or with
+                                           "only": "L" on LEFT alone (a dropped inter-lens answer); the hook's
+                                           return must be the stock dispatcher's (the host's stub answers 0x2A)
+    {"page": true|false}                   true: the EvenHub page in front (the hook acts); false: a stock page
+"N" gains RIGHT's notify-115 bodies, in send order among the 114s, each with fields 15 (uptime) and 16 (the
+fire's µs) dropped. A vector all of whose feature sets carry bit 10 (written for a C2 build only) gains per step
+    "K": {"L": n, "R": n}                  the stock dispatcher's calls in the step, per lens
+Every vector with the key also fails the run (an error, not an expectation) if the stock dispatcher or a send
+ran while the engine's busy word was held, or the dispatcher was handed another record or length.
+
 The environment variable DAMAGE_VECTORS, when set, names the vector directory in place of
 DEFAULT_DIR — for this script and for run_self_test.py and test_damage_ext.py, which import it
 (a build that runs beside work in Damage's tree reads a frozen copy of the vectors; --dir still
@@ -116,28 +128,37 @@ def _fields(b):
 
 NOTIFY_FIELD = 114          # G2SettingPackage field 114 DamageMotion (Damage FIRMWARE.md §5.8)
 NOTIFY_MASKED = (9, 11)     # the step-drawing µs and the uptime: dropped before the hex (C1-decisions A.3)
+APPLIED_FIELD = 115         # C2: field 115 DamageApplied (Damage FIRMWARE.md §6.5)
+APPLIED_MASKED = (15, 16)   # the uptime and the fire's µs: dropped, not zeroed (C1's A.3 rule)
+MASKED = {NOTIFY_FIELD: NOTIFY_MASKED, APPLIED_FIELD: APPLIED_MASKED}
+DISPATCH_RV = 0x2A          # the host's stock-dispatcher stub answers this (cfw_host_shim.c h_dispatch)
+FEATURE_BIND = 1 << 10      # DamageCaps bit 10, C2 (FIRMWARE.md §6.8)
 
 def notify_body(package_hex):
-    """The masked notify-114 body of one sent package, or None when the package carries no field 114."""
+    """The masked notify-114 or notify-115 body of one sent package, or None when it carries neither."""
     pkg = _fields(bytes.fromhex(package_hex))
-    bodies = [v for f, wt, v, _ in pkg if f == NOTIFY_FIELD]
-    if not bodies: return None
-    if len(bodies) != 1 or any(f == NOTIFY_FIELD and wt != 2 for f, wt, _, _ in pkg):
-        raise ValueError(f"a package with {len(bodies)} field-114 bodies: {package_hex}")
+    kinds = [f for f, wt, v, _ in pkg if f in MASKED]
+    if not kinds: return None
+    if len(kinds) != 1 or any(f in MASKED and wt != 2 for f, wt, _, _ in pkg):
+        raise ValueError(f"a package with {len(kinds)} field-114/115 bodies: {package_hex}")
+    field = kinds[0]
+    body = [v for f, wt, v, _ in pkg if f == field][0]
     kept = b""
-    for f, wt, _, raw in _fields(bodies[0]):
+    for f, wt, _, raw in _fields(body):
         if wt != 0: raise ValueError(f"notify field {f} is not a varint: {package_hex}")
-        if f not in NOTIFY_MASKED: kept += raw
+        if f not in MASKED[field]: kept += raw
     return kept.hex()
 
 def run_lens(vec, lens):
     """Returns (crcs, rcs, refs, panel CRCs, notes, extras) per step; extras[i] = (N, W, G) for a vector
     carrying a "features" key, else None."""
     c1 = "features" in vec
+    sets = feature_sets(vec)
+    c2 = bool(sets) and all(s & FEATURE_BIND for s in sets)      # written for a bit-10 build only: "K"
     lines = [f"lens {lens}"]
     per_step = []
     for st in vec["steps"]:
-        msgs = wakes = 0
+        msgs = wakes = inputs = 0
         for op in st["ops"]:
             if "tick" in op:
                 lines.append(f"tick {int(op['tick'])}")
@@ -159,12 +180,25 @@ def run_lens(vec, lens):
                 if op["wake"] is not True: sys.exit(f"{vec['name']}: a wake op is {{\"wake\": true}}, got {op}")
                 lines.append("wake")                      # one engine wake (Damage FIRMWARE.md §5.10)
                 wakes += 1
+            elif "input" in op:
+                # C2 (§6.10): the record through the hook, on both lenses or, with "only": "L", on LEFT alone
+                rec, only = op["input"], op.get("only")
+                if (not isinstance(rec, list) or len(rec) != 3 or set(op) - {"input", "only"} or only not in (None, "L", "R")
+                        or not all(isinstance(x, int) and 0 <= x <= 0xFFFFFFFF for x in rec) or rec[0] > 0xFFFF):
+                    sys.exit(f"{vec['name']}: an input op is {{\"input\": [devType, eventId, value]}} (\"only\": \"L\"), got {op}")
+                if only is None or only == lens:
+                    lines.append(f"input {rec[0]} {rec[1]} {rec[2]}")
+                    inputs += 1
+            elif "page" in op:
+                if op["page"] not in (True, False) or len(op) != 1:
+                    sys.exit(f"{vec['name']}: a page op is {{\"page\": true|false}}, got {op}")
+                lines.append(f"page {1 if op['page'] else 0}")   # true: the EvenHub page in front (C2-decisions G.1)
             else:
                 sys.exit(f"{vec['name']}: unknown op {op}")
         lines.append("crc")
         lines.append("dmg")
-        if c1: lines.append("plan")
-        per_step.append((msgs, wakes))
+        if c1: lines += ["plan", "kcount", "sendword"]
+        per_step.append((msgs, wakes, inputs))
     r = subprocess.run([str(BIN)], input="\n".join(lines) + "\n", capture_output=True, text=True)
     if r.returncode != 0:
         sys.exit(f"{vec['name']} lens {lens}: harness exited {r.returncode}\n{r.stderr}")
@@ -174,20 +208,24 @@ def run_lens(vec, lens):
         sys.exit(f"{vec['name']} lens {lens}: {errors}")
     crcs, rcs, refs, panels, notes, extras = [], [], [], [], [], []
     it = iter(out)
-    for i, (n_msgs, n_wakes) in enumerate(per_step):
+    for i, (n_msgs, n_wakes, n_inputs) in enumerate(per_step):
         # everything a step's ops answer comes before its "crc" line: an "rc" per message, a "wake" per
-        # wake, and any "send" (a control op's reply, a presented notify, a notify 114) in send order
-        step_rcs, sends, waits = [], [], []
+        # wake, an "input" per input, and any "send" (a control op's reply, a presented notify, a notify 114 or
+        # 115) in send order
+        step_rcs, sends, waits, hooks = [], [], [], []
         while True:
             l = next(it)
             if l.startswith("crc "): break
             if l.startswith("rc "): step_rcs.append(int(l.split()[1]))
             elif l.startswith("send "): sends.append(l.split()[3] if len(l.split()) > 3 else "")
             elif l.startswith("wake "): waits.append(int(l.split()[1]))
+            elif l.startswith("input "): hooks.append(int(l.split()[1]))
             else: sys.exit(f"{vec['name']} lens {lens} step {i}: unexpected harness line {l!r}")
-        if len(step_rcs) != n_msgs or len(waits) != n_wakes:
+        if len(step_rcs) != n_msgs or len(waits) != n_wakes or len(hooks) != n_inputs:
             sys.exit(f"{vec['name']} lens {lens} step {i}: {len(step_rcs)} rc for {n_msgs} messages, "
-                     f"{len(waits)} wake answers for {n_wakes} wakes")
+                     f"{len(waits)} wake answers for {n_wakes} wakes, {len(hooks)} hook answers for {n_inputs} inputs")
+        if any(h != DISPATCH_RV for h in hooks):
+            sys.exit(f"{vec['name']} lens {lens} step {i}: the input hook returned {hooks}, not the stock dispatcher's {DISPATCH_RV}")
         if any(w == -2 for w in waits):
             sys.exit(f"{vec['name']} lens {lens} step {i}: a wake found no context")
         c = l.split()
@@ -204,11 +242,18 @@ def run_lens(vec, lens):
             p = next(it).split()
             assert p[0] == "plan", p
             act, wait = int(p[1]), int(p[2])
+            k = next(it).split()
+            assert k[0] == "kcount", k
+            w = next(it).split()
+            assert w[0] == "sendword", w
+            if int(k[2]) or int(k[3]) or int(w[2]):
+                sys.exit(f"{vec['name']} lens {lens} step {i}: the stock dispatcher ran {k[2]} time(s) with the engine's word"
+                         f" held and was handed {k[3]} other record(s); {w[2]} send(s) ran with the word held")
             try:
                 bodies = [b for b in (notify_body(h) for h in sends) if b is not None]
             except ValueError as e:
                 sys.exit(f"{vec['name']} lens {lens} step {i}: {e}")
-            extras.append((bodies, 0 if act else wait, int(d[3])))
+            extras.append((bodies, 0 if act else wait, int(d[3]), int(k[1]) if c2 else None))
         else:
             extras.append(None)
     return crcs, rcs, refs, panels, notes, extras
@@ -250,10 +295,12 @@ def main(argv):
                 # C1 (Damage FIRMWARE.md §5.10, C1-decisions A.3): RIGHT's notify bodies, each lens's
                 # planned wait and field 17. The left lens sends nothing (the stock sender's lens rule).
                 if res["L"][5][i][0]:
-                    print(f"  FAIL  {vec['name']} step {i}: the left lens sent a notify 114"); bad += 1
+                    print(f"  FAIL  {vec['name']} step {i}: the left lens sent a notify 114 or 115"); bad += 1
                 got["N"] = res["R"][5][i][0]
                 got["W"] = {"L": res["L"][5][i][1], "R": res["R"][5][i][1]}
                 got["G"] = {"L": res["L"][5][i][2], "R": res["R"][5][i][2]}
+                if res["R"][5][i][3] is not None:
+                    got["K"] = {"L": res["L"][5][i][3], "R": res["R"][5][i][3]}   # C2: the stock dispatcher's calls
             if write:
                 st["expect"] = got
             elif st.get("expect") != got:
