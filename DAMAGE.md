@@ -238,6 +238,17 @@ commit.
   `python3 tools/verify.py --selftest` keeps the readers' synthetic cases. Comments only in `patches/` (the
   allocation window under a release and a fresh acquire, the held word's whole reach, mode 25's second flags
   read); the regenerated patch set is byte-identical.
+- **Build C2, its first stage (F0, 2026-11-18) — on `c2`, tools only:** `tools/verify.py` step 8 reads, or fails,
+  the four limits C1 left in its resolver (C1-R6 D). A table branch or any other computed jump in the object fails
+  (its targets have no edge; the build has `-fno-jump-tables`, so there are none). A store over the word's own
+  offset through a register the walk cannot read fails, as one at offset 0 already did; a store-multiple is placed
+  like any store; a store-release or vector store off sp fails. A stack slot is also written by a store through a
+  copy of sp (a forward pass follows which registers and slots hold sp plus an offset), by a move of sp, and, once
+  the function takes the address of an object at or below the slot, by a call; a load through a copy of sp reads
+  its slot. A register written besides the first operand (umull's high half and the other two-result forms, an
+  ldm or stm writeback, an svc) is written. On today's build every check passes as before (33 now) and the store
+  listing is unchanged; `--selftest` keeps a hand-laid plant for each limit and a look-alike that passes. No patch
+  source changed; pin **`0dab2154…`** stands.
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).

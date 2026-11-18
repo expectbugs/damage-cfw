@@ -69,9 +69,10 @@ patch list turns it into the custom image. This script proves, on this machine:
      get no edge); a store over the word's own offset through a register the walk cannot read
      FAILS, a store-multiple is placed like any store, and a store-release or vector store off sp
      FAILS; a stack slot is written by a store through a copy of sp (read exactly when one `str`
-     covers it), by a move of sp, and, once the function takes the address of an object at or
-     below the slot, by a call or a store through any register that may hold that address; a
-     load through a copy of sp reads its slot; a register written besides the first operand
+     covers it; a forward pass follows which registers and slots hold sp plus an offset), by a
+     move of sp, and, once the function takes the address of an object at or below the slot,
+     by a call; a load through a copy of sp reads its slot (a copy laundered through memory or
+     a callee is not followed); a register written besides the first operand
      (umull's RdHi and the other two-result forms, an ldm or stm writeback, an svc) is written
 
     python3 tools/verify.py                       # stock image at ./g2_2.2.6.10.bin
@@ -903,6 +904,14 @@ NO_DEST = re.compile(r"^(str\w*|stm\w*|push|vst\w*|cmp|cmn|tst|teq|it[te]*|dmb|d
 TWO_DEST = re.compile(r"^([us](mull|mlal|maal|mlal(bb|bt|tb|tt)|mlaldx?|mlsldx?)|asrl|lsll|lsrl|sqrshrl|sqshll|srshrl|"
                       r"uqrshll|uqshll|urshrl|vmov(\.\w+)?)$")
 
+def stack_join(a, b):
+    """stack_pass's join: each location may hold what either holds (past 8 offsets, or with one not read: {None})."""
+    out = dict(a)
+    for k, v in b.items():
+        u = out.get(k, frozenset()) | v
+        out[k] = frozenset({None}) if None in u or len(u) > 8 else u
+    return out
+
 class Flow:
     """One function of the build as llvm-objdump lists it, with each instruction's predecessors: the fallthrough
     (none after an unconditional b, bx, a pop or ldm of pc, a load of pc), the branches inside the function, and an
@@ -944,6 +953,7 @@ class Flow:
                                          (b.startswith(("pop", "ldm")) and re.search(r"\bpc\b", ops) is not None) or
                                          (b.startswith("ldr") and ops.startswith("pc")))
             if not ends and i + 1 < n: self.pred[i + 1].append(i)
+        self.sp_in = self.stack_pass() if self.sp_low is not None else None
 
     def effect(self, i, loc):
         """How instruction i writes `loc` (a register, or ("slot", k): the stack word at sp + k): None when it does
@@ -959,10 +969,10 @@ class Flow:
             # a stack slot, sp + loc[1]: written by a store to [sp, #k]. C2 F0, limit 3: every other way to reach it
             # writes it "unknown" — sp moves (a return, a load or pop of pc, writes nothing on the path that goes on);
             # a store at a register offset from sp; a store through a register holding sp plus an offset that covers
-            # the slot (read exactly when it is one `str` on every path; a register offset covers the slots from its
-            # base up); and, when the slot lies at or above `sp_low` (inside an object whose address the function
-            # takes, as far as the code tells), a call, or a store through any other register that may hold that
-            # address
+            # the slot (read exactly when it is one `str` from one offset; a register offset covers the slots from its
+            # lowest offset up; an offset not read, those a call does); and, when the slot lies at or above `sp_low` (inside an object
+            # whose address the function takes, as far as the code tells), a call. Which registers hold a copy of sp
+            # is stack_pass's answer (sp_in): one laundered through memory or a callee is not read
             k = loc[1]
             if c.startswith(("pop", "ldm", "ldr")) and re.search(r"\bpc\b", ops.split("[")[0]): return None
             if c in ("push", "pop", "vpush", "vpop") or (o[0] in ("sp", "sp!") and not re.match(r"(cmp|cmn|tst|teq)", c)) or \
@@ -979,12 +989,11 @@ class Flow:
                 if c in ("str", "strd") and imm == k: return ("copy", o[0], 0)
                 if c == "strd" and imm + 4 == k: return ("copy", o[1], 0)
                 return ("unknown", f"{where}: a part of the slot") if imm < k + 4 and k < imm + w else None
-            if self.sp_low is None: return None
-            vals = self.values(i, b0, imm or 0)
-            if c == "str" and imm is not None and vals == {("stack", k)}: return ("copy", o[0], 0)
-            if any(v[0] == "stack" and (taken if v[1] is None else k + 4 > v[1] if imm is None else v[1] < k + 4 and k < v[1] + w)
-                   or v[0] not in ("stack", "const", "other") and taken for v in vals):
-                return ("unknown", f"{where}: a store through a copy of sp, or through a register that may hold one")
+            sb = self.sp_in[i].get(b0) if self.sp_low is not None else None
+            if not sb: return None
+            if c == "str" and imm is not None and sb == {k - imm}: return ("copy", o[0], 0)
+            if taken if None in sb else k + 4 > min(sb) if imm is None else any(x + imm < k + 4 and k < x + imm + w for x in sb):
+                return ("unknown", f"{where}: a store through a copy of sp")
             return None
         if IS_CALL.match(c):
             if loc not in CALL_CLOBBERED: return None
@@ -1021,12 +1030,11 @@ class Flow:
             if base[0] == "sp" and not wb and acc.group(3) in (None, "d") and imm is not None:
                 return ("copy", ("slot", imm + (4 if acc.group(3) == "d" and loc == o[1] else 0)), 0)
             if base[0] == "sp": return ("unknown", f"{where}: from the stack")
-            if self.sp_low is not None:                        # C2 F0, limit 3's reader: a load through a copy of sp
-                vals = self.values(i, base[0], imm or 0)
-                if acc.group(3) is None and imm is not None and len(vals) == 1 and next(iter(vals))[0] == "stack" \
-                        and next(iter(vals))[1] is not None:
-                    return ("copy", ("slot", next(iter(vals))[1]), 0)
-                if any(v[0] == "stack" for v in vals): return ("unknown", f"{where}: a load through a copy of sp")
+            sb = self.sp_in[i].get(base[0]) if self.sp_low is not None else None
+            if sb:                                             # C2 F0, limit 3's reader: a load through a copy of sp
+                if acc.group(3) is None and imm is not None and len(sb) == 1 and None not in sb:
+                    return ("copy", ("slot", next(iter(sb)) + imm), 0)
+                return ("unknown", f"{where}: a load through a copy of sp")
             return ("root",)
         if not o or o[0] != loc or NO_DEST.match(c): return None
         if c in ("mov", "movs") and len(o) == 2:
@@ -1047,16 +1055,90 @@ class Flow:
             if len(o) == 2 and o[1].startswith("#"): return ("copy", loc, sign * int(o[1].lstrip("#"), 0))
             if "sp" in o[1:]: return ("stack", None)          # sp plus a register: an offset not read
             if "pc" in o[1:]: return ("other", "pc-relative")
-            return ("index", where)
-        if c in ("mla", "mls"): return ("index", where)
+            return self.index(i, o, where)
+        if c in ("mla", "mls"): return self.index(i, o, where)
         return ("unknown", where)
+
+    def index(self, i, o, where):
+        """A base plus a register at instruction i: ("index", why); C2 F0, limit 3: sp plus an offset not read
+        ("stack", None) when an operand may hold a copy of sp."""
+        return ("stack", None) if self.sp_low is not None and any(self.sp_in[i].get(r) for r in o) else ("index", where)
+
+    def stack_pass(self):
+        """C2 F0, limit 3: before each instruction, the registers and slots ("slot", k) that may hold sp plus an offset
+        the function made itself: {offsets}, None among them for one not read ("slot", None: any other slot), by a
+        forward pass over the flow to its fixed point (past 8 offsets, {None}). A value loaded from memory other than a
+        slot, and a call's result, are taken to be none: a copy of sp laundered through memory or a callee is not read."""
+        succ = [[] for _ in self.insns]
+        for j, ps in enumerate(self.pred):
+            for p in ps: succ[p].append(j)
+        st, work = [None] * len(self.insns), [0]
+        st[0] = {}
+        while work:
+            i = work.pop()
+            out = self.stack_step(i, st[i])
+            if self.cond[i]: out = stack_join(st[i], out)
+            for j in succ[i]:
+                new = out if st[j] is None else stack_join(st[j], out)
+                if new != st[j]: st[j] = new; work.append(j)
+        return [x or {} for x in st]
+
+    def stack_step(self, i, st):
+        """stack_pass's state after instruction i, from `st` before it."""
+        c, ops = self.core[i], self.insns[i][2]
+        o, new, mem, s = [x.strip() for x in ops.split(",")], dict(st), MEM.search(ops), store_at(self, i)
+        S = lambda r: st.get(r, frozenset())
+        put = lambda loc, v: new.__setitem__(loc, stack_join({}, {loc: frozenset(v)})[loc]) if v else new.pop(loc, None)
+        named = lambda text: re.findall(r"\b(r\d+|lr)\b", text)
+        step = lambda v, k: {None} if v and k is None else {x if x is None else x + k for x in v}
+        slots = set().union(*[v for k, v in st.items() if isinstance(k, tuple)])
+        if IS_CALL.match(c) or c == "svc":
+            for r in CALL_CLOBBERED: new.pop(r, None)
+        elif c in ("push", "pop", "vpush", "vpop") or o[0] in ("sp", "sp!") and not re.match(r"(cmp|cmn|tst|teq)", c) \
+                or re.search(r"\[sp[^\]]*\](!|\s*,)", ops):                  # sp moves: its slots are other words now
+            new = {k: v for k, v in new.items() if not isinstance(k, tuple)}
+            for r in named(ops.split("[")[0]) if c.startswith(("pop", "ldm", "ldr")) else (): new.pop(r, None)
+        elif s is not None:
+            b0, imm, w = s
+            vals = [o[1]] if c.startswith("strex") else named(ops.split("{")[1]) if c.startswith("stm") else o[:2] if c == "strd" else o[:1]
+            base, held = ({0} if b0 == "sp" else S(b0)), set().union(*[S(r) for r in vals])
+            if base and len(base) == 1 and None not in base and imm is not None and w >= 4:
+                for n, r in enumerate(vals): put(("slot", min(base) + imm + 4 * n), S(r))     # word stores: the slot is what they hold
+            elif base and held:
+                for k in [k for k in new if isinstance(k, tuple)] + [("slot", None)]: put(k, new.get(k, frozenset()) | held)
+            if c.startswith("strex"): new.pop(o[0], None)
+            if c.startswith("stm") and o[0].endswith("!"): put(b0, step(S(b0), (-4 if c.endswith("db") else 4) * len(vals)))
+            elif mem and (mem.group(2) or mem.group(3)): put(b0, step(S(b0), int(mem.group(3), 0) if mem.group(3) else imm))
+        elif c.startswith("ldm"):
+            regs = named(ops.split("{")[1])
+            for r in regs: put(r, slots if S(o[0].rstrip("!")) else ())
+            if o[0].endswith("!"): put(o[0][:-1], step(S(o[0][:-1]), (-4 if c.endswith("db") else 4) * len(regs)))
+        elif ACCESS.match(c) and mem:
+            acc, parts = ACCESS.match(c), [x.strip() for x in mem.group(1).split(",")]
+            imm = 0 if len(parts) == 1 else int(parts[1][1:], 0) if parts[1].startswith("#") else None
+            base = {0} if parts[0] == "sp" else S(parts[0])
+            for n, r in enumerate(o[:2] if acc.group(3) == "d" else o[:1]):
+                put(r, () if not base or acc.group(2) or acc.group(3) not in (None, "d") else
+                    S(("slot", min(base) + imm + 4 * n)) | S(("slot", None)) if len(base) == 1 and None not in base and imm is not None else slots)
+            if mem.group(2) or mem.group(3): put(parts[0], step(S(parts[0]), int(mem.group(3), 0) if mem.group(3) else imm))
+        elif TWO_DEST.match(c):
+            for r in o[:2]: put(r, {None} if any(S(x) for x in named(", ".join(o[2:]))) else ())
+        elif o and re.fullmatch(r"r\d+|lr", o[0]) and not NO_DEST.match(c):
+            k = int(o[-1][1:], 0) * (-1 if c.startswith("sub") else 1) if o[-1].startswith("#") and re.match(r"(add|sub)", c) else None
+            if c in ("mov", "movs") and o[1:] == ["sp"]: put(o[0], {0})
+            elif k is not None and len(o) <= 3: put(o[0], step({0} if o[-2] == "sp" else S(o[-2]), k))
+            elif c in ("mov", "movs") and len(o) == 2 and re.fullmatch(r"r\d+|lr", o[1]): put(o[0], S(o[1]))
+            else:                                    # any other result: no copy of sp unless an operand may be one
+                src = named(", ".join(o[1:])) + (o[:1] if len(o) == 2 and re.match(r"(add|sub|adc|sbc|and|orr|orn|eor|bic|mul|lsl|lsr|asr|ror)", c) else [])
+                put(o[0], {None} if "sp" in o[1:] or any(S(x) for x in src) else ())
+        return new
 
     def values(self, i, loc, delta=0):
         """What `loc` holds, plus delta, just before instruction i, along every path back: a set of ("off", d) — a
         base pointer plus d —, ("const", k), ("saved", j) — BASEPRI as the mrs at j read it —, ("other", why),
         ("index", why), ("stack", k) — sp plus k, None when not read (C2 F0) —, ("unknown", why)."""
         key0 = (i, loc)
-        if key0 in self.open: return {("unknown", "a value its own walk needs (a movt, or a copy of sp, in a loop)")}
+        if key0 in self.open: return {("unknown", "a movt inside a loop")}
         if key0 not in self.memo:
             self.open.add(key0)
             out, seen, work, steps = set(), {}, [(i, loc, 0)], 0
