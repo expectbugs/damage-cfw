@@ -249,6 +249,22 @@ commit.
   ldm or stm writeback, an svc) is written. On today's build every check passes as before (33 now) and the store
   listing is unchanged; `--selftest` keeps a hand-laid plant for each limit and a look-alike that passes. No patch
   source changed; pin **`0dab2154…`** stands.
+- **Build C2, its tool stage after the focused read (F0b, 2026-11-18) — on `c2`, tools only:** the lead's rulings on
+  the read (subject A). `tools/verify.py` step 8: the forward pass's sets mean "may hold a copy of sp", so a register
+  that holds a copy on some paths only is no longer read as one (the one write of a slot, a load's or an ldm's one
+  value), and a store that may write a slot leaves it maybe without one; where paths meet, up to 8 offsets are read
+  before a value counts as an index; a copy moves with sp (a push or pop is a store or load at sp); what a store
+  through a copy whose offset is not read, or a call, may reach is read from the least offset that copy, or the copies
+  the call can read, may hold, no longer from the lowest offset in the text (a register added to a copy is read as an
+  index, not below it); an instruction other than an entry or nop with no predecessor fails; every store form step 8
+  does not decode fails, through sp too, and an svc is a call; a store over the word's offset through a base read as
+  anything but the struct's is not placed. Kept as limits: a copy of sp laundered through memory or a callee (a load
+  through it reads as a base pointer, and a store through it is no write of the slot it hits; reading such slots as
+  possible copies fails today's tree once); the call arguments the stack reading leaves unread pass the call check,
+  are listed, and step 8 fails when their number differs from `UNREAD_ARGS` (29 at this pin, read by hand).
+  `tools/mutate.py`: meet-skip-19 and meet-skip-25 follow FX5's rename and build again (the vectors catch both); a run
+  that skipped a mutant exits 3. On today's build every check passes (35 now) and the store listing is unchanged;
+  `--selftest` 57. No patch source changed; pin **`0dab2154…`** stands.
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).
