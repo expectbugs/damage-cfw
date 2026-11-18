@@ -15,8 +15,8 @@ patch list turns it into the custom image. This script proves, on this machine:
   6. the list of changed sites, each with its run address and, when the decompile
      corpus is present, the function it sits in — the review aid for FORK.md's
      "no boot-path sites" rule — and each code site compared with the installed
-     build's (the patch set at --installed REF, default the branch `damage`, whose pin
-     is the image on the glasses): a code site the installed build does not have FAILS
+     build's (the patch set at --installed REF, default the branch `c1`, whose pin
+     is the image on the glasses since 2026-11-18): a code site the installed build does not have FAILS
      (FORK.md §3.1: a new site is reviewed by a person and the reference moved once it
      is installed); a site whose bytes changed is listed, not judged by its bytes — but every
      code site that is a BL or B.W prints the symbol its branch lands on in the built object
@@ -102,7 +102,7 @@ FLASHER = ROOT / "g2flash.py"
 DEFAULT_STOCK = ROOT / "g2_2.2.6.10.bin"
 DEFAULT_AUDIT = pathlib.Path.home() / "damagewm/reference/evenRealities-openCFW/g2/tools/thumb_branch_audit.py"
 DEFAULT_CORPUS = pathlib.Path.home() / "damagewm/reference/evenRealities-openCFW/g2/research/corpus/apollo-main/ghidra/decomp/functions.jsonl"
-DEFAULT_INSTALLED = "damage"            # the branch whose pin is the image installed on the glasses (DAMAGE.md)
+DEFAULT_INSTALLED = "c1"                # the branch whose pin is the image installed on the glasses (DAMAGE.md: C1, 2026-11-18)
 LLVM_OBJDUMP = ["llvm-objdump", "/usr/lib/llvm/22/bin/llvm-objdump"]
 LLVM_OBJCOPY = ["llvm-objcopy", "/usr/lib/llvm/22/bin/llvm-objcopy"]
 

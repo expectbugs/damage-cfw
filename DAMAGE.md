@@ -265,6 +265,12 @@ commit.
   `tools/mutate.py`: meet-skip-19 and meet-skip-25 follow FX5's rename and build again (the vectors catch both); a run
   that skipped a mutant exits 3. On today's build every check passes (35 now) and the store listing is unchanged;
   `--selftest` 57. No patch source changed; pin **`0dab2154…`** stands.
+- **Build C1 installed (2026-11-18):** the image of branch `c1`, pin
+  **`0dab2154d977af39f56d988976fedd32df513af7a966f4c0e748b9ca8062fb1b`**, was flashed to both lenses on 2026-11-18,
+  one lens at a time, each on Adam's go (Damage `HANDOFF.md` §88). Before it the glasses ran branch `damage`'s
+  `48172b62…` (Phase 2). From here `tools/verify.py` compares a candidate's sites with `c1`'s by default
+  (`DEFAULT_INSTALLED`), so on build C2 the one new site it lists is checked against the image on the glasses, not
+  the one before it. No patch source changed.
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).
