@@ -34,7 +34,8 @@
  *     the cache, takes the pointer, then frees after the section; ACTIVE -> it records whether the
  *     cache goes and sets PENDING; PENDING -> it adds its record.
  * Both sections are one function, damage_engine_decide, which holds a test and writes and no call
- * (tools/verify.py disassembles it). The holder's settlement runs inside the same masked section
+ * (tools/verify.py disassembles it). C2 (FIRMWARE.md §6.3, §6.8): the same branch makes the binding table not
+ * live and sets S to 0, two stores beside the instances' (the first mode 27 after it empties the table). The holder's settlement runs inside the same masked section
  * as a release point's decision: a release point that landed between the settlement's read of the
  * owed byte and its store of IDLE would otherwise record into a word that was about to go IDLE, and
  * its cache release would be owed to nobody (C1 build, F1: the contract's text names the steps and
@@ -83,6 +84,8 @@ static __attribute__((noinline)) uint8_t *damage_engine_decide(customCfwContext 
     if (op == DMG_ENG_SETTLE || word == DMG_BUSY_IDLE) {
         uint32_t goes = op == DMG_ENG_CACHE || (op == DMG_ENG_SETTLE && ctx->eng_cache_owed);
         for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) ctx->eng_inst[i].state = DMG_INST_EMPTY;   /* every instance ends */
+        ctx->bind_live = 0;                              /* C2 (FIRMWARE.md §6.3, §6.8): the table is not live, */
+        ctx->bind_seq = 0;                               /* and S restarts — the stores beside the instances' */
         if (goes) {
             cache = __atomic_exchange_n(&ctx->texture_cache, (uint8_t *)0, __ATOMIC_SEQ_CST);
             ctx->dmg_cache_bytes = 0;                    /* after the pointer is withdrawn (damage_draw.c) */

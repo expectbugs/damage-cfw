@@ -1476,6 +1476,28 @@ def bind_release_checks(check, kf):
           ([1, 1], 0, [0], [0, 0], 1))
 
 
+    lines = run(arm + [M(bset(0, ANY, UP, 0, 1, 0)), M(blst(0, count=8)), "tick 2000", "input 4 4 0", "bind", "tick 200000",
+                       "input 4 4 0", "bind"])
+    check("S restarts at a release point: a fire takes 1; the lease lapsed at the next is a release point (refused 3 carrying"
+          " S 2), after which field 36 reads 0 and field 35 counts both", (binds(lines)[0][1:3], binds(lines)[1][:3]), ([1, 1], [0, 0, 2]))
+    lines = run(arm + [M(bset(0, ANY, UP, 0, 1, 0)), M(blst(0, count=8)), "door " + FC_RELEASE.hex(), "tick 2000", "input 4 4 0",
+                       "doorword", "eng", "bind", "loc 0", "sendword"])
+    check("a release point landing while a fire holds the word (the door) finds it held and marks it PENDING; the fire's let-down"
+          " settles: the word IDLE, the table not live, S 0, the local instance it opened ended — and the word is down at its"
+          " send", ([int(v) for v in [l for l in lines if l.startswith("doorword")][0].split()[1:]], words(lines),
+                    binds(lines)[0][:2], locs(lines)[0][0], sendwords(lines)[0][1]),
+          ([1, 1], [0], [0, 0], 0, 0))
+
+
+    tel = lambda *a, **k: f"send 1 9 {telemetry(*a, **k).hex()}"
+    lines = run(["lens R", "tick 1000", "settings " + control(OP_FLAGS_SET, FLAG_BIND).hex(), "settings " + FC_ACQUIRE.hex(),
+                 "settings " + control(OP_FLAGS_SET, FLAG_BIND).hex(), "settings " + FC_RELEASE.hex(),
+                 "settings " + control(OP_TELEMETRY, 4).hex()])
+    check("FLAGS_SET of BIND (bit 4) alone: status 3 without the lease, taken with status 0 with it (it needs ENGINE and DRAW2"
+          " only at a fire and at mode 27); a release point clears it", sends(lines),
+          [tel(0, 1000, 0, 3, 0, 1), tel(0, 1000, FLAG_BIND, 0, 90000, 1), tel(4, 1000, 0, 0, 0, 1)])
+
+
 def main():
     run_vectors.build()
     fails = 0
@@ -2017,6 +2039,7 @@ def main():
     fire_checks(check, kf)
     hold_checks(check, kf)
     answer_checks(check, kf)
+    bind_release_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
