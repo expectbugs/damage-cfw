@@ -190,3 +190,231 @@ static int damage_op_bind(uint8_t *state, const uint8_t *src, uint32_t srclen, i
     damage_engine_letdown(ctx);
     return r;
 }
+
+/* ==== the input hook and the fire (FIRMWARE.md §6.1, §6.2; the failure envelope is §6.11's rows) ====
+ *
+ * The site: `bl 0x00442D86` at 0x00443FB0, the ui_task event loop's only call to the stock input dispatcher
+ * (FUN_004437E0: `ldrb r0,[r7]; cmp r0,#7; bne …; ldr r1,[r7,#8]; ldr.w r0,[pc,#0x4f4]` = the record
+ * 0x2034DC30, then the call; research/fwread.py dis 0x443fa4 0x443fb4 and calls 0x442d86, which finds that one
+ * site — read for F1 2026-11-18). The record is {u16 devType @0, u32 eventId @2, u32 value @6} (§6.1; the
+ * dispatcher reads exactly these ten bytes at 0x00442D8C-0x00442DBE). The loop refills the record for every
+ * message, so the hook copies its ten bytes and keeps no pointer.
+ *
+ * The hook never consumes: its one return is the stock dispatcher called with the unchanged record and length,
+ * as a tail call returning its result, after its own work — so the stock path, the phone's scroll message and
+ * its click stay as they are. It finds the context with peek, never get. Before BIND is armed it costs a
+ * lookup, a flag test and the stock call. */
+typedef int (*dmg_dispatch_fn)(const uint8_t *record, uint32_t len);
+#define DMG_INPUT_DISPATCH ((dmg_dispatch_fn)0x00442D87u)   /* FUN_00442D86, the stock input dispatcher (V, §6.1) */
+/* The EvenHub page test the inherited ring_release makes (gesture_fwd.c 76-79, V-src): FUN_0045F8E6 on the
+ * foreground UI context word 0x200744D0 (FUN_00442D86 loads it through the literal at 0x00443750), mode 0xE0. */
+typedef int *(*dmg_ui_mode_fn)(void *g);
+#define DMG_UI_MODE      ((dmg_ui_mode_fn)0x0045F8E7u)
+#define DMG_UI_CTX       (*(void *volatile *)0x200744D0u)
+#define DMG_APP_EVENHUB  0xE0
+#define DMG_RECORD_BYTES 10u
+#define DMG_APPLIED_FIELD 115u                             /* notify field 115 DamageApplied (§6.5) */
+#define DMG_FIRE_EDGE    0x100u                            /* the fire's result: the staged edge (outcome 1) */
+
+_Static_assert(DMG_APPLIED_BODY_MAX + DMG_PACKAGE_OVERHEAD <= sizeof(((customCfwContext *)0)->bind_send_buf),
+               "a notify-115 package must fit the ui_task's buffer");
+
+/* One report (§6.5) before it is encoded. `full` 0: refused 3 or 14, decided before the reads under the word
+ * (fields 1, 2, 3, 5, 6, 15 only); `params` 1: fields 10-14 (outcome drew, and reason 17, of an entry with a
+ * program). */
+typedef struct {
+    uint32_t event_id, uptime, us;
+    uint16_t seq, dev, cursor, prog4;
+    int16_t  P[4];
+    uint8_t  entry, outcome, reason, list, slot, mark, full, params;
+} damage_applied;
+
+static unsigned damage_applied_encode(const damage_applied *a, unsigned char *b) {
+    unsigned k = damage_put_varint_field(b, 1, a->seq);
+    k += damage_put_varint_field(b + k, 2, a->dev);
+    k += damage_put_varint_field(b + k, 3, a->event_id);
+    if (a->full) k += damage_put_varint_field(b + k, 4, a->entry);
+    k += damage_put_varint_field(b + k, 5, a->outcome);
+    k += damage_put_varint_field(b + k, 6, a->reason);
+    if (a->full) {
+        k += damage_put_varint_field(b + k, 7, a->list);
+        k += damage_put_varint_field(b + k, 8, a->cursor);
+        k += damage_put_varint_field(b + k, 9, a->slot);
+        if (a->params) {
+            for (uint32_t i = 0; i < 4u; i++) k += damage_put_varint_field(b + k, 10u + i, (uint16_t)a->P[i]);
+            k += damage_put_varint_field(b + k, 14, a->prog4);
+        }
+    }
+    k += damage_put_varint_field(b + k, 15, a->uptime);
+    if (a->full) {
+        k += damage_put_varint_field(b + k, 16, a->us);
+        k += damage_put_varint_field(b + k, 17, a->mark);
+    }
+    return k;
+}
+
+/* The report, through the stock sender (RIGHT only; LEFT's sends nothing): a non-zero result adds 1 to field
+ * 38, and nothing is retried (§6.2 step 15). */
+static void damage_applied_send(customCfwContext *ctx, const damage_applied *a) {
+    unsigned char body[DMG_APPLIED_BODY_MAX];
+    unsigned len = damage_applied_encode(a, body);
+    if (damage_send_package(ctx->bind_send_buf, sizeof ctx->bind_send_buf, DMG_APPLIED_FIELD, body, len) != 0)
+        ctx->bind_send_fails++;
+}
+
+/* Step 2's match, without the word: the lowest-numbered live entry — id 4 or 5 against a scroll entry (any
+ * devType), id 0 with devType 4 against a tap entry (SET admits no other shape). */
+static int damage_input_match(const customCfwContext *ctx, uint32_t dev, uint32_t id) {
+    for (uint32_t e = 0; e < DMG_BIND_ENTRIES; e++) {
+        const damage_bind_entry *en = &ctx->bind_entry[e];
+        if (en->live && en->eventId == id && (en->devType == DMG_BIND_ANY_DEV || en->devType == dev)) return (int)e;
+    }
+    return -1;
+}
+
+/* A local instance in the close set (§6.2 step 11): the slot's instance and every open instance whose areas
+ * meet the fire's — drawing, holding or done (a present on the stock path turns one done and leaves its flag,
+ * D1). `c` 0: the slot only (the report-only entry's test). */
+static int damage_input_local_in(const customCfwContext *ctx, uint32_t slot, const damage_instance *c) {
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
+        const damage_instance *o = &ctx->eng_inst[i];
+        if (o->state == DMG_INST_EMPTY || !o->local) continue;
+        if (i == slot || (c != 0 && damage_motion_areas_meet(o, c))) return 1;
+    }
+    return 0;
+}
+
+/* The close set closed, in slot order: a local instance of the fire's own slot silently whatever its state
+ * (this fire's report names the slot; nothing waits on its body), every other one as any close — a drawing
+ * one's outcome-1 body captured for the send after the let-down, a done one silently. Each sets the stale mark. */
+static void damage_input_close_set(customCfwContext *ctx, uint32_t slot, const damage_instance *c) {
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
+        damage_instance *o = &ctx->eng_inst[i];
+        if (o->state == DMG_INST_EMPTY) continue;
+        if (i == slot && o->local) { o->state = DMG_INST_EMPTY; ctx->dmg_panel_stale = 1; }
+        else if (i == slot || damage_motion_areas_meet(o, c)) damage_motion_close(ctx, i);
+    }
+}
+
+/* Step 9's parameters at the new cursor cn: kind 0 the arg; kind 1 the item table's entry at cn + arg (no table,
+ * or outside the list: the edge); kind 2 cn × pitch + arg in s32, outside s16 refused 12. In parameter order,
+ * the first that fails decides. The item table is inside the cache (LIST checked it, and every release point
+ * that takes the cache makes the table not live); the bound below is a guard on that, 5. */
+static uint32_t damage_input_params(customCfwContext *ctx, const damage_bind_entry *en, const damage_bind_list *L,
+                                    int32_t cn, int16_t *P) {
+    for (uint32_t i = 0; i < 4u; i++) {
+        int32_t v = en->arg[i];
+        if (en->kind[i] == 1u) {
+            int32_t at = cn + en->arg[i];
+            if (L->items == DMG_BIND_NONE || at < 0 || at >= (int32_t)L->count) return DMG_FIRE_EDGE;
+            uint32_t off = (uint32_t)L->items * 4u + 2u * (uint32_t)at;
+            if (ctx->texture_cache == 0 || off + 2u > damage_cache_size(ctx)) return DMG_REF_RECORD;
+            v = (int16_t)rd16(ctx->texture_cache + off);
+        } else if (en->kind[i] == 2u) {
+            v = cn * (int32_t)L->pitch + en->arg[i];
+            if (v < -32768 || v > 32767) return DMG_REF_VALUE;
+        }
+        P[i] = (int16_t)v;
+    }
+    return 0;
+}
+
+/* Steps 7-11 under the word, in §6.2's order. 0: the fire may draw (or, for a report-only entry, report);
+ * DMG_FIRE_EDGE: the staged edge; else the reason. Reads the flags and `bind_live` once; the entry and its list
+ * were read by the caller under the word. Each check is one line. */
+static uint32_t damage_input_decide(customCfwContext *ctx, const damage_bind_entry *en, const damage_bind_list *L,
+                                    damage_instance *c, damage_applied *a) {
+    uint32_t flags = ctx->dmg_flags;
+    if (!(flags & DMG_FLAG_DRAW2) || !(flags & DMG_FLAG_ENGINE) || !(flags & DMG_FLAG_BIND) || !ctx->bind_live) return DMG_REF_FLAG;
+    if (L->cursor == DMG_BIND_LOST) return DMG_REF_LOST;
+    if (en->prog4 == DMG_BIND_NONE && damage_input_local_in(ctx, en->slot, 0)) return DMG_REF_TAP_LOCAL;   /* report-only: step 11's test */
+    if (en->prog4 == DMG_BIND_NONE) return 0;
+    int32_t cn = (int32_t)L->cursor + en->step;
+    if (cn < 0 || cn >= (int32_t)L->count) return DMG_FIRE_EDGE;
+    uint32_t r = damage_input_params(ctx, en, L, cn, a->P);
+    if (r != 0) return r;
+    bzero((uint8_t *)c, sizeof *c);
+    c->period = en->period; c->prog4 = en->prog4; c->cap4 = DMG_NO_CAPTURE;
+    for (uint32_t i = 0; i < 4u; i++) c->param[i] = a->P[i];
+    if (!damage_motion_walk(ctx, c)) return DMG_REF_RECORD;
+    if (damage_motion_has_self(ctx, c)) return DMG_REF_RECORD;
+    if (!damage_motion_areas(c)) return DMG_REF_BOUNDS;
+    if (!damage_motion_backdrops(c)) return DMG_REF_BOUNDS;
+    if (!damage_motion_values(ctx, c)) return DMG_REF_VALUE;
+    if (!damage_engine_start(ctx)) return DMG_REF_NO_MEMORY;
+    a->params = 1;                                       /* computed: a drew or a 17 report carries 10-14 */
+    if (en->step == 0 && damage_input_local_in(ctx, en->slot, c)) return DMG_REF_TAP_LOCAL;
+    return 0;
+}
+
+/* Step 12: the local instance (§6.4) — tag S, t0 now, d 0, the entry's period, the program's T, its first read
+ * range from the walk, no capture range, the hook's entry stamp; END is not written, the shadow is not touched. */
+static void damage_input_open(customCfwContext *ctx, uint32_t slot, damage_instance *c, uint32_t seq, uint32_t c0) {
+    damage_instance *in = &ctx->eng_inst[slot];
+    for (uint32_t t = 0; t < c->tracks; t++) { c->track[t].cap4 = DMG_NO_CAPTURE; c->track[t].last.set = 0; }
+    c->cap_lo = 0; c->cap_hi = 0;
+    c->tag = (uint16_t)seq; c->ordinal = 0; c->end_crc = 0; c->d = 0; c->drawn = 0; c->folded = 0; c->step_us_max = 0;
+    c->local = 1; c->entry_dwt = c0;
+    c->state = DMG_INST_EMPTY;
+    c->t0 = FW_MS_TICK;
+    in->state = DMG_INST_EMPTY;
+    damage_motion_copy(in, c, sizeof *in);
+    in->state = DMG_INST_DRAWING;
+}
+
+/* The fire (§6.2 steps 2-15) on this lens's ui_task, inside the hook. Every exit after the claim lets the word
+ * down before any send and before the stock call; no send, allocation or free while the word is held. */
+static __attribute__((noinline)) void damage_input_fire(customCfwContext *ctx, const uint8_t *record, uint32_t c0) {
+    uint8_t rec[DMG_RECORD_BYTES];
+    damage_motion_copy(rec, record, DMG_RECORD_BYTES);
+    uint32_t dev = (uint32_t)rec[0] | (uint32_t)rec[1] << 8;
+    uint32_t id = (uint32_t)rec[2] | (uint32_t)rec[3] << 8 | (uint32_t)rec[4] << 16 | (uint32_t)rec[5] << 24;
+    if (!(ctx->dmg_flags & DMG_FLAG_BIND) || !ctx->bind_live) return;          /* step 2: the hint, without the word */
+    int e = damage_input_match(ctx, dev, id);
+    if (e < 0) return;
+    int *page = DMG_UI_MODE(DMG_UI_CTX);                                        /* step 3: the EvenHub page in front */
+    if (page == 0 || *page != DMG_APP_EVENHUB) return;
+    damage_applied a;
+    bzero((uint8_t *)&a, sizeof a);
+    a.seq = __atomic_add_fetch(&ctx->bind_seq, (uint16_t)1u, __ATOMIC_SEQ_CST);   /* step 4: S, whatever follows */
+    a.uptime = FW_MS_TICK;
+    a.dev = (uint16_t)dev; a.event_id = id; a.entry = (uint8_t)e;
+    ctx->bind_matched++;                                                        /* field 35 (the ui_task's alone) */
+    uint32_t opened = 0;
+    if (!cfw_fb_lease_active()) {                                               /* step 5 (a lapse noticed is a release point) */
+        a.outcome = 2; a.reason = DMG_REF_NO_LEASE;
+    } else if (!damage_engine_claim(ctx)) {                                     /* step 6 */
+        a.outcome = 2; a.reason = DMG_REF_BUSY;
+    } else {
+        damage_bind_entry en = ctx->bind_entry[e];                              /* step 7: each read once, under the word */
+        damage_bind_list *L = &ctx->bind_list[en.list];
+        damage_instance c;
+        uint32_t r = damage_input_decide(ctx, &en, L, &c, &a);
+        if (r == 0 && en.prog4 != DMG_BIND_NONE) {                              /* steps 11-12: close, open */
+            damage_input_close_set(ctx, en.slot, &c);
+            damage_input_open(ctx, en.slot, &c, a.seq, c0);
+            L->newest = a.seq; L->has_newest = 1;
+            L->cursor = (uint16_t)((int32_t)L->cursor + en.step);
+            opened = 1;
+        }
+        a.full = 1;
+        a.outcome = r == 0 ? 0u : r == DMG_FIRE_EDGE ? 1u : 2u;
+        a.reason = (uint8_t)(a.outcome == 2u ? r : 0u);
+        a.params = (uint8_t)(a.params && (r == 0 || r == DMG_REF_TAP_LOCAL));
+        a.list = en.list; a.slot = en.slot; a.cursor = L->cursor; a.mark = L->mark; a.prog4 = en.prog4;
+        DMG_HOST_DOOR();
+        damage_engine_letdown(ctx);                                             /* step 13 */
+        a.us = damage_engine_us(ctx, c0);                                       /* field 16: entry to the let-down */
+    }
+    if (opened) DMG_OS_FLAGS_SET(ctx->eng_flags, DMG_ENG_FLAG_BIT);             /* step 14: the thread draws step 1 */
+    damage_motion_send_ui(ctx);                                                 /* step 15: the captured 114 bodies, */
+    damage_applied_send(ctx, &a);                                               /* then the report */
+}
+
+/* The hook (§6.2), from the patched site. One return: the stock dispatcher with the unchanged record and length. */
+int damage_input_hook(const uint8_t *record, uint32_t len) {
+    uint32_t c0 = DMG_DWT_CYCCNT;                                               /* the hook's entry (fields 16, 37) */
+    customCfwContext *ctx = peekCustomCfwContext();                             /* step 1: peek, never get */
+    if (ctx != 0) damage_input_fire(ctx, record, c0);
+    return DMG_INPUT_DISPATCH(record, len);                                     /* step 16 */
+}

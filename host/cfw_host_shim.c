@@ -169,6 +169,7 @@ uint32_t host_engine_word(void);
 uint32_t host_local(uint32_t n, uint32_t *out);
 uint32_t host_ctx_present(void);
 extern void (*volatile host_word_door)(void);   /* damage_input.c, host only: run while a holder holds the word */
+int damage_input_hook(const uint8_t *record, uint32_t len);   /* damage_input.c: the patched site's target */
 
 /* ---- fixed regions (addresses from the patch sources) ---- */
 #define CODE_BASE   0x00438000u   /* stock main app load address */
@@ -361,16 +362,23 @@ static void *h_heap_malloc(uint32_t desc, uint32_t n) {
     return p;
 }
 static void h_heap_free(uint32_t desc, void *p) { (void)desc; if (p) heap_frees++; free(p); }
+/* C2: `sendfail 1` makes every send's put fail (FUN_00475B14 returns -1 when its 500-tick put fails, Damage
+ * FIRMWARE.md §6.1): nothing goes, and the attempt prints as "unsent TYPE SID HEX". Every send also reads the
+ * engine's busy word (`sendword`): the word is down at each of the input hook's sends (§6.2). */
+static int send_fail;
+static unsigned send_calls, send_held;
 static int h_send(int t, int sid, unsigned char *b, unsigned l) {
+    send_calls++;
+    if (host_engine_word() != 0u && host_engine_word() != 0xFFu) send_held++;
     if (lens_side == 2) return 8;     /* FUN_00475b14 / FUN_00475c1a: the left lens does not send */
-    printf("send %d %d ", t, sid);
+    printf("%s %d %d ", send_fail ? "unsent" : "send", t, sid);
     for (unsigned i = 0; i < l; i++) printf("%02x", b[i]);
     printf("\n");
-    return 0;
+    return send_fail ? -1 : 0;
 }
 static int h_pb_decode(void *s, const void *f, void *d) { (void)s; (void)f; (void)d; return 1; }
 static unsigned h_wear(void) { return 2; }
-static int evenhub_mode = 0xe0;
+static int evenhub_mode = 0xe0;          /* C2 `page 0|1`: 0 puts a stock page in front (mode 0x01), 1 EvenHub */
 static int *h_mode(void *g) { (void)g; return &evenhub_mode; }
 static int h_sysevt(int a, int b, int c, int d, int e, int f) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return 0; }
 static void h_longpress(unsigned c, unsigned a) { (void)c; (void)a; }
@@ -417,6 +425,22 @@ static uint32_t h_flags_wait(uint32_t id, uint32_t f, uint32_t o, uint32_t t) {
     exit(3);
 }
 
+/* C2: the stock input dispatcher FUN_00442D86 behind the input hook (Damage FIRMWARE.md §6.2): a counting stub
+ * returning a fixed value (`kcount`: its calls since the last ask, how many found the engine's word held, how many
+ * were handed a record pointer, length or record bytes other than the `input` command's — the hook never
+ * consumes and hands the gesture on unchanged). */
+#define RECORD_ADDR 0x2034DC30u        /* the ui_task loop's record (§6.1: the literal at 0x004444A4) */
+#define DISPATCH_RV 0x2A
+static unsigned k_calls, k_held, k_bad;
+static uint32_t k_len;
+static uint8_t k_rec[10];
+static int h_dispatch(const uint8_t *record, uint32_t len) {
+    k_calls++;
+    if (host_engine_word() != 0u && host_engine_word() != 0xFFu) k_held++;
+    if ((uint32_t)(uintptr_t)record != RECORD_ADDR || len != k_len || memcmp(record, k_rec, 10) != 0) k_bad++;
+    return DISPATCH_RV;
+}
+
 /* C2: the test door a holder of the engine's word runs just before its let-down (damage_input.c DMG_HOST_DOOR):
  * `door HEX` arms it once with a whole sid-0x09 request, which goes through settings_decode_wrapper there — the
  * settings task handling it (an FB_RELEASE, a fresh acquire, a FLAGS_SET) while the ui_task holds the word; the
@@ -452,6 +476,7 @@ static const struct jump jumps[] = {
     {0x0057ab79u, h_pcm_register}, {0x0057acd1u, h_pcm_unregister}, {0x00591bfdu, h_algo}, {0x00475d79u, h_audio_notify},
     {0x004490e3u, h_thread_new}, {0x00449591u, h_flags_new}, {0x004495e5u, h_flags_set}, {0x0044969du, h_flags_wait},
     {0x00441c45u, h_gate_try},
+    {0x00442d87u, h_dispatch},
 };
 
 static void install(void) {
@@ -758,6 +783,26 @@ int main(void) {
             printf("%s %u", word, n);
             for (uint32_t i = 0; i < k; i++) printf(" %u", v[i]);
             printf("%s\n", k ? "" : " none");
+        } else if (!strncmp(line, "input ", 6)) {
+            /* C2: one input record through the hook on this lens (the runner sends it only to the lenses that get
+             * it: `"only": "L"` is a gesture LEFT alone handled). Answers "input RV", the hook's return. */
+            unsigned dv, id, val;
+            if (sscanf(line + 6, "%u %u %u", &dv, &id, &val) != 3 || dv > 0xFFFFu) { printf("error input\n"); continue; }
+            uint8_t *r = (uint8_t *)(uintptr_t)RECORD_ADDR;
+            r[0] = (uint8_t)dv; r[1] = (uint8_t)(dv >> 8);
+            for (int i = 0; i < 4; i++) { r[2 + i] = (uint8_t)(id >> (8 * i)); r[6 + i] = (uint8_t)(val >> (8 * i)); }
+            memcpy(k_rec, r, 10); k_len = 10;
+            printf("input %d\n", damage_input_hook(r, 10));
+        } else if (!strncmp(line, "page ", 5)) {
+            evenhub_mode = line[5] != '0' ? 0xe0 : 0x01;
+        } else if (!strncmp(line, "kcount", 6)) {
+            printf("kcount %u %u %u\n", k_calls, k_held, k_bad);
+            k_calls = k_held = k_bad = 0;
+        } else if (!strncmp(line, "sendfail ", 9)) {
+            send_fail = line[9] != '0';
+        } else if (!strncmp(line, "sendword", 8)) {
+            printf("sendword %u %u\n", send_calls, send_held);
+            send_calls = send_held = 0;
         } else if (!strncmp(line, "ctxany", 6)) {
             printf("ctxany %u\n", host_ctx_present());
         } else if (!strncmp(line, "door ", 5)) {

@@ -1046,6 +1046,161 @@ def bind_checks(check, kf):
           (0, 0, 1, 1, [0, 0, 0, -1, -1, 0], [(27, 8), (27, 8)], 1, 0))
 
 
+def applied(S, dev, eid, uptime, entry=0, outcome=0, reason=0, lst=0, cursor=0, slot=0, P=None, prog=16, us=0, mark=1,
+            short=False):
+    """A notify-115 package (FIRMWARE.md §6.5): refused 3 or 14 carry 1, 2, 3, 5, 6, 15 only; every other report 1-9 and
+    15-17, with 10-14 when P is given (outcome drew, or reason 17, of an entry with a program)."""
+    b = field(1, S) + field(2, dev) + field(3, eid)
+    if short:
+        b += field(5, 2) + field(6, reason) + field(15, uptime)
+    else:
+        b += field(4, entry) + field(5, outcome) + field(6, reason) + field(7, lst) + field(8, cursor) + field(9, slot)
+        if P is not None: b += b"".join(field(10 + i, v & 0xFFFF) for i, v in enumerate(P)) + field(14, prog)
+        b += field(15, uptime) + field(16, us) + field(17, mark)
+    return f"send 1 9 {(bytes([0x08, 3, 0x10, 0]) + ldelim(115, b)).hex()}"
+def asends(lines): return [l for l in lines if l.split()[0] in ("send", "unsent") and l.split()[3][8:12] in ("9207", "9a07")]
+def kcounts(lines): return [[int(v) for v in l.split()[1:]] for l in lines if l.startswith("kcount ")]
+def sendwords(lines): return [[int(v) for v in l.split()[1:]] for l in lines if l.startswith("sendword ")]
+def locs(lines): return [[int(v) for v in l.split()[2:]] for l in lines if l.startswith("loc ")]
+def inputs(lines): return [int(l.split()[1]) for l in lines if l.startswith("input ")]
+def words(lines): return [int(l.split()[1]) for l in lines if l.startswith("eng ") and not l.startswith("eng claim")]
+UP, DOWN, TAP = 4, 5, 0
+
+def fire_checks(check, kf):
+    REC = bytes([8, 0, 4, 0, 0xFF, 0xFF, 0x2F])                       # an 8x4 v2 record of level 15 at off4 4
+    P1 = prog(track([seg(FILL, 4, kind=5)], 2, (10, 10, 20, 8)),     # T 8: a level-5 fill and the record moved 12 -> 16
+              track([seg(DRAW, 8, src=4, xL=12, y=11, dxL=4, lvl0=15, lvl1=15)], NONE, (12, 11, 16, 6)))
+    P2 = prog(track([seg(FILL, 3, kind=9)], 2, (100, 100, 20, 8)))   # T 3, elsewhere on the panel, at off4 64
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_BIND
+    arm = lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf, m19(4, REC), m19(16, P1), m19(64, P2)]
+    bound = arm + [M(bset(0, ANY, UP, 0, 1, 0)), M(bset(1, ANY, DOWN, 0, -1, 0)), M(blst(0, count=8, shift=0, mark=1))]
+    inp = lambda dev, eid: f"input {dev} {eid} 0"
+
+    print("-- C2: the hook's pass-through and page test (§6.2 steps 1-3)")
+    lines = run(lease + ["kcount", inp(RING, UP), "kcount", "settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf,
+                         inp(RING, UP), "kcount", "page 0"] + bound[len(lease):] + [inp(RING, UP), "kcount", "page 1", "bind",
+                         "sendword"])
+    check("unarmed, armed with no live table, and bound with a stock page in front: each gesture goes to the stock dispatcher"
+          " once with the unchanged record, its result returned, no S taken and no report sent",
+          (inputs(lines), kcounts(lines)[1:], binds(lines)[0][1:3], len(asends(lines))),
+          ([0x2A] * 3, [[1, 0, 0]] * 3, [0, 0], 0))
+    lines = run(["lens R", "ctxslot 0", inp(RING, UP), "ctxany", "kcount", "ctxslot 1"])
+    check("with no context the hook makes none (peek, never get) and hands the gesture on",
+          ([l for l in lines if l.startswith("ctxany")], kcounts(lines)), (["ctxany 0"], [[1, 0, 0]]))
+
+    print("-- C2: a scroll fire (§6.2, §6.4, §6.5)")
+    lines = run(bound + ["crc", "tick 2000", inp(RING, UP), "kcount", "crc", "loc 0", "blist 0", "bind", "eng", "sendword",
+                         "tick 2001", "wake", "ppx 10 10 20 8", "px 10 10 20 8"])
+    ref = run(arm + ["tick 2000", play(0, prog4=16, P=(0, 0, 0, 0)), "ppx 10 10 20 8"])
+    shadow0 = run(arm + ["px 10 10 20 8"])
+    crcs = [l.split()[1] for l in lines if l.startswith("crc ")]
+    check("a bound scroll on the EvenHub page: S 1, the report (outcome 0 drew, entry 0, list 0, the cursor after it 1, slot 0,"
+          " P0..P3 and prog, uptime, µs 0 on the host, mark 1) sent with the word down, then one stock call",
+          (asends(lines), kcounts(lines), sendwords(lines)[-1][1], words(lines)),
+          ([applied(1, RING, UP, 2000, cursor=1, P=(0, 0, 0, 0))], [[1, 0, 0]], 0, [0]))
+    check("the fire opens a local instance in the bound slot (drawing, local, d 0, T 8, tag S) and leaves the shadow; the"
+          " list's cursor 1 and newest S 1; field 35 and 36 read 1",
+          (crcs[0] == crcs[1], locs(lines)[0], blists(lines)[0][2], blists(lines)[0][5:], binds(lines)[0][1:3]),
+          (True, [1, 1, 0, 8, 1], 1, [1, 1], [1, 1]))
+    check("the engine's next wake draws step 1 on the panel — the picture a phone PLAY of the same program shows at step 1 —"
+          " and the shadow still holds the frame before the gesture",
+          ([l.split()[1] for l in lines if l.startswith("ppx")], [l.split()[1] for l in lines if l.startswith("px ")]),
+          ([l.split()[1] for l in ref if l.startswith("ppx")], [l.split()[1] for l in shadow0 if l.startswith("px ")]))
+    lines = run(bound + [M(bset(2, ANY, UP, 1, 2, 1)), M(blst(1, count=8, shift=0, mark=3)), M(bset(0, ANY, DOWN, 0, -1, 0)),
+                         "tick 2000", inp(0, UP), inp(1, DOWN)])
+    check("ids 4 and 5 from any source (temple slides, devType 0 and 1): the lowest-numbered matching entry fires — entry 2 for"
+          " id 4 once entry 0 was re-bound to id 5 (whose step -1 from cursor 0 is the staged edge)",
+          [l.split()[3] for l in asends(lines)],
+          [applied(1, 0, UP, 2000, entry=2, lst=1, cursor=2, slot=1, P=(0, 0, 0, 0), mark=3).split()[3],
+           applied(2, 1, DOWN, 2000, entry=0, cursor=0, P=None, outcome=1, mark=1).split()[3]])
+
+    print("-- C2: the fire's refusals, each carrying S (§6.2 steps 5-10, §6.5's bodies)")
+    lines = run(bound + ["tick 200000", inp(RING, UP), "bind", "eng"])
+    check("the lease lapsed at the fire: refused 3, the short body (1, 2, 3, 5, 6, 15) carrying S (field 35 counts it)",
+          (asends(lines), binds(lines)[0][2], words(lines)), ([applied(1, RING, UP, 200000, reason=3, short=True)], 1, [0]))
+    lines = run(bound + ["tick 2000", "eng claim", inp(RING, UP), "eng", "eng letdown", "eng", "kcount"])
+    check("the word held (by another holder): refused 14, the short body carrying S, the word left as that holder had it; the"
+          " gesture still goes on (one stock call, made while the other holder still holds the word)",
+          (asends(lines), words(lines), kcounts(lines)[-1]), ([applied(1, RING, UP, 2000, reason=14, short=True)], [1, 0], [1, 1, 0]))
+    lines = run(bound + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_BIND).hex(), "tick 2000", inp(RING, UP), "eng",
+                         "loc 0"])
+    check("BIND without ENGINE: the hint matches, the read under the word refuses 15 (the full body, no 10-14), nothing opens",
+          (asends(lines), words(lines), locs(lines)[0][0]), ([applied(1, RING, UP, 2000, reason=15, outcome=2)], [0], 0))
+    lines = run(bound + [M(blst(0, count=8, shift=9, mark=2)), "tick 2000", inp(RING, UP), "eng"])
+    check("a lost cursor: refused 18, field 8 0xFFFF, nothing drawn",
+          (asends(lines), words(lines)), ([applied(1, RING, UP, 2000, reason=18, outcome=2, cursor=0xFFFF, mark=2)], [0]))
+    lines = run(bound + [M(blst(0, count=8, shift=7, mark=2)), "tick 2000", inp(RING, UP), "loc 0", "blist 0",
+                         M(bset(0, ANY, UP, 3, 1, 3, params=((0, 0), (2, 40), (0, 0), (0, 0)))), M(blst(3, count=8, pitch=32767, mark=5)),
+                         inp(RING, UP), "eng"])
+    check("the staged edge (cursor 7 of 8, step +1): outcome 1, the cursor kept, nothing opened; a kind-2 parameter outside s16"
+          " (1 × 32767 + 40): refused 12, no 10-14",
+          (asends(lines)[0].split()[3], locs(lines)[0][0], blists(lines)[0][2], [l.split()[3] for l in asends(lines)[1:]], words(lines)),
+          (applied(1, RING, UP, 2000, outcome=1, cursor=7, mark=2).split()[3], 0, 7,
+           [applied(2, RING, UP, 2000, entry=0, lst=3, slot=3, outcome=2, reason=12, mark=5).split()[3]], [0]))
+    items = struct.pack("<8h", 16, 17, 18, 19, 20, 21, 22, -23)        # an item table of 8 off4 entries at off4 200
+    K1 = lambda arg: M(bset(0, ANY, UP, 0, 1, 0, params=((0, 7), (1, arg), (2, -5), (0, 0))))
+    lines = run(bound + [m19(200, items), K1(0), M(blst(0, count=8, mark=6)), "tick 2000", inp(RING, UP),
+                         M(blst(0, items=200, count=8, mark=7)), K1(7), inp(RING, UP), K1(-2), inp(RING, UP), "loc 0",
+                         K1(0), inp(RING, UP)])
+    check("kind 1 with no item table: the edge; c' + arg past the list (1 + 7) or before it (1 - 2): the edge, nothing opened;"
+          " inside it, the table's entry (P1 = item[1] = 17) beside kind 0's arg (7) and kind 2's c' × pitch + arg (32 - 5)",
+          ([l.split()[3] for l in asends(lines)], locs(lines)[0][0]),
+          ([applied(1, RING, UP, 2000, outcome=1, cursor=0, mark=6).split()[3],
+            applied(2, RING, UP, 2000, outcome=1, cursor=0, mark=7).split()[3],
+            applied(3, RING, UP, 2000, outcome=1, cursor=0, mark=7).split()[3],
+            applied(4, RING, UP, 2000, cursor=1, mark=7, P=(7, 17, 1 * 32 - 5, 0)).split()[3]], 0))
+    bad = bytes([2]) + P1[1:]                                          # the program rewritten: version 2
+    lines = run(bound + [m19(16, bad), "tick 2000", inp(RING, UP), "eng", "loc 0"])
+    check("a program rewritten after its SET: the walk at the fire refuses 5, nothing opens",
+          (asends(lines), words(lines), locs(lines)[0][0]), ([applied(1, RING, UP, 2000, reason=5, outcome=2)], [0], 0))
+
+    print("-- C2: the close set and the sends' order (§6.2 steps 11, 15)")
+    lines = run(bound + ["tick 2000", play(1, prog4=16, tag=0x77), "tick 2010", inp(RING, UP), "loc 1", "loc 0"])
+    a = asends(lines)
+    check("a fire whose areas meet a drawing phone instance in another slot closes it: its outcome-1 114 is sent before the"
+          " fire's 115", ([l.split()[3][8:12] for l in a], locs(lines)[0][0], locs(lines)[1][:2]),
+          (["9207", "9a07"], 0, [1, 1]))
+    lines = run(bound + ["tick 2000", inp(RING, UP), "tick 2010", inp(RING, UP), "loc 0", "blist 0"])
+    check("a second fire in its own slot closes the first local instance silently (no 114) and opens its own (tag 2, cursor 2)",
+          ([l.split()[3][8:12] for l in asends(lines)], locs(lines)[0], blists(lines)[0][2]), (["9a07", "9a07"], [1, 1, 0, 8, 2], 2))
+    lines = run(bound + ["sendfail 1", "tick 2000", inp(RING, UP), "sendfail 0", "bind", "settings " + control(OP_TELEMETRY, 3).hex()])
+    check("a report whose send fails: field 38 + 1, sent once and not again (one attempt)",
+          ([l.split()[0] for l in lines if l.split()[0] in ("send", "unsent") and "9a07" in l], binds(lines)[0][3]), (["unsent"], 1))
+
+    print("-- C2: taps (§6.2, §6.4 the tap press, the report-only entry)")
+    PRESS = bset(4, RING, TAP, 0, 0, 0, period=34, prog4=64)
+    lines = run(bound + [M(PRESS), "tick 2000", inp(RING, TAP), "loc 0", "blist 0", inp(0, TAP), "kcount"])
+    check("a ring tap presses: outcome 0 drew with its program's P and prog, the cursor unmoved, newest S its S; a temple tap"
+          " (devType 0) passes through with no report",
+          (asends(lines), locs(lines)[0][:2], blists(lines)[0][2], blists(lines)[0][5:], kcounts(lines)),
+          ([applied(1, RING, TAP, 2000, entry=4, P=(0, 0, 0, 0), prog=64)], [1, 1], 0, [1, 1], [[2, 0, 0]]))
+    lines = run(bound + [M(PRESS), "tick 2000", inp(RING, UP), "tick 2010", inp(RING, TAP), "loc 0", "blist 0"])
+    check("a tap whose close set holds a local instance (an uncommitted scroll in its slot): refused 17 with its P and prog,"
+          " nothing closed",
+          ([l.split()[3] for l in asends(lines)][1:], locs(lines)[0][:2] + locs(lines)[0][4:], blists(lines)[0][2]),
+          ([applied(2, RING, TAP, 2010, entry=4, outcome=2, reason=17, cursor=1, P=(0, 0, 0, 0), prog=64).split()[3]], [1, 1, 1], 1))
+    RO = bset(4, RING, TAP, 0, 0, 0, prog4=0xFFFF)
+    lines = run(bound + [M(RO), "tick 2000", inp(RING, TAP), "loc 0", "blist 0", "bind", "crc"])
+    check("the report-only entry: outcome 0 with no 10-14, nothing opened, the cursor and newest S untouched (S still taken)",
+          (asends(lines), locs(lines)[0][0], blists(lines)[0][2], blists(lines)[0][5:], binds(lines)[0][1:3]),
+          ([applied(1, RING, TAP, 2000, entry=4)], 0, 0, [0, 0], [1, 1]))
+    lines = run(bound + [M(RO), "tick 2000", inp(RING, UP), "tick 2010", inp(RING, TAP),
+                         M(blst(0, count=8, shift=9, mark=2)), inp(RING, TAP)])
+    check("the report-only entry with an uncommitted scroll in its slot: refused 17 (no 10-14); with the cursor lost too, 18"
+          " comes first", [l.split()[3] for l in asends(lines)][1:],
+          [applied(2, RING, TAP, 2010, entry=4, outcome=2, reason=17, cursor=1).split()[3],
+           applied(3, RING, TAP, 2010, entry=4, outcome=2, reason=18, cursor=0xFFFF, mark=2).split()[3]])
+    lines = run(bound + [M(RO), "tick 2000", play(0, prog4=16, tag=0x55), "tick 2010", inp(RING, TAP), "loc 0"])
+    check("the report-only entry closes nothing: an ordinary instance in its slot keeps drawing, no 114",
+          ([l.split()[3][8:12] for l in asends(lines)], locs(lines)[0][:2]), (["9a07"], [1, 0]))
+
+    print("-- C2: the left lens (§6.4 both lenses)")
+    lines = run(["lens L"] + bound[1:] + ["tick 2000", inp(RING, UP), "loc 0", "bind", "kcount"])
+    check("LEFT fires alike (S, the local instance, the cursor) and sends nothing",
+          (len([l for l in lines if l.startswith("send ")]), locs(lines)[0][:2], binds(lines)[0][1:3], kcounts(lines)[-1]),
+          (0, [1, 1], [1, 1], [1, 0, 0]))
+
 def bind_release_checks(check, kf):
     """The release-point stores (F1 item 7): `bind_live` and S to 0 inside the masked section's IDLE branch and in the
     holder's settlement (FIRMWARE.md §6.3 the empty table, §6.8, §5.11 row 3)."""
@@ -1614,6 +1769,7 @@ def main():
     fx3_checks(check, kf)
     inst_checks(check, kf)
     bind_checks(check, kf)
+    fire_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
