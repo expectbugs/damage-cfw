@@ -168,6 +168,7 @@ uint32_t host_bind_entry(uint32_t n, uint32_t *out);
 uint32_t host_engine_word(void);
 uint32_t host_local(uint32_t n, uint32_t *out);
 uint32_t host_ctx_present(void);
+void host_bind_seq(uint32_t v);
 extern void (*volatile host_word_door)(void);   /* damage_input.c, host only: run while a holder holds the word */
 int damage_input_hook(const uint8_t *record, uint32_t len);   /* damage_input.c: the patched site's target */
 
@@ -803,6 +804,8 @@ int main(void) {
         } else if (!strncmp(line, "sendword", 8)) {
             printf("sendword %u %u\n", send_calls, send_held);
             send_calls = send_held = 0;
+        } else if (!strncmp(line, "bindseq ", 8)) {
+            host_bind_seq((uint32_t)strtoul(line + 8, 0, 10));
         } else if (!strncmp(line, "ctxany", 6)) {
             printf("ctxany %u\n", host_ctx_present());
         } else if (!strncmp(line, "door ", 5)) {

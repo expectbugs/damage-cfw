@@ -277,3 +277,10 @@ uint32_t host_local(uint32_t n, uint32_t *out) {
 uint32_t host_ctx_present(void) {
     return *(customCfwContext **)CFW_CTX_SLOT != 0;
 }
+
+/* S planted (`bindseq N`): the lens's sequence as a long session leaves it, so the 16-bit wrap is reached
+ * without 65,536 gestures. A planted state, as `cachepoke` is. */
+void host_bind_seq(uint32_t v) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (ctx) ctx->bind_seq = (uint16_t)v;
+}

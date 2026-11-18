@@ -139,11 +139,18 @@ static void damage_engine_release_point(customCfwContext *ctx, int cache_goes) {
 #define DMG_MOTION_PLAY        0u
 #define DMG_MOTION_RETARGET    1u
 #define DMG_MOTION_CLOSE       2u
+#define DMG_MOTION_COMMIT      3u              /* C2, FIRMWARE.md §6.5: the phone agrees with a local fire */
+#define DMG_MOTION_DISCARD     4u              /* C2: it does not */
+#define DMG_MOTION_SETTLE      5u              /* C2: ends local pictures held longer than `age` */
 #define DMG_MOTION_ALL         0xFFu
+#define DMG_MOTION_NO_LIST     0xFFu           /* DISCARD's and SETTLE's "no list" */
 #define DMG_MOTION_FIELD       114u            /* notify field 114 DamageMotion (§5.8) */
 #define DMG_MOTION_PLAY_LEN    18u
 #define DMG_MOTION_RETARGET_LEN 11u
 #define DMG_MOTION_CLOSE_LEN   3u
+#define DMG_MOTION_COMMIT_LEN  18u
+#define DMG_MOTION_DISCARD_LEN 8u
+#define DMG_MOTION_SETTLE_LEN  10u
 #define DMG_PERIOD_MIN         16u
 #define DMG_PERIOD_MAX         128u
 #define DMG_STEPS_MAX          255u
@@ -313,7 +320,9 @@ static void damage_motion_note_close(customCfwContext *ctx, uint32_t slot, const
 }
 
 /* A mode-26 message refused (outcome 2), with the reason damage_refuse just recorded. The slot and the
- * tag go in when the message held them: a slot byte for the three subs, a tag for a PLAY long enough. */
+ * tag go in when the message held them: a slot byte for the six subs, a tag for a PLAY long enough, and (C2)
+ * for a COMMIT its S, the tag of the instance it names (§6.5: its outcome-3 body's field 3); an unknown sub
+ * (6..255) carries no slot. DISCARD's and SETTLE's S is a bound, not one instance's tag: no field 3. */
 static void damage_motion_refused(customCfwContext *ctx, const uint8_t *src, uint32_t srclen) {
     if (ctx == 0 || src == 0) return;
     damage_motion_note *n = &ctx->eng_ui[DMG_UI_REFUSAL];
@@ -322,19 +331,26 @@ static void damage_motion_refused(customCfwContext *ctx, const uint8_t *src, uin
     n->outcome = 2u; n->reason = ctx->dmg_ref_reason; n->uptime = FW_MS_TICK;
     n->has = 0u; n->slot = 0u; n->tag = 0u;
     n->ordinal = 0u; n->drawn = 0u; n->folded = 0u; n->crc = 0u; n->us = 0u;
-    if (srclen >= 3u && sub <= DMG_MOTION_CLOSE) { n->has |= 1u; n->slot = src[2]; }
+    if (srclen >= 3u && sub <= DMG_MOTION_SETTLE) { n->has |= 1u; n->slot = src[2]; }
     if (srclen >= 8u && sub == DMG_MOTION_PLAY) { n->has |= 2u; n->tag = (uint16_t)rd16(src + 6); }
+    if (srclen >= 5u && sub == DMG_MOTION_COMMIT) { n->has |= 2u; n->tag = (uint16_t)rd16(src + 3); }
     ctx->eng_ui_mask |= (uint8_t)(1u << DMG_UI_REFUSAL);
 }
 
 /* The ui_task's captures, at the end of image_worker — after the present is queued or the gate given
- * back, outside the engine word: slot order, then the refusal (A.2). */
+ * back, outside the engine word: the closes in slot order, then (C2) the COMMITs' outcome-3 bodies in slot
+ * order, then the refusal (A.2). */
 static void damage_motion_send_ui(customCfwContext *ctx) {
     if (ctx == 0) return;
-    uint8_t mask = ctx->eng_ui_mask;
+    uint8_t mask = ctx->eng_ui_mask, commits = ctx->eng_commit_mask;
     ctx->eng_ui_mask = 0;
-    for (uint32_t i = 0; i <= DMG_UI_REFUSAL; i++)
+    ctx->eng_commit_mask = 0;
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++)
         if (mask & (1u << i)) damage_motion_send(ctx->eng_ui_buf, sizeof ctx->eng_ui_buf, &ctx->eng_ui[i]);
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++)
+        if (commits & (1u << i)) damage_motion_send(ctx->eng_ui_buf, sizeof ctx->eng_ui_buf, &ctx->eng_commit[i]);
+    if (mask & (1u << DMG_UI_REFUSAL))
+        damage_motion_send(ctx->eng_ui_buf, sizeof ctx->eng_ui_buf, &ctx->eng_ui[DMG_UI_REFUSAL]);
 }
 
 /* ---- closes (§5.6), under the word -------------------------------------------------------------- */
@@ -893,7 +909,8 @@ static void damage_motion_start_state(customCfwContext *ctx, const damage_instan
 
 typedef struct {
     uint32_t sub, slot;
-    damage_instance cand;     /* PLAY: the instance to open; RETARGET: the slot's, walked with its new P */
+    uint32_t seq, list, cursor, age;   /* C2: COMMIT, DISCARD, SETTLE (§6.5) */
+    damage_instance cand;     /* PLAY: the instance to open; RETARGET: the slot's, walked with its new P; COMMIT: its program */
 } damage_motion_msg;
 
 /* A CLOSE, and an unknown sub (3..255), are 3 bytes, as §4 holds mode 23's other subs ("3 for any other
@@ -903,6 +920,9 @@ static uint32_t damage_motion_need(const uint8_t *src, uint32_t srclen) {
     if (srclen < 2u) return 2u;
     if (src[1] == DMG_MOTION_PLAY) return DMG_MOTION_PLAY_LEN;
     if (src[1] == DMG_MOTION_RETARGET) return DMG_MOTION_RETARGET_LEN;
+    if (src[1] == DMG_MOTION_COMMIT) return DMG_MOTION_COMMIT_LEN;
+    if (src[1] == DMG_MOTION_DISCARD) return DMG_MOTION_DISCARD_LEN;
+    if (src[1] == DMG_MOTION_SETTLE) return DMG_MOTION_SETTLE_LEN;
     return DMG_MOTION_CLOSE_LEN;
 }
 
@@ -956,6 +976,32 @@ static int damage_motion_shape(customCfwContext *ctx, const damage_instance *in)
     return 1;
 }
 
+/* C2 (FIRMWARE.md §6.5): COMMIT's, DISCARD's and SETTLE's values (12: slot 0..3, also 0xFF for DISCARD and
+ * SETTLE; list 0..3, also 0xFF none for DISCARD and SETTLE; a named list's cursor below its count), then
+ * COMMIT's program: the walk (5; `self` 5) -> areas (2) -> a `none` backdrop's area (2) -> step values (12).
+ *   [26][3] COMMIT   slot u8 · S u16 · list u8 · cursor u16 · prog u16 · P0..P3 s16          (18 B)
+ *   [26][4] DISCARD  slot u8 (0xFF all) · S u16 · list u8 (0xFF none) · cursor u16           (8 B)
+ *   [26][5] SETTLE   slot u8 (0xFF all) · S u16 · list u8 (0xFF none) · cursor u16 · age u16 (10 B) */
+static int damage_motion_check_answer(customCfwContext *ctx, const uint8_t *src, damage_motion_msg *m) {
+    uint32_t commit = m->sub == DMG_MOTION_COMMIT;
+    m->seq = rd16(src + 3); m->list = src[5]; m->cursor = rd16(src + 6);
+    m->age = m->sub == DMG_MOTION_SETTLE ? rd16(src + 8) : 0u;
+    if (m->slot >= DMG_ENG_SLOTS && (commit || m->slot != DMG_MOTION_ALL)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
+    if (m->list >= DMG_BIND_LISTS && (commit || m->list != DMG_MOTION_NO_LIST)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
+    if (m->list < DMG_BIND_LISTS && m->cursor >= ctx->bind_list[m->list].count) { damage_refuse(src, DMG_REF_VALUE); return -1; }
+    if (!commit) return 0;
+    damage_instance *c = &m->cand;
+    bzero((uint8_t *)c, sizeof *c);
+    c->prog4 = (uint16_t)rd16(src + 8);
+    for (uint32_t i = 0; i < 4u; i++) c->param[i] = (int16_t)rd16(src + 10u + 2u * i);
+    if (!damage_motion_walk(ctx, c)) { damage_refuse(src, DMG_REF_RECORD); return -1; }
+    if (damage_motion_has_self(ctx, c)) { damage_refuse(src, DMG_REF_RECORD); return -1; }
+    if (!damage_motion_areas(c)) { damage_refuse(src, DMG_REF_BOUNDS); return -1; }
+    if (!damage_motion_backdrops(c)) { damage_refuse(src, DMG_REF_BOUNDS); return -1; }
+    if (!damage_motion_values(ctx, c)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
+    return 0;
+}
+
 /* Under the word: DRAW2 (9) -> ENGINE (15) -> slot, period (12; an unknown sub too; no range on P0..P3,
  * A.10) -> RETARGET of an empty slot (16) -> RETARGET's shape, from the instance's program (12, C1-R1
  * item 9) -> the record walk (5) -> areas (2) -> `none` backdrops (2) ->
@@ -966,9 +1012,10 @@ static int damage_motion_check(customCfwContext *ctx, const uint8_t *src, damage
     uint32_t flags = ctx->dmg_flags;                     /* read once per message (§5.8) */
     if (!(flags & DMG_FLAG_DRAW2)) { damage_refuse(src, DMG_REF_DRAW2); return -1; }
     if (!(flags & DMG_FLAG_ENGINE)) { damage_refuse(src, DMG_REF_FLAG); return -1; }
-    if (m->sub > DMG_MOTION_CLOSE) { damage_refuse(src, DMG_REF_VALUE); return -1; }
+    if (m->sub > DMG_MOTION_SETTLE) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (m->sub == DMG_MOTION_CLOSE && m->slot >= DMG_ENG_SLOTS && m->slot != DMG_MOTION_ALL) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (m->sub == DMG_MOTION_CLOSE) return 0;
+    if (m->sub >= DMG_MOTION_COMMIT) return damage_motion_check_answer(ctx, src, m);   /* C2: BIND is not checked (§6.5) */
     if (m->slot >= DMG_ENG_SLOTS) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (m->sub == DMG_MOTION_PLAY && (src[3] < DMG_PERIOD_MIN || src[3] > DMG_PERIOD_MAX)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (m->sub == DMG_MOTION_RETARGET && ctx->eng_inst[m->slot].state == DMG_INST_EMPTY) { damage_refuse(src, DMG_REF_NO_INSTANCE); return -1; }
@@ -1029,6 +1076,80 @@ static void damage_motion_apply(customCfwContext *ctx, uint8_t *shadow, damage_m
         rl_add(rl, c->track[t].area[lens][0], c->track[t].area[lens][1], c->track[t].area[lens][2], c->track[t].area[lens][3]);
 }
 
+/* ---- C2: the phone's answers (FIRMWARE.md §6.5), accepted, under the word ------------------------------
+ * Keyed by S as a signed 16-bit difference (it wraps). Each close goes through damage_motion_close: a drawing
+ * instance's outcome-1 body captured, a done one emptied silently, the stale mark set. Returns whether the message
+ * presents: COMMIT and DISCARD always; SETTLE only when it stopped one. */
+
+/* A local instance tagged at or after S in slot i (the comparison DISCARD and SETTLE key on). */
+static int damage_motion_local_from(const damage_instance *o, uint32_t seq) {
+    return o->state != DMG_INST_EMPTY && o->local && (int16_t)(uint16_t)(o->tag - seq) >= 0;
+}
+
+/* COMMIT: PLAY's close pass over the OTHER slots; END(prog, P) into the shadow, always, and RIGHT's CRC right
+ * after it; in its slot the local instance tagged S becomes ordinary (a drawing one runs on to step T and sends
+ * its own outcome-0 body carrying this CRC; a holding one turns done, no body), a local one tagged newer is left
+ * drawing, anything else is closed; the list's cursor := COMMIT's only when S is the list's newest fire; one
+ * outcome-3 body (fields 6, 7, 9 the adopted instance's, 0 when none was adopted). */
+static void damage_motion_commit(customCfwContext *ctx, uint8_t *shadow, damage_motion_msg *m, cfw_rectlist *rl) {
+    uint32_t lens = damage_lens(), slot = m->slot;
+    damage_instance *c = &m->cand, *in = &ctx->eng_inst[slot];
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++)
+        if (i != slot && ctx->eng_inst[i].state != DMG_INST_EMPTY && damage_motion_areas_meet(&ctx->eng_inst[i], c))
+            damage_motion_close(ctx, i);
+    damage_motion_paint(ctx, c, shadow, c->T, lens, 0);          /* END, into the shadow */
+    uint32_t crc = damage_motion_end_crc(shadow, c, lens);
+    damage_motion_note *n = &ctx->eng_commit[slot];
+    n->drawn = 0; n->folded = 0; n->us = 0;
+    if (in->state != DMG_INST_EMPTY && in->local && in->tag == (uint16_t)m->seq) {
+        n->drawn = in->drawn; n->folded = in->folded; n->us = in->step_us_max;
+        in->local = 0;
+        in->end_crc = crc;
+        if (in->state == DMG_INST_DRAWING && in->d >= in->T) in->state = DMG_INST_DONE;   /* it held step T */
+        ctx->dmg_panel_stale = 1;
+    } else if (!(in->state != DMG_INST_EMPTY && in->local && (int16_t)(uint16_t)(in->tag - m->seq) > 0)) {
+        damage_motion_close(ctx, slot);
+    }
+    damage_bind_list *L = &ctx->bind_list[m->list];
+    if (L->has_newest && L->newest == (uint16_t)m->seq) L->cursor = (uint16_t)m->cursor;
+    n->seq = __atomic_add_fetch(&ctx->eng_seq, 1u, __ATOMIC_SEQ_CST);
+    n->slot = (uint8_t)slot; n->tag = (uint16_t)m->seq; n->outcome = 3u; n->ordinal = 0u; n->crc = crc;
+    n->reason = 0u; n->uptime = FW_MS_TICK; n->has = 3u;
+    ctx->eng_commit_mask = (uint8_t)(ctx->eng_commit_mask | (1u << slot));
+    for (uint32_t t = 0; t < c->tracks; t++)
+        rl_add(rl, c->track[t].area[lens][0], c->track[t].area[lens][1], c->track[t].area[lens][2], c->track[t].area[lens][3]);
+}
+
+/* DISCARD: in each named slot every local instance tagged at or after S stops (outcome 1 drawing or holding; a
+ * done one emptied silently); ordinary ones are untouched; the named list's cursor is set (clearing lost). */
+static void damage_motion_discard(customCfwContext *ctx, damage_motion_msg *m) {
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++)
+        if ((m->slot == DMG_MOTION_ALL || m->slot == i) && damage_motion_local_from(&ctx->eng_inst[i], m->seq))
+            damage_motion_close(ctx, i);
+    if (m->list != DMG_MOTION_NO_LIST) ctx->bind_list[m->list].cursor = (uint16_t)m->cursor;
+}
+
+/* SETTLE: in each named slot a local instance tagged at or after S that has held its last step for at least
+ * `age` OS ticks — d = T and now - (t0 + (T-1)·P) >= age, an unsigned 32-bit difference — stops (outcome 1);
+ * drawing, younger and ordinary ones are untouched; then the named list's cursor is set (clearing lost) unless
+ * a local instance tagged at or after S still draws in a named slot. Returns 1 when it stopped one. */
+static uint32_t damage_motion_settle(customCfwContext *ctx, damage_motion_msg *m) {
+    uint32_t now = FW_MS_TICK, stopped = 0, drawing = 0;
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
+        damage_instance *o = &ctx->eng_inst[i];
+        if (m->slot != DMG_MOTION_ALL && m->slot != i) continue;
+        if (o->state != DMG_INST_DRAWING || !damage_motion_local_from(o, m->seq) || o->d != o->T) continue;
+        if ((uint32_t)(now - (o->t0 + (uint32_t)(o->T - 1u) * o->period)) < m->age) continue;
+        damage_motion_close(ctx, i);
+        stopped = 1;
+    }
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++)
+        if ((m->slot == DMG_MOTION_ALL || m->slot == i) && ctx->eng_inst[i].state == DMG_INST_DRAWING &&
+            damage_motion_local_from(&ctx->eng_inst[i], m->seq)) drawing = 1;
+    if (m->list != DMG_MOTION_NO_LIST && !drawing) ctx->bind_list[m->list].cursor = (uint16_t)m->cursor;
+    return stopped;
+}
+
 /* Mode 26 (§5.5), from image_dispatch: `present` 1 at the top level, 0 inside a batch (the batch then
  * presents). A PLAY or RETARGET presents its END (step 1 is drawn by that present's copy hook, F2b).
  * An accepted CLOSE presents like every gated message — alone its own present, in a batch the batch's —
@@ -1052,13 +1173,18 @@ static int damage_op_motion(uint8_t *state, const uint8_t *src, uint32_t srclen,
         damage_motion_refused(ctx, src, srclen);
         return -1;
     }
-    damage_motion_apply(ctx, shadow, &m, rl);
+    uint32_t show = 1;
+    if (m.sub == DMG_MOTION_COMMIT) damage_motion_commit(ctx, shadow, &m, rl);
+    else if (m.sub == DMG_MOTION_DISCARD) damage_motion_discard(ctx, &m);
+    else if (m.sub == DMG_MOTION_SETTLE) show = damage_motion_settle(ctx, &m);
+    else damage_motion_apply(ctx, shadow, &m, rl);
     damage_engine_letdown(ctx);
     /* a PLAY or RETARGET opened an instance: the thread replans whether or not this message's own present
      * is queued (§5.2); from a task the set does not go through a queue and cannot fail for one (V, §5.2).
-     * A CLOSE opened nothing (and may come before any PLAY made the flags). */
-    if (m.sub != DMG_MOTION_CLOSE) DMG_OS_FLAGS_SET(ctx->eng_flags, DMG_ENG_FLAG_BIT);
-    if (present) present_shadow(state, PANEL_W, PANEL_H, rl);
+     * A CLOSE, COMMIT, DISCARD or SETTLE opened nothing (and may come before any PLAY made the flags). */
+    if (m.sub == DMG_MOTION_PLAY || m.sub == DMG_MOTION_RETARGET) DMG_OS_FLAGS_SET(ctx->eng_flags, DMG_ENG_FLAG_BIT);
+    /* a SETTLE that stopped nothing queues no present: the image worker marks the panel stale (§6.5) */
+    if (present && show) present_shadow(state, PANEL_W, PANEL_H, rl);
     return 0;
 }
 

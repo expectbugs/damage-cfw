@@ -174,9 +174,11 @@ def motion_checks(check, kf):
           [play(4)]), refused(9))
     check("ENGINE (15) with DRAW2 armed alone and a slot past 3", refusals(lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2).hex()],
           [play(4)]), refused(15))
-    check("slot, period and sub (12): a PLAY slot 4 naming no program, periods 15 and 129, sub 3, CLOSE slot 4, RETARGET slot 4"
-          " (12 before 16)", refusals(arm, [play(4, prog4=0x3000), play(0, period=15, prog4=0x3000), play(0, period=129),
-                                            "msg 1a0300", close(4), retarget(4)]), refused(12, 6))
+    # C2: subs 3-5 are COMMIT, DISCARD and SETTLE on a bit-10 build, so the unknown sub here is 0x40 (the build spec's 9.2
+    # class: an input made build-neutral, its expectation unchanged)
+    check("slot, period and sub (12): a PLAY slot 4 naming no program, periods 15 and 129, sub 0x40, CLOSE slot 4, RETARGET"
+          " slot 4 (12 before 16)", refusals(arm, [play(4, prog4=0x3000), play(0, period=15, prog4=0x3000), play(0, period=129),
+                                            "msg 1a4000", close(4), retarget(4)]), refused(12, 6))
     check("RETARGET of an empty slot (16) whose program would not walk either", refusals(arm, [retarget(1, (999, 0, 0, 0))]), refused(16))
     sd = dict(steps=4, kind=0, src=4, xL=12, y=11, lvl0=15, lvl1=15)
     fives = [P(T0, version=2), P(T0, ntracks=0), P(T0, ntracks=9), P(T0, extra=b"\x00"),
@@ -252,7 +254,7 @@ def motion_checks(check, kf):
 
     print("-- C1 F2a: notify 114 (§5.8, A.2)")
     lines = run(["lens R", "tick 1000", play(2, tag=0xBEEF), "tick 1001", close(3), "tick 1002", "msg 1a", "tick 1003",
-                 "msg 1a05ff", "tick 1004", retarget(1)])
+                 "msg 1a41ff", "tick 1004", retarget(1)])   # C2: an unknown sub is 6..255 (0x41; it was 5)
     check("a refusal's body: outcome 2 with the reason; the slot when the message held one, the tag when a PLAY held it; the"
           " sequence counts every body; uptime the OS tick", msends(lines),
           [motion(1, 2, 1000, slot=2, tag=0xBEEF, reason=3), motion(2, 2, 1001, slot=3, reason=3), motion(3, 2, 1002, reason=1),
@@ -644,8 +646,9 @@ def fx1_checks(check, kf):
           paths(lines), [1])
 
     print("-- C1 FX1 item 8: an unknown mode-26 sub — 3 bytes (else 1), then 12; no slot in its body")
-    lines = run(arm + ["tick 1100", "msg 1a03", "dmg", "msg 1a03ff", "dmg", "msg 1a05ff0000", "dmg", "msg 1aff00", "dmg"])
-    check("sub 3 in 2 bytes (1), sub 3 in 3 (12), sub 5 in 5 (1), sub 255 in 3 (12); each body outcome 2 with no slot",
+    # C2: an unknown sub is 6..255 on a bit-10 build (FIRMWARE.md §6.5), so the subs here are 0x40 and 0x41 (were 3 and 5)
+    lines = run(arm + ["tick 1100", "msg 1a40", "dmg", "msg 1a40ff", "dmg", "msg 1a41ff0000", "dmg", "msg 1aff00", "dmg"])
+    check("sub 0x40 in 2 bytes (1), sub 0x40 in 3 (12), sub 0x41 in 5 (1), sub 255 in 3 (12); each body outcome 2 with no slot",
           (rcs(lines)[-4:], refs(lines), msends(lines)),
           ([-1] * 4, [(26, 1), (26, 12), (26, 1), (26, 12)],
            [motion(1, 2, 1100, reason=1), motion(2, 2, 1100, reason=12), motion(3, 2, 1100, reason=1), motion(4, 2, 1100, reason=12)]))
@@ -1289,6 +1292,160 @@ def hold_checks(check, kf):
           " report-only fire draws nothing and leaves it",
           [telf(lines[:i + 1], [37]) for i, l in enumerate(lines) if l.startswith("send ") and "fa06" in l][-2:], [[1234], [1234]])
 
+def commit_msg(slot, S, lst, cursor, prog4=16, P=(0, 0, 0, 0)):
+    return bytes([26, 3, slot]) + struct.pack("<HBHH4h", S & 0xFFFF, lst, cursor, prog4, *P)
+def discard_msg(slot, S, lst, cursor): return bytes([26, 4, slot]) + struct.pack("<HBH", S & 0xFFFF, lst, cursor)
+def settle_msg(slot, S, lst, cursor, age): return bytes([26, 5, slot]) + struct.pack("<HBHH", S & 0xFFFF, lst, cursor, age)
+
+def answer_checks(check, kf):
+    REC = bytes([8, 0, 4, 0, 0xFF, 0xFF, 0x2F])
+    P1 = prog(track([seg(FILL, 4, kind=5)], 2, (10, 10, 20, 8)),     # T 8
+              track([seg(DRAW, 8, src=4, xL=12, y=11, dxL=4, lvl0=15, lvl1=15)], NONE, (12, 11, 16, 6)))
+    P2 = prog(track([seg(FILL, 3, kind=9)], 2, (100, 100, 20, 8)))   # T 3, elsewhere, at off4 64
+    PS = prog(track([seg(FILL, 3, kind=9)], SELF, (10, 10, 20, 8)))  # a `self` backdrop, at off4 96
+    PB = prog(track([seg(FILL, 3, kind=9)], 2, (630, 10, 20, 8)))    # off the panel, at off4 128
+    PN = prog(track([seg(FILL, 3, kind=9)], NONE, (10, 10, 20, 8)))  # a `none` backdrop with nothing under it, at off4 160
+    PV = prog(track([seg(FILL, 3, kind=16)], 2, (10, 10, 20, 8)))    # a level 16, at off4 192
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_BIND
+    progs = [m19(4, REC), m19(16, P1), m19(64, P2), m19(96, PS), m19(128, PB), m19(160, PN), m19(192, PV)]
+    arm = lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf] + progs
+    bound = arm + [M(bset(0, ANY, UP, 0, 1, 0)), M(blst(0, count=8, shift=0, mark=1))]
+    inp = lambda dev, eid: f"input {dev} {eid} 0"
+    m114 = lambda lines: [l for l in sends(lines) if l.split()[3][8:12] == "9207"]
+    T_END = 2000 + 7 * 34
+    def refs_of(setup, msgs):
+        cmds = list(setup)
+        for m in msgs: cmds += [m, "dmg", "eng"]
+        lines = run(cmds)
+        d = [dmg([l]) for l in lines if l.startswith("dmg ")]
+        return [(r, x["refReason"], e) for r, x, e in zip(rcs(lines)[-len(msgs):], d, words(lines))], m114(lines)
+    ref = run(arm + ["tick 2000", play(0, prog4=16), "inst 0", "px 10 10 20 8"])
+    END_CRC = [[int(v) for v in l.split()[2:]] for l in ref if l.startswith("inst ")][0][9]
+    END_PX = [l.split()[1] for l in ref if l.startswith("px ")][0]
+
+    print("-- C2: COMMIT's check order (§6.5: 4, 1, 3, 14, 9, 15, 12, 5, 2, 12), each with its outcome-2 114")
+    C = commit_msg(0, 7, 0, 1)
+    got, b = refs_of(lease + ["shadow 0"], [M(C[:-1])])                                                   # no shadow, short
+    got2, _ = refs_of(lease + ["settings " + FC_RELEASE.hex()], [M(C[:-1])])                              # short, no lease
+    got3, _ = refs_of(["lens R", "tick 1000", "eng claim"], [M(C)])                                       # no lease, held
+    got4, _ = refs_of(lease + ["eng claim"], [M(C)])                                                      # held, no DRAW2
+    got5, _ = refs_of(lease + ["settings " + control(OP_FLAGS_SET, FLAG_ENGINE).hex()], [M(C)])           # no DRAW2, no ENGINE
+    got6, _ = refs_of(lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_BIND).hex()], [M(commit_msg(4, 7, 0, 1))])
+    got7, b7 = refs_of(bound, [M(commit_msg(4, 7, 0, 1, prog4=0x3000)), M(commit_msg(0xFF, 7, 0, 1)), M(commit_msg(0, 7, 4, 1)),
+                               M(commit_msg(0, 7, 0xFF, 1)), M(commit_msg(0, 7, 0, 8, prog4=0x3000)), M(commit_msg(0, 7, 1, 0)),
+                               M(commit_msg(0, 7, 0, 1, prog4=0x3000)), M(commit_msg(0, 7, 0, 1, prog4=96)),
+                               M(commit_msg(0, 7, 0, 1, prog4=128)), M(commit_msg(0, 7, 0, 1, prog4=160)),
+                               M(commit_msg(0, 7, 0, 1, prog4=192))])
+    check("no shadow (4) -> length (1) -> the lease (3) -> the word (14) -> DRAW2 (9) -> ENGINE (15) -> values (12: slot 4, slot"
+          " 0xFF, list 4, list 0xFF, cursor 8 of 8 — before a program that would not walk — a list not live: count 0) ->"
+          " the walk (5), `self` (5) -> areas (2) -> a `none` backdrop (2) -> step values (12); every refusal leaves the word"
+          " IDLE but the held one's",
+          got + got2 + got3 + got4 + got5 + got6 + got7,
+          [(-1, 4, 0), (-1, 1, 0), (-1, 3, 1), (-1, 14, 1), (-1, 9, 0), (-1, 15, 0)]
+          + [(-1, 12, 0)] * 6 + [(-1, 5, 0), (-1, 5, 0), (-1, 2, 0), (-1, 2, 0), (-1, 12, 0)])
+    check("each refusal's 114: outcome 2, its reason, the slot and S as the tag (here: slot 4, S 7, reason 12; a COMMIT in 17"
+          " bytes carries the slot and S too)", [b7[0], b[0]],
+          [motion(1, 2, 1000, slot=4, tag=7, reason=12), motion(1, 2, 1000, slot=0, tag=7, reason=4)])
+
+    print("-- C2: COMMIT (§6.5): adoption, END always, the newest-S rule, outcome 3")
+    lines = run(bound + ["tick 2000", inp(RING, UP), "tick 2001", "wake", "tick 2010", M(commit_msg(0, 1, 0, 1)), "loc 0",
+                         "px 10 10 20 8", "blist 0", f"tick {T_END}", "wake", "loc 0", "sendword"])
+    check("COMMIT of a drawing local tagged S: END into the shadow (the PLAY's END, its CRC), one outcome-3 body (tag S, ordinal"
+          " 0, the adopted instance's steps drawn so far 1 and folded 0), the instance ordinary and still drawing, the cursor"
+          " (S the newest fire) 1; at step T it sends its own outcome-0 body carrying COMMIT's CRC and turns done",
+          (m114(lines), locs(lines)[0][:2], [l.split()[1] for l in lines if l.startswith("px ")], blists(lines)[0][2], locs(lines)[1][:2],
+           sendwords(lines)[0][1]),
+          ([motion(1, 3, 2010, slot=0, tag=1, drawn=1, crc=END_CRC), motion(2, 0, T_END, slot=0, tag=1, drawn=2, folded=6, crc=END_CRC)],
+           [1, 0], [END_PX], 1, [2, 0], 0))
+    lines = run(bound + ["tick 2000", inp(RING, UP), f"tick {T_END}", "wake", "tick 3000", M(commit_msg(0, 1, 0, 1)), "loc 0",
+                         "tick 4000", "wake"])
+    check("COMMIT of a holding local: it turns done, no body of its own — only the outcome-3 body (drawn 1: step T, 7 passed over)",
+          (m114(lines), locs(lines)[0][:2]), ([motion(1, 3, 3000, slot=0, tag=1, drawn=1, folded=7, crc=END_CRC)], [2, 0]))
+    lines = run(bound + ["tick 2000", M(commit_msg(0, 9, 0, 5)), "px 10 10 20 8", "blist 0", "loc 0"])
+    check("COMMIT with nothing to adopt: END is written all the same, the outcome-3 body says 0 and 0, the cursor is not"
+          " written (S 9 is not the list's newest fire: it has none)",
+          (m114(lines), [l.split()[1] for l in lines if l.startswith("px ")], blists(lines)[0][2], locs(lines)[0][0]),
+          ([motion(1, 3, 2000, slot=0, tag=9, crc=END_CRC)], [END_PX], 0, 0))
+    lines = run(bound + ["tick 2000", inp(RING, UP), "tick 2010", inp(RING, UP), "tick 2020", M(commit_msg(0, 1, 0, 1)), "loc 0",
+                         "blist 0"])
+    check("a COMMIT older than the newest fire: the newer local in its slot is left drawing, the cursor (2) kept",
+          (m114(lines), locs(lines)[0][:2] + locs(lines)[0][4:], blists(lines)[0][2]),
+          ([motion(1, 3, 2020, slot=0, tag=1, crc=END_CRC)], [1, 1, 2], 2))
+    lines = run(bound + ["tick 2000", play(1, prog4=16, tag=0x77), play(0, prog4=64, tag=0x66), "tick 2010",
+                         M(commit_msg(0, 5, 0, 1)), "loc 0", "loc 1"])
+    check("COMMIT's close pass over the other slots (a phone instance whose areas meet: outcome 1, sequence 1), then anything"
+          " else in its own slot closed (an ordinary instance: outcome 1, sequence 2); sent as the closes in slot order, then"
+          " the outcome-3 body",
+          ([x.split()[3] for x in m114(lines)], locs(lines)[0][0], locs(lines)[1][0]),
+          ([motion(2, 1, 2010, slot=0, tag=0x66, drawn=1, crc=[[int(v) for v in l.split()[2:]] for l in run(arm + ["tick 2000", play(0, prog4=64, tag=0x66), "inst 0"]) if l.startswith("inst ")][0][9]).split()[3],
+            motion(1, 1, 2010, slot=1, tag=0x77, drawn=1, crc=END_CRC).split()[3],
+            motion(3, 3, 2010, slot=0, tag=5, crc=END_CRC).split()[3]], 0, 0))
+    lines = run(lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE).hex(), "msg " + kf] + progs +
+                ["tick 2000", M(commit_msg(0, 9, 0, 0)), "dmg"])
+    check("COMMIT does not check BIND (§6.5) — but a list not live refuses a cursor (count 0: 12)", (rcs(lines)[-1], dmg(lines)["refReason"]), (-1, 12))
+
+    print("-- C2: DISCARD (§6.5)")
+    lines = run(bound + ["bindseq 65534", "tick 2000", inp(RING, UP), "tick 2020", "crc", M(discard_msg(0, 0xFFF0, 0, 4)), "crc",
+                         "loc 0", "blist 0"])
+    g = gates(lines)
+    check("DISCARD ≥ S across the 16-bit wrap: a local tagged 0xFFFF stopped by S 0xFFF0 (outcome 1 with its body), the"
+          " cursor set to 4; it presents",
+          (m114(lines), locs(lines)[0][0], blists(lines)[0][2], g[1][2] - g[0][2]),
+          ([motion(1, 1, 2020, slot=0, tag=0xFFFF)], 0, 4, 1))
+    lines = run(bound + ["bindseq 65535", M(bset(1, ANY, DOWN, 1, -1, 1, prog4=64)), M(blst(1, count=8, shift=3)), "tick 2000", inp(RING, UP),
+                         inp(RING, DOWN), "loc 0", "loc 1", "tick 2010", M(discard_msg(0xFF, 0xFFFE, 0xFF, 0)), "loc 0", "loc 1",
+                         M(discard_msg(0xFF, 2, 0xFF, 0))])
+    check("slot 0xFF: every slot; S 0xFFFE stops the locals tagged 0 and 1 (past the wrap: at or after); list 0xFF: no cursor",
+          ([x.split()[3] for x in m114(lines)], locs(lines)[0][4], locs(lines)[1][4], locs(lines)[2][0], locs(lines)[3][0]),
+          ([motion(1, 1, 2010, slot=0, tag=0).split()[3], motion(2, 1, 2010, slot=1, tag=1).split()[3]], 0, 1, 0, 0))
+    lines = run(bound + ["tick 2000", inp(RING, UP), "tick 2010", M(discard_msg(0, 2, 0, 0)), "loc 0"])
+    check("a local tagged before S is not stopped (1 < 2)", (m114(lines), locs(lines)[0][:2]), ([], [1, 1]))
+    lines = run(bound + ["tick 2000", inp(RING, UP), f"tick {T_END}", "wake", "tick 3000", M(discard_msg(0, 1, 0, 0)), "loc 0"])
+    check("a holding local is stopped with its body (outcome 1, drawn 1, folded 7)",
+          (m114(lines), locs(lines)[0][0]), ([motion(1, 1, 3000, slot=0, tag=1, drawn=1, folded=7)], 0))
+    fill = bytes([21]) + rect(200, 200, 8, 8) + bytes([9])
+    lines = run(bound + ["tick 2000", inp(RING, UP), "fb 0", "msg " + fill.hex(), "fb 1", "tick 2010", play(1, prog4=64, tag=0x44),
+                         M(discard_msg(0xFF, 1, 0xFF, 0)), "loc 0", "loc 1"])
+    check("a done local is emptied silently; an ordinary instance is untouched",
+          (m114(lines), locs(lines)[0][0], locs(lines)[1][:2]), ([], 0, [1, 0]))
+    lines = run(bound + [M(blst(0, count=8, shift=9)), "blist 0", M(discard_msg(0, 1, 0, 3)), "blist 0"])
+    check("DISCARD sets the named list's cursor, clearing lost", [x[2] for x in blists(lines)], [0xFFFF, 3])
+
+    print("-- C2: SETTLE (§6.5)")
+    AGE = 256
+    lines = run(bound + [M(bset(1, ANY, DOWN, 1, -1, 1, prog4=64)), M(blst(1, count=8, shift=3)), "tick 2000", inp(RING, UP),
+                         f"tick {T_END}", "wake", "tick 2300", inp(1, DOWN), "tick 2301", "wake", "blist 0", "blist 1", f"tick {T_END + AGE}", "crc",
+                         M(settle_msg(0xFF, 1, 0, 5, AGE)), "crc", "loc 0", "loc 1", "blist 0"])
+    g = gates(lines)
+    check("SETTLE stops a local held at step T for at least `age` ticks (outcome 1) and leaves a drawing one; the cursor is"
+          " kept while a local tagged at or after S still draws in a named slot; it presents (it stopped one)",
+          (m114(lines), locs(lines)[0][0], locs(lines)[1][:2], blists(lines)[2][2], g[1][2] - g[0][2]),
+          ([motion(1, 1, T_END + AGE, slot=0, tag=1, drawn=1, folded=7)], 0, [1, 1], 1, 1))
+    lines = run(bound + ["tick 2000", inp(RING, UP), f"tick {T_END}", "wake", f"tick {T_END + AGE - 1}", "crc",
+                         M(settle_msg(0, 1, 0, 5, AGE)), "crc", "loc 0", "blist 0", "engstat", f"tick {T_END + AGE}",
+                         M(settle_msg(0, 1, 0, 5, AGE)), "loc 0", "blist 0"])
+    g = gates(lines)
+    check("one tick younger than `age`: nothing stopped, no present (the gate given back, the panel marked stale), the cursor"
+          " kept (a local still draws); at `age` it stops and the cursor is set",
+          ([x.split()[3] for x in m114(lines)], locs(lines)[0][:2], blists(lines)[0][2], g[1][2] - g[0][2], g[1][0] - g[0][0],
+           g[1][1] - g[0][1], [l for l in lines if l.startswith("engstat")][0].split()[8], locs(lines)[1][0], blists(lines)[1][2]),
+          ([motion(1, 1, T_END + AGE, slot=0, tag=1, drawn=1, folded=7).split()[3]], [1, 1], 1, 0, 1, 1, "1", 0, 5))
+    t0 = 2 ** 32 - 100
+    lines = run(bound + ["settings " + FC_RELEASE.hex(), f"tick {t0}", "settings " + FC_ACQUIRE.hex(),
+                         "settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf] + progs +
+                [M(bset(0, ANY, UP, 0, 1, 0)), M(blst(0, count=8)), inp(RING, UP), f"tick {(t0 + 7 * 34) % 2 ** 32}", "wake",
+                 f"tick {(t0 + 7 * 34 + AGE) % 2 ** 32}", M(settle_msg(0, 1, 0, 5, AGE)), "loc 0"])
+    check("SETTLE's age is an unsigned 32-bit difference: across the tick's wrap it still stops at `age`",
+          (len(m114(lines)), locs(lines)[0][0]), (1, 0))
+    lines = run(bound + [M(blst(0, count=8, shift=9)), M(settle_msg(0xFF, 1, 0, 3, AGE)), "blist 0"])
+    check("SETTLE with nothing open sets the named list's cursor, clearing lost", blists(lines)[0][2], 3)
+    lines = run(["lens L"] + bound[1:] + ["tick 2000", inp(RING, UP), f"tick {T_END}", "wake", "blist 0",
+                                          f"tick {T_END + AGE}", M(settle_msg(0xFF, 0, 0, 0, AGE)), "loc 0", "blist 0", "bind"])
+    check("a LEFT-only gesture (a dropped inter-lens answer): LEFT's local held at step T is stopped by a SETTLE from S_low and"
+          " its cursor realigned to the phone's (0); its S stays one ahead",
+          (blists(lines)[0][2], locs(lines)[0][0], blists(lines)[1][2], binds(lines)[0][1]), (1, 0, 0, 1))
+
 def bind_release_checks(check, kf):
     """The release-point stores (F1 item 7): `bind_live` and S to 0 inside the masked section's IDLE branch and in the
     holder's settlement (FIRMWARE.md §6.3 the empty table, §6.8, §5.11 row 3)."""
@@ -1859,6 +2016,7 @@ def main():
     bind_checks(check, kf)
     fire_checks(check, kf)
     hold_checks(check, kf)
+    answer_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

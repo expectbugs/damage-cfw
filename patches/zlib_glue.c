@@ -394,7 +394,7 @@ static int image_worker(void *state_, uint8_t *src, uint32_t srclen) {
     if (ctx) ctx->last_worker_us = us;
     /* Damage C1: the motion notifies this message captured (closes of drawing instances, a refusal), now
      * that the present is queued or the gate given back and the engine word is down (C1-decisions A.2) */
-    if (ctx && ctx->eng_ui_mask) damage_motion_send_ui(ctx);
+    if (ctx && (ctx->eng_ui_mask || ctx->eng_commit_mask)) damage_motion_send_ui(ctx);   /* C2: and COMMIT's bodies */
     return r;
 }
 
