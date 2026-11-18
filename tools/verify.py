@@ -73,7 +73,16 @@ patch list turns it into the custom image. This script proves, on this machine:
      move of sp, and, once the function takes the address of an object at or below the slot,
      by a call; a load through a copy of sp reads its slot (a copy laundered through memory or
      a callee is not followed); a register written besides the first operand
-     (umull's RdHi and the other two-result forms, an ldm or stm writeback, an svc) is written
+     (umull's RdHi and the other two-result forms, an ldm or stm writeback, an svc) is written;
+     (C2 F0b, the focused read before F1) a register that holds a copy of sp on some paths only is
+     never read as one (the one write of a slot, a load's one value); up to 8 offsets are kept where
+     paths meet before a value is read as an index; a copy moves with sp; what a store through a copy
+     of an offset not read, or a call, may reach is read from the least offset that copy, or the copies
+     the call can read, may hold (a register added to a copy is read as an index, not below it); an
+     instruction other than an entry or nop with no predecessor FAILS; every store form step 8 does
+     not decode FAILS, through sp too, and an svc is a call; a store over the word's offset through a
+     base read as anything but the struct's is not placed; and the call arguments the stack reading
+     leaves unread are counted, listed and held to the number recorded with the pin (UNREAD_ARGS)
 
     python3 tools/verify.py                       # stock image at ./g2_2.2.6.10.bin
     python3 tools/verify.py --selftest            # steps 7 and 8's readers on synthetic code
@@ -348,6 +357,7 @@ def main(argv):
         print("== 7. the display task's stack, and the engine thread's ==")
         stack_check(built, r)
         print("== 8. the masked section ==")
+        built["unread_args"] = UNREAD_ARGS
         masked_check(built, r)
     tdo.cleanup()
 
@@ -431,6 +441,11 @@ DESC_TARGETS = {"even_ai_display_ctrl entry -> conditional Faceclaw lease trampo
 # reservation, the connection profile's words, a container bound: a change there changes the stock code's behaviour).
 # Empty: the candidate changes none. The next build that needs such a site adds it here, in view.
 NAMED_BYTE_CHANGES = {}
+
+# C2 F0b (the lead's ruling on the read's answer 3): step 8's A6-1 check passes a call argument whose value the stack
+# reading leaves unread (the source rule is the backstop). Their number on the pinned build, read by hand, with the pin
+# it was read at; step 8 FAILS when the build's number differs, so a new one is read before this moves.
+UNREAD_ARGS = (29, "0dab2154d977af39f56d988976fedd32df513af7a966f4c0e748b9ca8062fb1b")
 
 def desc_target(desc):
     """(kind, symbol) a site's description names, else None."""
@@ -904,13 +919,55 @@ NO_DEST = re.compile(r"^(str\w*|stm\w*|push|vst\w*|cmp|cmn|tst|teq|it[te]*|dmb|d
 TWO_DEST = re.compile(r"^([us](mull|mlal|maal|mlal(bb|bt|tb|tt)|mlaldx?|mlsldx?)|asrl|lsll|lsrl|sqrshrl|sqshll|srshrl|"
                       r"uqrshll|uqshll|urshrl|vmov(\.\w+)?)$")
 
+# C2 F0b (the focused read's A1 and A5): a stack_pass set holds offsets from sp (ints); None, an offset not read, always
+# with ("low", L), the least offset it may hold (-inf when that is not read either); and NOCOPY, "on some path this
+# holds no copy of sp", which a join adds for a location one side lacks. A set is read as "holds sp + k" (the one write
+# of a slot, a load's one value) only when it is {k}: never with NOCOPY or None in it.
+NOCOPY = "no copy"
+CALL_OR_SVC = re.compile(r"^(blx?" + COND + r"?|svc)$")     # A8: an svc's handler reads and writes like a call's callee
+
+def stack_set(v):
+    """A stack_pass set in its one form: past 8 offsets, or with one not read, {None, ("low", the least)} (never read as
+    "is", so it needs no NOCOPY); NOCOPY kept beside offsets; empty when it holds no copy."""
+    offs = sorted(x for x in v if isinstance(x, int))
+    lows = [x[1] for x in v if isinstance(x, tuple)] or ([float("-inf")] if None in v else [])
+    if None in v or len(offs) > 8: return frozenset({None, ("low", min(lows + offs[:1]))})
+    return frozenset(offs + [NOCOPY]) if offs and NOCOPY in v else frozenset(offs)
+
+def stack_low(v):
+    """A5: the least offset a set may hold (inf for none)."""
+    return min([x for x in v if isinstance(x, int)] + [x[1] for x in v if isinstance(x, tuple)], default=float("inf"))
+
+def stack_covers(v, imm, w, k):
+    """Whether a store of w bytes at imm (None: a register offset) through a register holding set v may write the word
+    at sp + k: a register offset from the least offset up; an offset not read from the least byte it may reach up (A5)."""
+    lo = stack_low(v)
+    return k + 4 > lo if imm is None else k + 4 > lo + imm if None in v else \
+        any(x + imm < k + 4 and k < x + imm + w for x in v if isinstance(x, int))
+
+def stack_moved(v, k):
+    """A set moved by k bytes (None: by an amount not read). A move down of an offset not read makes its low -inf, so a
+    loop that walks a copy down ends the pass."""
+    if k is None: return stack_set({None} | (v & {NOCOPY})) if v else v
+    return stack_set({x + k if isinstance(x, int) else ("low", x[1] + k if k >= 0 else float("-inf"))
+                      if isinstance(x, tuple) else x for x in v})
+
 def stack_join(a, b):
-    """stack_pass's join: each location may hold what either holds (past 8 offsets, or with one not read: {None})."""
-    out = dict(a)
-    for k, v in b.items():
-        u = out.get(k, frozenset()) | v
-        out[k] = frozenset({None}) if None in u or len(u) > 8 else u
-    return out
+    """stack_pass's join: each location may hold what either holds; one that a side lacks holds no copy on that path
+    (A1: the union kept the offset and lost that)."""
+    return {k: stack_set(a.get(k, frozenset({NOCOPY})) | b.get(k, frozenset({NOCOPY}))) for k in a.keys() | b.keys()}
+
+def stack_reach(s):
+    """A5: the least offset from sp a call made in pass state s may reach (inf when none): the least of the copies it
+    may read — in r0-r3, any that left the function's registers before ("esc": passed to an earlier call, stored to
+    memory the pass does not follow) — and of any copy held in a slot at or above that offset (a callee given the slot
+    reads it)."""
+    lo = min([stack_low(s[x]) for x in ("esc", "r0", "r1", "r2", "r3") if s.get(x)], default=float("inf"))
+    while lo < float("inf"):
+        m = min([lo] + [stack_low(v) for k, v in s.items() if isinstance(k, tuple) and (not isinstance(k[1], int) or k[1] + 4 > lo)])
+        if m == lo: break
+        lo = m
+    return lo
 
 class Flow:
     """One function of the build as llvm-objdump lists it, with each instruction's predecessors: the fallthrough
@@ -924,10 +981,10 @@ class Flow:
         self.at = {a: i for i, (a, _, _) in enumerate(insns)}
         self.memo, self.target, self.open = {}, [None] * n, set()
         # C2 F0: `jumps`, the table branches and other computed writes of pc, whose targets get no edge (limit 1:
-        # masked_check FAILS them); `sp_low`, the lowest offset from sp the function puts in another register — where
-        # the lowest object whose address it takes may start (limit 3: a slot at or above it may be written through
-        # that address; None when it takes none, -inf when an offset is not read)
-        self.jumps, self.sp_low = [], None
+        # masked_check FAILS them); `stack_addr`, whether the function puts sp plus an offset in another register (limit
+        # 3: only then is the forward pass run). C2 F0b, A5: what a call may reach is read from the pass (call_reach),
+        # no longer from the lowest such offset in the text, which a copy moved down afterwards gets below
+        self.jumps, self.stack_addr, self.reach_at = [], False, {}
         left = 0
         for i, (a, mn, ops) in enumerate(insns):
             b = re.sub(r"\.(w|n)$", "", mn)
@@ -937,10 +994,7 @@ class Flow:
             core = re.sub(COND + r"$", "", b) if self.cond[i] else b
             self.core.append(core)
             o = [x.strip() for x in ops.split(",")]
-            if len(o) > 1 and o[0] != "sp" and "sp" in o[1:]:
-                k = 0 if core in ("mov", "movs") else (-1 if core.startswith("sub") else 1) * int(o[2][1:], 0) \
-                    if len(o) == 3 and o[1] == "sp" and o[2].startswith("#") else float("-inf")
-                self.sp_low = k if self.sp_low is None else min(self.sp_low, k)
+            if len(o) > 1 and o[0] != "sp" and "sp" in o[1:]: self.stack_addr = True
             if re.fullmatch(r"tb[bh]", core) or (o[0] == "pc" and not re.match(r"(cmp|cmn|tst|teq)", core) and
                                                   not re.fullmatch(r"pc,\[sp\],#(0x[0-9a-f]+|\d+)", ops.replace(" ", ""))) or \
                     (core.startswith("ldm") and o[0].rstrip("!") != "sp" and re.search(r"\bpc\b", ops)):
@@ -953,7 +1007,7 @@ class Flow:
                                          (b.startswith(("pop", "ldm")) and re.search(r"\bpc\b", ops) is not None) or
                                          (b.startswith("ldr") and ops.startswith("pc")))
             if not ends and i + 1 < n: self.pred[i + 1].append(i)
-        self.sp_in = self.stack_pass() if self.sp_low is not None else None
+        self.sp_in = self.stack_pass() if self.stack_addr else None
 
     def effect(self, i, loc):
         """How instruction i writes `loc` (a register, or ("slot", k): the stack word at sp + k): None when it does
@@ -967,34 +1021,31 @@ class Flow:
         mem = MEM.search(ops)
         if isinstance(loc, tuple):
             # a stack slot, sp + loc[1]: written by a store to [sp, #k]. C2 F0, limit 3: every other way to reach it
-            # writes it "unknown" — sp moves (a return, a load or pop of pc, writes nothing on the path that goes on);
-            # a store at a register offset from sp; a store through a register holding sp plus an offset that covers
-            # the slot (read exactly when it is one `str` from one offset; a register offset covers the slots from its
-            # lowest offset up; an offset not read, those a call does); and, when the slot lies at or above `sp_low` (inside an object
-            # whose address the function takes, as far as the code tells), a call. Which registers hold a copy of sp
-            # is stack_pass's answer (sp_in): one laundered through memory or a callee is not read
+            # writes it "unknown" (marked "stack": step 8 counts the call arguments these leave unread) — sp moves (a
+            # return, a load or pop of pc, writes nothing on the path that goes on); a store at a register offset from
+            # sp; a store through a register that may hold sp plus an offset and covers the slot (read exactly only
+            # when it is one `str` through a register that holds one offset on every path: A1; a register offset
+            # covers the slots from its least offset up; an offset not read, those from its least byte up: A5); and a
+            # call or an svc (A8) that may reach the slot (call_reach: A5). Which registers hold a copy of sp is
+            # stack_pass's answer (sp_in): one laundered through memory or a callee is not read
             k = loc[1]
             if c.startswith(("pop", "ldm", "ldr")) and re.search(r"\bpc\b", ops.split("[")[0]): return None
-            if c in ("push", "pop", "vpush", "vpop") or (o[0] in ("sp", "sp!") and not re.match(r"(cmp|cmn|tst|teq)", c)) or \
-                    re.search(r"\[sp[^\]]*\](!|\s*,)", ops):
-                return ("unknown", f"{where}: sp moves")
-            taken = self.sp_low is not None and k + 4 > self.sp_low
-            if IS_CALL.match(c): return ("unknown", f"{where}: a call, and the slot may lie in an object whose address "
-                                                    "the function takes") if taken else None
+            if self.sp_delta(i) != 0: return ("unknown", f"{where}: sp moves", "stack")
+            if CALL_OR_SVC.match(c):
+                return ("unknown", f"{where}: a call that may reach the slot (a stack address it can read lies at or "
+                        "below it)", "stack") if self.stack_addr and k + 4 > self.call_reach(i) else None
             s = store_at(self, i)
             if s is None: return None
             b0, imm, w = s
             if b0 == "sp":
-                if imm is None: return ("unknown", f"{where}: a store at a register offset from sp")
+                if imm is None: return ("unknown", f"{where}: a store at a register offset from sp", "stack")
                 if c in ("str", "strd") and imm == k: return ("copy", o[0], 0)
                 if c == "strd" and imm + 4 == k: return ("copy", o[1], 0)
-                return ("unknown", f"{where}: a part of the slot") if imm < k + 4 and k < imm + w else None
-            sb = self.sp_in[i].get(b0) if self.sp_low is not None else None
+                return ("unknown", f"{where}: a part of the slot", "stack") if imm < k + 4 and k < imm + w else None
+            sb = self.sp_in[i].get(b0) if self.stack_addr else None
             if not sb: return None
             if c == "str" and imm is not None and sb == {k - imm}: return ("copy", o[0], 0)
-            if taken if None in sb else k + 4 > min(sb) if imm is None else any(x + imm < k + 4 and k < x + imm + w for x in sb):
-                return ("unknown", f"{where}: a store through a copy of sp")
-            return None
+            return ("unknown", f"{where}: a store through a copy of sp", "stack") if stack_covers(sb, imm, w, k) else None
         if IS_CALL.match(c):
             if loc not in CALL_CLOBBERED: return None
             return ("root",) if loc == "r0" else ("unknown", f"{where}: the call writes {loc}")
@@ -1012,7 +1063,14 @@ class Flow:
             # block's), and on the path that goes on it did not run: it writes nothing there
             if re.search(r"\bpc\b", ops): return None
             if not re.search(rf"[{{,]\s*{loc}\s*[,}}]", ops): return None
-            return ("unknown", f"{where}: restored") if (c.startswith("pop") or o[0].startswith("sp")) else ("root",)
+            if c.startswith("pop") or o[0].startswith("sp"): return ("unknown", f"{where}: restored")
+            sb = self.sp_in[i].get(o[0].rstrip("!")) if self.stack_addr else None
+            if sb:                                 # C2 F0b, A1's class: an ldm through a copy of sp reads its slots too
+                regs = re.findall(r"\b(r\d+|lr)\b", ops.split("{")[1])
+                if len(sb) == 1 and None not in sb:
+                    return ("copy", ("slot", next(iter(sb)) + 4 * (regs.index(loc) - (len(regs) if c.endswith("db") else 0))), 0)
+                return ("unknown", f"{where}: a load through a copy of sp", "stack")
+            return ("root",)
         acc = ACCESS.match(c)
         if acc and mem:
             base = [x.strip() for x in mem.group(1).split(",")]
@@ -1029,12 +1087,12 @@ class Flow:
             imm = 0 if len(base) == 1 else int(base[1][1:], 0) if base[1].startswith("#") else None
             if base[0] == "sp" and not wb and acc.group(3) in (None, "d") and imm is not None:
                 return ("copy", ("slot", imm + (4 if acc.group(3) == "d" and loc == o[1] else 0)), 0)
-            if base[0] == "sp": return ("unknown", f"{where}: from the stack")
-            sb = self.sp_in[i].get(base[0]) if self.sp_low is not None else None
+            if base[0] == "sp": return ("unknown", f"{where}: from the stack", "stack")
+            sb = self.sp_in[i].get(base[0]) if self.stack_addr else None
             if sb:                                             # C2 F0, limit 3's reader: a load through a copy of sp
-                if acc.group(3) is None and imm is not None and len(sb) == 1 and None not in sb:
+                if acc.group(3) is None and imm is not None and len(sb) == 1 and None not in sb:   # A1: not NOCOPY
                     return ("copy", ("slot", next(iter(sb)) + imm), 0)
-                return ("unknown", f"{where}: a load through a copy of sp")
+                return ("unknown", f"{where}: a load through a copy of sp", "stack")
             return ("root",)
         if not o or o[0] != loc or NO_DEST.match(c): return None
         if c in ("mov", "movs") and len(o) == 2:
@@ -1062,13 +1120,39 @@ class Flow:
     def index(self, i, o, where):
         """A base plus a register at instruction i: ("index", why); C2 F0, limit 3: sp plus an offset not read
         ("stack", None) when an operand may hold a copy of sp."""
-        return ("stack", None) if self.sp_low is not None and any(self.sp_in[i].get(r) for r in o) else ("index", where)
+        return ("stack", None) if self.stack_addr and any(self.sp_in[i].get(r) for r in o) else ("index", where)
+
+    def sp_delta(self, i):
+        """C2 F0b, A4: how instruction i moves sp: 0 when it does not; the bytes it adds when that is read (a push or
+        pop, an stm or ldm with writeback on sp, a load or store with writeback on sp, an add or sub of an immediate);
+        None for any other write of sp (a vpush or vpop, a move from a register)."""
+        c, ops = self.core[i], self.insns[i][2]
+        o, mem = [x.strip() for x in ops.split(",")], MEM.search(ops)
+        if c in ("push", "pop"): return (4 if c == "pop" else -4) * reglist(ops)[0]
+        if c in ("vpush", "vpop"): return None
+        if o[0] == "sp!" and c.startswith(("stm", "ldm")): return (-4 if c.endswith("db") else 4) * reglist(ops)[0]
+        if mem and mem.group(1).split(",")[0].strip() == "sp" and (mem.group(2) or mem.group(3)):
+            parts = [x.strip() for x in mem.group(1).split(",")]
+            return int(mem.group(3), 0) if mem.group(3) is not None else \
+                int(parts[1][1:], 0) if len(parts) > 1 and parts[1].startswith("#") else None
+        if o[0] in ("sp", "sp!") and not re.match(r"(cmp|cmn|tst|teq)", c):
+            ok = re.fullmatch(r"(add|sub)w?", c) and o[-1].startswith("#") and (len(o) == 2 or o[1] == "sp")
+            return (-1 if c.startswith("sub") else 1) * int(o[-1][1:], 0) if ok else None
+        return 0
+
+    def call_reach(self, i):
+        """C2 F0b, A5: the least offset from sp the call (or svc) at i may reach, inf when none (stack_reach)."""
+        if i not in self.reach_at: self.reach_at[i] = stack_reach(self.sp_in[i]) if self.stack_addr else float("inf")
+        return self.reach_at[i]
 
     def stack_pass(self):
         """C2 F0, limit 3: before each instruction, the registers and slots ("slot", k) that may hold sp plus an offset
-        the function made itself: {offsets}, None among them for one not read ("slot", None: any other slot), by a
-        forward pass over the flow to its fixed point (past 8 offsets, {None}). A value loaded from memory other than a
-        slot, and a call's result, are taken to be none: a copy of sp laundered through memory or a callee is not read."""
+        the function made itself (the set's form: stack_set), by a forward pass over the flow to its fixed point
+        ("slot", None: any slot; "esc": the copies a callee may still reach, A5). A value loaded from memory other than
+        a slot, or returned by a call, is taken to be none: a copy of sp laundered through memory or a callee is not
+        read — a load through it reads as a base pointer, and a store through it is no write of the slot it hits, so a
+        reload of that slot gives the older value (C2 F0b, A6: costed, not taken — reading a slot a call may reach as a
+        possible copy fails today's tree once, as the focused read's blunt reading of A5 does)."""
         succ = [[] for _ in self.insns]
         for j, ps in enumerate(self.pred):
             for p in ps: succ[p].append(j)
@@ -1084,53 +1168,80 @@ class Flow:
         return [x or {} for x in st]
 
     def stack_step(self, i, st):
-        """stack_pass's state after instruction i, from `st` before it."""
+        """stack_pass's state after instruction i, from `st` before it. C2 F0b: a store or load at sp (a push, a pop,
+        a writeback on sp included) is read in the frame before sp moves, then every copy moves with sp (A4)."""
         c, ops = self.core[i], self.insns[i][2]
         o, new, mem, s = [x.strip() for x in ops.split(",")], dict(st), MEM.search(ops), store_at(self, i)
         S = lambda r: st.get(r, frozenset())
-        put = lambda loc, v: new.__setitem__(loc, stack_join({}, {loc: frozenset(v)})[loc]) if v else new.pop(loc, None)
+        def put(loc, v):
+            v = stack_set(v)
+            if v: new[loc] = v
+            else: new.pop(loc, None)
         named = lambda text: re.findall(r"\b(r\d+|lr)\b", text)
-        step = lambda v, k: {None} if v and k is None else {x if x is None else x + k for x in v}
-        slots = set().union(*[v for k, v in st.items() if isinstance(k, tuple)])
-        if IS_CALL.match(c) or c == "svc":
+        exact = lambda b, imm: b and len(b) == 1 and None not in b and imm is not None       # A1: not NOCOPY
+        # a load through a copy that is not one offset may read any slot, or memory off the stack: maybe no copy (A1)
+        slots = stack_set(frozenset({NOCOPY}).union(*[v for k, v in st.items() if isinstance(k, tuple)]))
+        slot = lambda k: S(("slot", k)) | S(("slot", None))
+        if c.startswith(("pop", "ldm", "ldr")) and re.search(r"\bpc\b", ops.split("[")[0]): return new   # a return
+        d = self.sp_delta(i)
+        if c == "push": s = ("sp", d, -d)
+        if CALL_OR_SVC.match(c):
+            lo = stack_reach(st)
             for r in CALL_CLOBBERED: new.pop(r, None)
-        elif c in ("push", "pop", "vpush", "vpop") or o[0] in ("sp", "sp!") and not re.match(r"(cmp|cmn|tst|teq)", c) \
-                or re.search(r"\[sp[^\]]*\](!|\s*,)", ops):                  # sp moves: its slots are other words now
-            new = {k: v for k, v in new.items() if not isinstance(k, tuple)}
-            for r in named(ops.split("[")[0]) if c.startswith(("pop", "ldm", "ldr")) else (): new.pop(r, None)
+            if lo < float("inf"): put("esc", {None, ("low", lo)})   # A5: what it reaches stays reachable by later calls
         elif s is not None:
             b0, imm, w = s
-            vals = [o[1]] if c.startswith("strex") else named(ops.split("{")[1]) if c.startswith("stm") else o[:2] if c == "strd" else o[:1]
-            base, held = ({0} if b0 == "sp" else S(b0)), set().union(*[S(r) for r in vals])
-            if base and len(base) == 1 and None not in base and imm is not None and w >= 4:
-                for n, r in enumerate(vals): put(("slot", min(base) + imm + 4 * n), S(r))     # word stores: the slot is what they hold
-            elif base and held:
-                for k in [k for k in new if isinstance(k, tuple)] + [("slot", None)]: put(k, new.get(k, frozenset()) | held)
+            vals = named(ops) if c == "push" else named(ops.split("{")[1]) if c.startswith("stm") else \
+                o[1:3] if c == "strexd" else o[1:2] if c.startswith("strex") else o[:2] if c == "strd" else o[:1]
+            base, held = ({0} if b0 == "sp" else S(b0)), stack_set(frozenset().union(*[S(r) for r in vals]))
+            if exact(base, imm) and w >= 4:      # word stores through one offset: the slots are what they hold
+                for n, r in enumerate(vals): put(("slot", min(base) + imm + 4 * n), S(r))
+            elif base:                           # A1: any other store may write a slot it covers, or not: what the slot
+                for k in [k for k in new if isinstance(k, tuple) and isinstance(k[1], int) and stack_covers(base, imm, w, k[1])]:
+                    put(k, new[k] | held | {NOCOPY})            # held, and what it now holds, are both kept
+                if held and not exact(base, imm): put(("slot", None), S(("slot", None)) | held)
+            if held and b0 != "sp" and (not base or NOCOPY in base):        # A5: stored to memory the pass does not read
+                put("esc", {None, ("low", stack_low(S("esc") | held))})
             if c.startswith("strex"): new.pop(o[0], None)
-            if c.startswith("stm") and o[0].endswith("!"): put(b0, step(S(b0), (-4 if c.endswith("db") else 4) * len(vals)))
-            elif mem and (mem.group(2) or mem.group(3)): put(b0, step(S(b0), int(mem.group(3), 0) if mem.group(3) else imm))
-        elif c.startswith("ldm"):
-            regs = named(ops.split("{")[1])
-            for r in regs: put(r, slots if S(o[0].rstrip("!")) else ())
-            if o[0].endswith("!"): put(o[0][:-1], step(S(o[0][:-1]), (-4 if c.endswith("db") else 4) * len(regs)))
+            if b0 != "sp" and c.startswith("stm") and o[0].endswith("!"):
+                put(b0, stack_moved(S(b0), (-4 if c.endswith("db") else 4) * len(vals)))
+            elif b0 != "sp" and mem and (mem.group(2) or mem.group(3)):
+                put(b0, stack_moved(S(b0), int(mem.group(3), 0) if mem.group(3) else imm))
+        elif c.startswith(("ldm", "pop")):
+            regs, b0 = named(ops.split("{")[1]), "sp" if c == "pop" else o[0].rstrip("!")
+            base = {0} if b0 == "sp" else S(b0)
+            at = min(base) - (4 * len(regs) if c.endswith("db") else 0) if exact(base, 0) else None
+            for n, r in enumerate(regs): put(r, () if not base else slots if at is None else slot(at + 4 * n))
+            if b0 != "sp" and o[0].endswith("!"): put(b0, stack_moved(S(b0), (-4 if c.endswith("db") else 4) * len(regs)))
         elif ACCESS.match(c) and mem:
             acc, parts = ACCESS.match(c), [x.strip() for x in mem.group(1).split(",")]
             imm = 0 if len(parts) == 1 else int(parts[1][1:], 0) if parts[1].startswith("#") else None
             base = {0} if parts[0] == "sp" else S(parts[0])
             for n, r in enumerate(o[:2] if acc.group(3) == "d" else o[:1]):
                 put(r, () if not base or acc.group(2) or acc.group(3) not in (None, "d") else
-                    S(("slot", min(base) + imm + 4 * n)) | S(("slot", None)) if len(base) == 1 and None not in base and imm is not None else slots)
-            if mem.group(2) or mem.group(3): put(parts[0], step(S(parts[0]), int(mem.group(3), 0) if mem.group(3) else imm))
+                    slot(min(base) + imm + 4 * n) if exact(base, imm) else slots)
+            if parts[0] != "sp" and (mem.group(2) or mem.group(3)):
+                put(parts[0], stack_moved(S(parts[0]), int(mem.group(3), 0) if mem.group(3) else imm))
         elif TWO_DEST.match(c):
             for r in o[:2]: put(r, {None} if any(S(x) for x in named(", ".join(o[2:]))) else ())
         elif o and re.fullmatch(r"r\d+|lr", o[0]) and not NO_DEST.match(c):
             k = int(o[-1][1:], 0) * (-1 if c.startswith("sub") else 1) if o[-1].startswith("#") and re.match(r"(add|sub)", c) else None
-            if c in ("mov", "movs") and o[1:] == ["sp"]: put(o[0], {0})
-            elif k is not None and len(o) <= 3: put(o[0], step({0} if o[-2] == "sp" else S(o[-2]), k))
+            terms = [{0} if t == "sp" else S(t) for t in (o[:2] if len(o) == 2 else o[1:3])]
+            cp = terms[0] if not terms[1] else terms[1] if not terms[0] and len(o) < 4 else None   # a shifted one is
+            if c in ("mov", "movs") and o[1:] == ["sp"]: put(o[0], {0})                          # no copy's base
+            elif k is not None and len(o) <= 3: put(o[0], stack_moved({0} if o[-2] == "sp" else S(o[-2]), k))
             elif c in ("mov", "movs") and len(o) == 2 and re.fullmatch(r"r\d+|lr", o[1]): put(o[0], S(o[1]))
+            elif c in ("add", "adds") and 2 <= len(o) <= 4 and cp:
+                # A5: a copy plus a register, an index into the object it points at, read as not below it
+                put(o[0], {None, ("low", stack_low(cp))} | (cp & {NOCOPY}))
             else:                                    # any other result: no copy of sp unless an operand may be one
                 src = named(", ".join(o[1:])) + (o[:1] if len(o) == 2 and re.match(r"(add|sub|adc|sbc|and|orr|orn|eor|bic|mul|lsl|lsr|asr|ror)", c) else [])
                 put(o[0], {None} if "sp" in o[1:] or any(S(x) for x in src) else ())
+        if d:                                    # A4: sp moved by d (None: not read): every copy moves with it; a slot
+            moved = stack_set(frozenset().union(*[v for k, v in new.items() if isinstance(k, tuple)]))   # is another
+            new = {k: stack_moved(v, None if d is None else -d) for k, v in new.items() if not isinstance(k, tuple)}  # word now
+            if moved: new[("slot", None)] = stack_moved(moved, None if d is None else -d)
+            new = {k: v for k, v in new.items() if v}
         return new
 
     def values(self, i, loc, delta=0):
@@ -1144,14 +1255,17 @@ class Flow:
             out, seen, work, steps = set(), {}, [(i, loc, 0)], 0
             while work:
                 j, l, d = work.pop()
-                if (j, l) in seen:
-                    if seen[(j, l)] != d: out.add(("index", "a value that changes around a loop"))
-                    continue
-                seen[(j, l)] = d
+                # C2 F0b, A2: up to 8 offsets per point (two paths that meet with different offsets are both read; it
+                # was one, the other read as an index, which of them by the layout); past 8, a value that changes
+                # around a loop
+                s = seen.setdefault((j, l), set())
+                if d in s: continue
+                if len(s) >= 8: out.add(("index", "a value that changes around a loop")); continue
+                s.add(d)
                 steps += 1
                 if steps > self.LIMIT: out.add(("unknown", "the walk was cut")); break
                 if j == 0:                                    # the function's entry: an argument
-                    out.add(("unknown", "a stack slot read before any store") if isinstance(l, tuple) else ("off", d))
+                    out.add(("unknown", "a stack slot read before any store", "stack") if isinstance(l, tuple) else ("off", d))
                 elif not self.pred[j] and self.jumps:         # C2 F0, limit 1: maybe a computed jump's target
                     out.add(("unknown", f"0x{self.insns[j][0]:x} has no predecessor read, and the function has a computed jump"))
                 for p in self.pred[j]:
@@ -1222,7 +1336,7 @@ def arg_live(flows, f, reg, onpath=()):
         if j in seen: continue
         seen.add(j)
         c, ops, ck = fl.core[j], fl.insns[j][2], call_kind(fl.insns, j, f)
-        if j in fl.jumps: return True                     # C2 F0, limit 1: where it goes is not read
+        if j in fl.jumps or c == "svc": return True       # C2 F0, limit 1: where it goes is not read (F0b, A8: an svc's)
         if ck is not None and (ck[0] != "direct" or arg_live(flows, ck[1], reg, onpath + (f,))): return True
         writes = ck is not None or fl.effect(j, reg) is not None
         if ck is None and k < 2 and (c == "bx" or c in ("pop", "ldm") and re.search(r"\bpc\b", ops)): return True
@@ -1250,7 +1364,8 @@ def word_access(fl, i, off, size):
     writes bytes that overlap [off, off + size) of a struct its base register points at ("word"), or when it is an
     access through a register the walk cannot read on some path (it may be the word: "unresolved") of the word's own
     width at offset 0 (a pointer to the word; C1-R5 A-S2) or over the word's own offset (a pointer to the context; C2
-    F0, limit 2); else None. A register offset ([rN, rM]) is an element of an array, not a field (the step checks the
+    F0, limit 2; since C2 F0b also through a base read as anything but the struct's: an index, a constant, the stack);
+    else None. A register offset ([rN, rM]) is an element of an array, not a field (the step checks the
     word's offset fits an immediate). A store-multiple is read too (C2 F0, limit 2's class)."""
     m, mem = ACCESS.match(fl.core[i]), MEM.search(fl.insns[i][2])
     s = store_at(fl, i)
@@ -1263,7 +1378,10 @@ def word_access(fl, i, off, size):
     if base in ("sp", "pc") or imm is None: return None
     vals = fl.values(i, base, imm)
     if any(v[0] == "off" and v[1] < off + size and off < v[1] + w for v in vals): return (kind, ex, "word", base)
-    if any(v[0] == "unknown" for v in vals) and (w == size and imm == 0 or imm < off + size and off < imm + w):
+    # C2 F0b, limit 2's class: over the word's own offset, a base read as anything but the struct's (an index, a
+    # constant, the stack, another value) is unread as an unknown one is
+    if any(v[0] == "unknown" for v in vals) and w == size and imm == 0 or \
+            any(v[0] != "off" for v in vals) and imm < off + size and off < imm + w:
         return (kind, ex, "unresolved", base)
     return None
 
@@ -1282,7 +1400,7 @@ def exclusive_shape(fl, i, off, size, want, base=0):
             c = fl.core[j]
             x = word_access(fl, j, off, size) if c.startswith("ldrex") else None
             if x and x[2] == "word": paths.append(path); continue
-            if c.startswith("strex") or IS_CALL.match(c):
+            if c.startswith("strex") or CALL_OR_SVC.match(c):                  # C2 F0b, A8: an svc is a call
                 probs.append(f"0x{base + fl.insns[j][0]:08x} {fl.insns[j][1]} comes before any ldrex of the word on a path"); continue
         if len(path) > 64 or not fl.pred[j]:
             probs.append(f"no ldrex of the word within 64 instructions on a path back from 0x{base + fl.insns[i][0]:08x}"); continue
@@ -1404,12 +1522,21 @@ def masked_check(b, r):
     r.check(f"every jump in the object has its targets read: no table branch (tbb, tbh) and no other computed write "
             f"of pc ({len(jumps)} found; C2 F0)", not jumps,
             "; ".join(jumps) + " — the code it reaches has no predecessor in step 8's walk, so its stores and values are not read")
-    # C2 F0, limit 2's class: a store step 8 does not decode is not skipped: store-release (stl*) and vector stores
-    # (vst*) off sp FAIL until they are read (the build targets thumbv7em with no FPU: none today)
-    odd = [f"{f} 0x{base + a:08x} {mn} {ops}" for f, fl in flows.items() for (a, mn, ops), c in zip(fl.insns, fl.core)
-           if re.match(r"(stl|vst)", c) and not re.search(r"\[sp\b|^sp!?,", ops)]
-    r.check(f"every store in the object is of a form step 8 reads (str*, strd, strex*, stm*; {len(odd)} stl* or vst* "
-            f"off sp; C2 F0)", not odd, "; ".join(odd) + " — a store step 8 does not place")
+    # C2 F0b, A7: an instruction with no predecessor, other than a function's entry and nop padding, is what a jump the
+    # walk has no edge for leaves behind, whatever its form (a bx through a register into its own function: limit 1's
+    # list names the forms it knows)
+    orphans = [f"{f} 0x{base + fl.insns[j][0]:08x} {fl.insns[j][1]} {fl.insns[j][2]}" for f, fl in flows.items()
+               for j in range(1, len(fl.insns)) if not fl.pred[j] and fl.core[j] != "nop"]
+    r.check(f"every instruction but a function's entry and nop padding has a predecessor in step 8's walk "
+            f"({len(orphans)} without one; C2 F0b)", not orphans,
+            "; ".join(orphans) + " — reached by a jump the walk has no edge for: its stores and values are not read")
+    # C2 F0, limit 2's class: a store step 8 does not decode is not skipped: store-release (stl*), vector stores (vst*),
+    # the unprivileged and coprocessor forms FAIL until they are read, through sp too (C2 F0b, A8: the slot walk does not
+    # decode them either). The build targets thumbv7em with no FPU: none today. A push or vpush moves sp (read as such)
+    odd = [f"{f} 0x{base + a:08x} {mn} {ops}" for f, fl in flows.items() for j, (a, mn, ops) in enumerate(fl.insns)
+           if re.match(r"v?st", fl.core[j]) and store_at(fl, j) is None]
+    r.check(f"every store in the object is of a form step 8 reads (str*, strd, strex*, stm*; {len(odd)} other: stl*, "
+            f"vst*, strt and the like; C2 F0, F0b)", not odd, "; ".join(odd) + " — a store step 8 does not place")
     busy_source_check(r)
     if busy is None:
         r.check(f"the stores to the busy word ({BUSY_FIELD}) listed", False, "its offset was not found (the probe compile)")
@@ -1432,7 +1559,7 @@ def masked_check(b, r):
     idle, active = (int(lv[k].group(1)) for k in ("IDLE", "ACTIVE"))
     want = {idle: active, active: idle}
     print(f"    stores to {BUSY_FIELD} (offset 0x{busy[0]:x}) in the build:")
-    outside_plain, unresolved, shapes, n, nx, passed, ncalls, dead = [], [], [], 0, 0, [], 0, []
+    outside_plain, unresolved, shapes, n, nx, passed, ncalls, dead, unread = [], [], [], 0, 0, [], 0, [], []
     for f, insns in dis.items():
         fl = flows[f]
         for i, (a, mn, ops) in enumerate(insns):
@@ -1440,7 +1567,7 @@ def masked_check(b, r):
             # to code whose stores step 8 reads as through a base pointer (offset 0), not as the word (plant s2h). An
             # argument register is one the callee may read before writing it (arg_live): a compare-exchange inlined
             # before a call leaves the word's address in a register the callee never reads
-            ck = call_kind(insns, i, f)
+            ck = call_kind(insns, i, f) or (("reg", "svc") if fl.core[i] == "svc" else None)   # C2 F0b, A8: an svc
             if ck is not None:
                 ncalls += 1
                 held = [q for q in ("r0", "r1", "r2", "r3")
@@ -1448,13 +1575,18 @@ def masked_check(b, r):
                 live = [q for q in held if ck[0] != "direct" or arg_live(flows, ck[1], q)]
                 if live: passed.append(f"{f} 0x{base + a:08x} {mn} {ops}: {', '.join(live)} = the word's address")
                 elif held: dead.append(f"{f} 0x{base + a:08x} -> {ck[1]}: {', '.join(held)}")
+                # C2 F0b (the read's answer 3): an argument the stack reading leaves unread passes the check above
+                # (the source rule is the backstop); counted, listed, and held to the number read by hand
+                unread += [f"{f} 0x{base + a:08x} {mn} {ops} [{q}]" for q in ("r0", "r1", "r2", "r3")
+                           if any(v[0] == "unknown" and v[2:] == ("stack",) for v in fl.values(i, q))
+                           and (ck[0] != "direct" or arg_live(flows, ck[1], q))]
             if store_at(fl, i) is None: continue
             x = word_access(fl, i, *busy)
             if not x: continue
             where = f"{f} 0x{base + a:08x} {mn} {ops}"
             if x[2] == "unresolved":
                 print(f"      {base + a:08x}  {mn:10s} {ops:24s} {f}  (NOT RESOLVED: "
-                      + "; ".join(sorted(v[1] for v in fl.values(i, x[3]) if v[0] == "unknown"))[:160] + ")")
+                      + "; ".join(sorted(f"{v[0]}: {v[1]}" for v in fl.values(i, x[3]) if v[0] != "off"))[:160] + ")")
                 unresolved.append(where); continue
             inside = any(i0 < i < i1 for i0, i1 in sections.get(f, ()))
             n += 1
@@ -1478,6 +1610,12 @@ def masked_check(b, r):
     r.check(f"no call is made with the busy word's address in an argument register ({ncalls} calls and tail calls read, "
             f"r0-r3 on every path; C1-R6 A6-1)", not passed,
             "; ".join(passed) + " — the callee writes the word as through a base pointer, which step 8 does not place")
+    rec = b.get("unread_args")
+    if rec is None: r.note(f"{len(unread)} call argument(s) the stack reading leaves unread: " + "; ".join(unread))
+    else:
+        r.check(f"the call arguments the stack reading leaves unread, which the check above passes, are the {rec[0]} read "
+                f"by hand at pin {rec[1][:8]}… ({len(unread)}: " + "; ".join(unread) + "; C2 F0b)", len(unread) == rec[0],
+                "a new one is read by hand (could it hold the word's address?) before UNREAD_ARGS moves")
 
 # C1-R5 A-S2 (a): the busy word in the sources. Every mention of it under patches/ (comments aside) lies in the claim
 # or the let-down, as the word of an __atomic_compare_exchange_n, or in damage_engine_decide (the masked section), or
@@ -1579,6 +1717,7 @@ STEP8_BASE = [("damage_engine_claim", [
     (0x26, "ldrb.w", "r1, [r0, #0xd88]"), (0x2a, "cmp", "r1, #0x0"), (0x2c, "movs", "r1, #0x0"),
     (0x2e, "strb.w", "r1, [r0, #0xd88]"), (0x32, "msr", "basepri, r2"), (0x36, "bx", "lr")])]
 _EVERY_JUMP, _PLACED, _PLAIN = "every jump in the object", "every store of the word's width", "every store to the busy word outside"
+_ORPHAN, _FORM, _CALLWORD = "every instruction but a function's entry", "every store in the object is of a form", "no call is made"
 STEP8_PLANTS = [
     # limit 1: a table branch; the case that stores through the word's address has no predecessor in the walk
     ("plant_l1_tbb", [(0x40, "addw", "r3, r0, #0xd88"), (0x44, "tbb", "[pc, r1]"), (0x48, "01", "02 .short 0x0201"),
@@ -1612,26 +1751,93 @@ STEP8_PLANTS = [
                    (0x48, "stm", "r1!, {r2, r3}"), (0x4a, "movs", "r2, #0x1"), (0x4c, "strb", "r2, [r1]"),
                    (0x4e, "bx", "lr")], _PLAIN),
     ("plant_l4_quotient", [(0x40, "umull", "r1, r3, r1, r2"), (0x44, "lsrs", "r3, r3, #0x6"), (0x46, "strb", "r3, [r0, #0x5]"),
-                     (0x48, "bx", "lr")], None)]
+                     (0x48, "bx", "lr")], None),
+    # C2 F0b (the focused read before F1, subject A; each FAILS C2 F0's step 8 nowhere, the watch: Damage
+    # private/c2-design/C2-F0b-built.md). A1: r3 is sp + 8 on one path only, so `str r0, [r3]` is no certain write of
+    # slot 8 (it held the word's address), and a load through r3 may read the argument r2, not slot 8
+    ("plant_a1_join_store", [(0x40, "push", "{r4, lr}"), (0x42, "sub", "sp, #0x10"), (0x44, "addw", "r1, r0, #0xd88"),
+        (0x48, "str", "r1, [sp, #0x8]"), (0x4a, "mov", "r3, r2"), (0x4c, "cmp", "r2, #0x0"), (0x4e, "it", "eq"),
+        (0x50, "addeq", "r3, sp, #0x8"), (0x52, "str", "r0, [r3]"), (0x54, "ldr", "r2, [sp, #0x8]"),
+        (0x56, "movs", "r1, #0x1"), (0x58, "strb", "r1, [r2]"), (0x5a, "add", "sp, #0x10"), (0x5c, "pop", "{r4, pc}")], _PLACED),
+    ("plant_a1_join_load", [(0x40, "push", "{r4, lr}"), (0x42, "sub", "sp, #0x10"), (0x44, "movs", "r1, #0x0"),
+        (0x46, "str", "r1, [sp, #0x8]"), (0x48, "mov", "r3, r2"), (0x4a, "cbnz", "r2, 0x4e <plant_a1_join_load+0xe>"),
+        (0x4c, "add", "r3, sp, #0x8"), (0x4e, "ldr", "r2, [r3]"), (0x50, "movs", "r1, #0x1"),
+        (0x52, "strb.w", "r1, [r2, #0xd88]"), (0x56, "add", "sp, #0x10"), (0x58, "pop", "{r4, pc}")], _PLACED),
+    ("plant_a1_join_both", [(0x40, "push", "{r4, lr}"), (0x42, "sub", "sp, #0x10"), (0x44, "addw", "r1, r0, #0xd88"),
+        (0x48, "str", "r1, [sp, #0x8]"), (0x4a, "add", "r3, sp, #0x8"), (0x4c, "cmp", "r2, #0x0"), (0x4e, "it", "eq"),
+        (0x50, "addeq", "r3, sp, #0x8"), (0x52, "str", "r0, [r3]"), (0x54, "ldr", "r2, [sp, #0x8]"),
+        (0x56, "movs", "r1, #0x1"), (0x58, "strb", "r1, [r2]"), (0x5a, "add", "sp, #0x10"), (0x5c, "pop", "{r4, pc}")], None),
+    # A2: two paths meet at the store with different offsets, one the word's (laid out the other way round, C1 found it)
+    ("plant_a2_join_delta", [(0x40, "cbz", "r1, 0x48 <plant_a2_join_delta+0x8>"), (0x42, "addw", "r0, r0, #0xd88"),
+        (0x46, "b", "0x4a <plant_a2_join_delta+0xa>"), (0x48, "adds", "r0, #0x4"), (0x4a, "movs", "r2, #0x1"),
+        (0x4c, "strb", "r2, [r0]"), (0x4e, "bx", "lr")], _PLAIN),
+    ("plant_a2_join_beside", [(0x40, "cbz", "r1, 0x48 <plant_a2_join_beside+0x8>"), (0x42, "addw", "r0, r0, #0xd80"),
+        (0x46, "b", "0x4a <plant_a2_join_beside+0xa>"), (0x48, "adds", "r0, #0x4"), (0x4a, "movs", "r2, #0x1"),
+        (0x4c, "strb", "r2, [r0]"), (0x4e, "bx", "lr")], None),
+    # A4: a copy of sp taken before sp moves names the old sp: r3 is the new sp + 8, so `str r1, [r3]` writes slot 8
+    ("plant_a4_stale", [(0x40, "push", "{r4, lr}"), (0x42, "add", "r3, sp, #0x0"), (0x44, "sub", "sp, #0x8"),
+        (0x46, "str", "r0, [sp, #0x8]"), (0x48, "addw", "r1, r0, #0xd88"), (0x4c, "str", "r1, [r3]"),
+        (0x4e, "ldr", "r2, [sp, #0x8]"), (0x50, "movs", "r1, #0x1"), (0x52, "strb", "r1, [r2]"),
+        (0x54, "add", "sp, #0x8"), (0x56, "pop", "{r4, pc}")], _PLAIN),
+    ("plant_a4_after", [(0x40, "push", "{r4, lr}"), (0x42, "sub", "sp, #0x8"), (0x44, "add", "r3, sp, #0x0"),
+        (0x46, "str", "r0, [sp, #0x8]"), (0x48, "addw", "r1, r0, #0xd88"), (0x4c, "str", "r1, [r3]"),
+        (0x4e, "ldr", "r2, [sp, #0x8]"), (0x50, "movs", "r1, #0x1"), (0x52, "strb", "r1, [r2]"),
+        (0x54, "add", "sp, #0x8"), (0x56, "pop", "{r4, pc}")], None),
+    # A5: a fill walked down from one past a local array's end reaches slot 0x14 below the lowest offset in the text
+    ("plant_a5_below", [(0x40, "push", "{r4, lr}"), (0x42, "sub", "sp, #0x20"), (0x44, "str", "r0, [sp, #0x14]"),
+        (0x46, "addw", "r1, r0, #0xd88"), (0x4a, "add", "r3, sp, #0x20"), (0x4c, "str", "r1, [r3, #-4]!"),
+        (0x50, "subs", "r2, #0x1"), (0x52, "bne", "0x4c <plant_a5_below+0xc>"), (0x54, "ldr", "r2, [sp, #0x14]"),
+        (0x56, "movs", "r1, #0x1"), (0x58, "strb", "r1, [r2]"), (0x5a, "add", "sp, #0x20"), (0x5c, "pop", "{r4, pc}")], _PLACED),
+    ("plant_a5_above", [(0x40, "push", "{r4, lr}"), (0x42, "sub", "sp, #0x20"), (0x44, "str", "r0, [sp, #0x14]"),
+        (0x46, "addw", "r1, r0, #0xd88"), (0x4a, "add", "r3, sp, #0x18"), (0x4c, "str", "r1, [r3], #4"),
+        (0x50, "subs", "r2, #0x1"), (0x52, "bne", "0x4c <plant_a5_above+0xc>"), (0x54, "ldr", "r2, [sp, #0x14]"),
+        (0x56, "movs", "r1, #0x1"), (0x58, "strb", "r1, [r2]"), (0x5a, "add", "sp, #0x20"), (0x5c, "pop", "{r4, pc}")], None),
+    # A7: a jump through a register into its own function leaves the store it reaches with no predecessor
+    ("plant_a7_orphan", [(0x40, "addw", "r4, r0, #0xd88"), (0x44, "bx", "r2"), (0x46, "movs", "r1, #0x1"),
+        (0x48, "strb", "r1, [r4]"), (0x4a, "bx", "lr")], _ORPHAN),
+    ("plant_a7_tail", [(0x40, "movs", "r1, #0x1"), (0x42, "bx", "r12"), (0x44, "nop", ""), (0x46, "nop", "")], None),
+    # A8: a vector store over a slot through sp; an svc handed a slot's address writes the slot, as a call does; an svc
+    # handed the word's address, as a call is
+    ("plant_a8_vstr", [(0x40, "push", "{r4, lr}"), (0x42, "sub", "sp, #0x10"), (0x44, "str", "r0, [sp, #0x8]"),
+        (0x46, "vstr", "d0, [sp, #0x8]"), (0x4a, "ldr", "r2, [sp, #0x8]"), (0x4c, "movs", "r1, #0x1"),
+        (0x4e, "strb", "r1, [r2]"), (0x50, "add", "sp, #0x10"), (0x52, "pop", "{r4, pc}")], _FORM),
+    ("plant_a8_strd", [(0x40, "push", "{r4, lr}"), (0x42, "sub", "sp, #0x10"), (0x44, "str", "r0, [sp, #0x8]"),
+        (0x46, "strd", "r2, r3, [sp, #0x8]"), (0x4a, "ldr", "r2, [sp, #0x8]"), (0x4c, "movs", "r1, #0x1"),
+        (0x4e, "strb", "r1, [r2]"), (0x50, "add", "sp, #0x10"), (0x52, "pop", "{r4, pc}")], None),
+    ("plant_a8_svc", [(0x40, "push", "{r4, lr}"), (0x42, "sub", "sp, #0x10"), (0x44, "str", "r0, [sp, #0x8]"),
+        (0x46, "add", "r0, sp, #0x8"), (0x48, "svc", "#0x0"), (0x4a, "ldr", "r2, [sp, #0x8]"), (0x4c, "movs", "r1, #0x1"),
+        (0x4e, "strb", "r1, [r2]"), (0x50, "add", "sp, #0x10"), (0x52, "pop", "{r4, pc}")], _PLACED),
+    ("plant_a8_svc_above", [(0x40, "push", "{r4, lr}"), (0x42, "sub", "sp, #0x10"), (0x44, "str", "r0, [sp, #0x8]"),
+        (0x46, "add", "r0, sp, #0xc"), (0x48, "svc", "#0x0"), (0x4a, "ldr", "r2, [sp, #0x8]"), (0x4c, "movs", "r1, #0x1"),
+        (0x4e, "strb", "r1, [r2]"), (0x50, "add", "sp, #0x10"), (0x52, "pop", "{r4, pc}")], None),
+    ("plant_a8_svc_word", [(0x40, "addw", "r0, r0, #0xd88"), (0x44, "svc", "#0x0"), (0x46, "bx", "lr")], _CALLWORD),
+    ("plant_a8_svc_beside", [(0x40, "addw", "r0, r0, #0xd84"), (0x44, "svc", "#0x0"), (0x46, "bx", "lr")], None),
+    # limit 2's base kinds: a store over the word's offset through a base read as an index
+    ("plant_l2_index", [(0x40, "add", "r1, r0, r2"), (0x42, "movs", "r3, #0x1"), (0x44, "strb.w", "r3, [r1, #0xd88]"),
+        (0x48, "bx", "lr")], _PLACED),
+    ("plant_l2_index_beside", [(0x40, "add", "r1, r0, r2"), (0x42, "movs", "r3, #0x1"), (0x44, "str.w", "r3, [r1, #0xd84]"),
+        (0x48, "bx", "lr")], None)]
 
 def step8_text(fns):
     """llvm-objdump -dr's text for [(function, rows)] (C2 F0's hand-laid objects)."""
     return "\n".join(f"{rows[0][0]:08x} <{name}>:\n" + "".join(f"{a:8x}: \t{mn}\t{ops}\n" for a, mn, ops in rows)
                      for name, rows in fns)
 
-def step8_fails(module, plant_rows=None, name="plant"):
-    """The checks `module`'s step 8 FAILS on STEP8_BASE plus one plant (its printing kept out of the way)."""
+def step8_fails(module, plant_rows=None, name="plant", record=None):
+    """The checks `module`'s step 8 FAILS on STEP8_BASE plus one plant (its printing kept out of the way); `record`, the
+    unread call arguments' number as UNREAD_ARGS gives it (C2 F0b)."""
     import io, contextlib
     r = module.Report()
     with contextlib.redirect_stdout(io.StringIO()):
         module.masked_check({"dis": step8_text(STEP8_BASE + ([(name, plant_rows)] if plant_rows else [])), "base": 0,
-                             "busy": (0xd88, 1)}, r)
+                             "busy": (0xd88, 1), "unread_args": record}, r)
     return r.fails
 
 def selftest():
     """The kept tests of steps 7 and 8's readers on synthetic code (C1-R6: note 5a's probe from focused read A, and one
     case each for A6-1's source rule, A6-2 (a) and (b) and note 5e; C2 F0: step 8 whole on each plant of STEP8_PLANTS,
-    and the stack's other routes). `python3 tools/verify.py --selftest`."""
+    and the stack's other routes; C2 F0b: the plants for the focused read's corrections, and the unread-argument
+    record). `python3 tools/verify.py --selftest`."""
     def F(rows): return Flow("syn", [(a, mn, ops) for a, mn, ops in rows])
     ok = []
     def t(name, got, want): ok.append(got == want); print(f"  {'PASS' if got == want else 'FAIL'}  {name}" + ("" if got == want else f": got {got!r}, want {want!r}"))
@@ -1674,8 +1880,15 @@ def selftest():
     t("C2 F0: step 8 passes the hand-laid base", step8_fails(me), [])
     for name, rows, want in STEP8_PLANTS:
         got = step8_fails(me, rows, name)
-        t(f"C2 F0: {name}: step 8 " + (f"FAILS `{want}…`" if want else "passes"),
-          any(f.startswith(want) for f in got) if want else got, True if want else [])
+        t(f"C2 F0{'b' if name.startswith(('plant_a', 'plant_l2_index')) else ''}: {name}: step 8 " +
+          (f"FAILS `{want}…`" if want else "passes"), any(f.startswith(want) for f in got) if want else got, True if want else [])
+    # C2 F0b (answer 3): an argument the stack reading leaves unread (r0 from a slot read across the frame's sp move,
+    # which damage_engine_claim reads) is held to the number recorded
+    rows = [(0x40, "push", "{r4, lr}"), (0x42, "sub", "sp, #0x8"), (0x44, "ldr", "r0, [sp, #0x4]"),
+            (0x46, "bl", "0x0 <damage_engine_claim>"), (0x4a, "add", "sp, #0x8"), (0x4c, "pop", "{r4, pc}")]
+    t("C2 F0b: plant_unread against a record of 0: step 8 FAILS `the call arguments the stack reading…`",
+      any(f.startswith("the call arguments the stack reading") for f in step8_fails(me, rows, "plant_unread", (0, "-"))), True)
+    t("C2 F0b: plant_unread against a record of 1: step 8 passes", step8_fails(me, rows, "plant_unread", (1, "-")), [])
     # C2 F0, limit 3: the stack's other routes, read on the slot's walk (C1 read the context, offset 0, in each)
     pre = [(0x0, "push", "{r4, lr}"), (0x2, "sub", "sp, #0x10"), (0x4, "str", "r0, [sp, #0x8]")]
     fl = F(pre + [(0x6, "add", "r0, sp, #0x8"), (0x8, "bl", "0x40 <g>"), (0xc, "ldr", "r2, [sp, #0x8]"), (0xe, "bx", "lr")])
