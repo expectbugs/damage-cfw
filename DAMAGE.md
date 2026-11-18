@@ -271,6 +271,20 @@ commit.
   `48172b62…` (Phase 2). From here `tools/verify.py` compares a candidate's sites with `c1`'s by default
   (`DEFAULT_INSTALLED`), so on build C2 the one new site it lists is checked against the image on the glasses, not
   the one before it. No patch source changed.
+- **Build C2, its first patch stage (F1, 2026-11-18; Damage `FIRMWARE.md` §6), not flashed — on `c2`:** local input.
+  `patches/damage_input.c` (new): image mode 27 (SET, CLEAR, LIST of a per-lens binding table: 8 entries, 4 lists,
+  checked under the engine's busy word, the empty table after every release point) and the input hook — one new
+  site, `bl damage_input_hook` at `0x00443FB0`, the ui_task event loop's only call to the stock input dispatcher —
+  which, when a ring or temple gesture matches a bound entry on the EvenHub page, takes a sequence number S, opens a
+  **local** instance of C1's engine (drawn on the panel, never written into the shadow) and reports it in notify
+  field 115; every gesture is then handed to the stock dispatcher unchanged, as a tail call. `damage_motion.c`: mode
+  26 gains COMMIT, DISCARD and SETTLE (the phone's answers, keyed by S), a local instance holds at its last step and
+  owes no 114, and the release points set the table not live and S to 0 inside the masked section.
+  `damage_ext.c`: flag bit 4 BIND, DamageCaps bit 10 (features `0x5ff`), telemetry 35–39. The host harness models
+  the dispatcher as a counting stub and gains the `input` and `page` ops and the `K` key. Candidate pin
+  **`7ce82312…`** (33 patches, an 88,732-byte block, 280 KB below the OTA flag); `tools/verify.py` fails step 6 on
+  the new site until build F2 names it, and step 8's A6-1 check and its unread-argument count, each read by hand in
+  the stage's report.
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).
