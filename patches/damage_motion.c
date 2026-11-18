@@ -1224,7 +1224,7 @@ static void damage_engine_note_done(customCfwContext *ctx, uint32_t slot, const 
  * always drawn (a fold of step T leaves it due); d records the last step drawn, which the thread plans
  * from. A present that draws a step returns DMG_PRESENT_DREW: its refresh goes whole. A last step turns
  * the instance done, owes its notify and sets the stale mark (DMG_PRESENT_LAST): the next present goes
- * whole (A.12). The outstanding mark is cleared on every run, claimed or not. With no PLAY accepted this
+ * whole (A.12) — except a local instance's (C2, FIRMWARE.md §6.4): it holds at d = T, drawing, owing nothing. The outstanding mark is cleared on every run, claimed or not. With no PLAY accepted this
  * boot (no thread) nothing can be drawing: one load and compare. */
 static __attribute__((noinline)) uint32_t damage_engine_present(customCfwContext *ctx, uint32_t path) {
     if (ctx->eng_thread == 0u) return 0;
@@ -1279,7 +1279,12 @@ static __attribute__((noinline)) uint32_t damage_engine_present(customCfwContext
                 in->drawn = (uint16_t)(in->drawn + 1u);
                 in->d = (uint8_t)k;
                 if (passed) __atomic_add_fetch(&ctx->eng_folds, passed, __ATOMIC_SEQ_CST);
-                if (k == T) {
+                /* C2 (FIRMWARE.md §6.8): field 37, the last fire that drew — its hook entry to the end of this
+                 * drawing of its first step (step 1, or the first one drawn when step 1 was passed over) */
+                if (in->local && d == 0u) { ctx->bind_fire_us = damage_engine_us(ctx, in->entry_dwt); ctx->bind_fire_us_seen = 1; }
+                /* HOLD (C2, §6.4): at step T a local instance stays drawing at d = T and owes no 114 — the plan skips it
+                 * (d >= T), the preserve path leaves it (k <= d), the direct path redraws it at every phone present */
+                if (k == T && !in->local) {
                     damage_engine_note_done(ctx, i, in);
                     in->state = DMG_INST_DONE;
                     r |= DMG_PRESENT_LAST;

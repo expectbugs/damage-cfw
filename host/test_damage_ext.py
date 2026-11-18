@@ -1201,6 +1201,94 @@ def fire_checks(check, kf):
           (len([l for l in lines if l.startswith("send ")]), locs(lines)[0][:2], binds(lines)[0][1:3], kcounts(lines)[-1]),
           (0, [1, 1], [1, 1], [1, 0, 0]))
 
+def hold_checks(check, kf):
+    REC = bytes([8, 0, 4, 0, 0xFF, 0xFF, 0x2F])
+    P1 = prog(track([seg(FILL, 4, kind=5)], 2, (10, 10, 20, 8)),     # T 8
+              track([seg(DRAW, 8, src=4, xL=12, y=11, dxL=4, lvl0=15, lvl1=15)], NONE, (12, 11, 16, 6)))
+    P2 = prog(track([seg(FILL, 3, kind=9)], 2, (10, 10, 20, 8)))     # T 3, the same area, at off4 64 (the press)
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_BIND
+    arm = lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf, m19(4, REC), m19(16, P1), m19(64, P2)]
+    bound = arm + [M(bset(0, ANY, UP, 0, 1, 0)), M(blst(0, count=8, shift=0, mark=1))]
+    inp = lambda dev, eid: f"input {dev} {eid} 0"
+    tel = lambda lines, nums: [[(lambda pkg: (lambda b: b)(pkg))] for _ in ()] or None
+    def telf(lines, nums):
+        pkg = bytes.fromhex([l for l in sends(lines) if l.split()[3][8:12] == "fa06"][-1].split()[3])
+        out, i = {}, 6
+        def v(b, i):
+            r = sh = 0
+            while True:
+                x, i = b[i], i + 1
+                r |= (x & 0x7F) << sh; sh += 7
+                if not x & 0x80: return r, i
+        n, i = v(pkg, 6)
+        body, i = pkg[i:i + n], 0
+        while i < len(body):
+            t, i = v(body, i); x, i = v(body, i); out[t >> 3] = x
+        return [out.get(k) for k in nums]
+    T_END = 2000 + 7 * 34                                              # step 8 (T) is due at t0 + (T - 1)·P
+
+    print("-- C2: HOLD (§6.4) and telemetry 35-39 (§6.8)")
+    lines = run(bound + ["settings " + control(OP_TELEMETRY, 1).hex(), "tick 2000", inp(RING, UP),
+                         "settings " + control(OP_TELEMETRY, 2).hex(), "tick 2001", "wake",
+                         f"tick {T_END}", "wake", "loc 0", "cnt 0", "plan", "settings " + control(OP_TELEMETRY, 3).hex(),
+                         f"tick {T_END + 5000}", "wake"])
+    F = [30, 35, 36, 37, 38, 39]
+    check("before a fire 30 reads 0 (no thread yet) and 35-39 read 0, 0, absent, 0 and the ids (bit 4); after it the thread"
+          " is made, 35 and 36 read 1 and 37 stays absent until"
+          " the engine draws its step 1; at step T the local instance holds: drawing at d = T, no 114 owed or sent, field 30's"
+          " drawing bit set, the plan has nothing due (forever), and a later wake draws nothing",
+          ([telf(lines[:i + 1], F) for i, l in enumerate(lines) if l.startswith("send ") and "fa06" in l][-3:],
+           len([l for l in sends(lines) if l.split()[3][8:12] == "9207"]), locs(lines)[0][:3],
+           [l for l in lines if l.startswith("plan ")][0].split()[1:3], [l for l in lines if l.startswith("wake ")][-1]),
+          ([[0, 0, 0, None, 0, 0b10000], [0x111, 1, 1, None, 0, 0b10000], [0x111, 1, 1, 0, 0, 0b10000]], 0, [1, 1, 8],
+           ["0", "-1"], "wake -1"))
+    ref = run(arm + ["tick 2000", play(0, prog4=16), f"tick {T_END}", "wake", "ppx 10 10 20 8"])
+    fill = bytes([21]) + rect(200, 200, 8, 8) + bytes([9])            # a fill elsewhere: a phone frame
+    lines = run(bound + ["tick 2000", inp(RING, UP), f"tick {T_END}", "wake", "ppx 10 10 20 8", "crc", "msg " + fill.hex(),
+                         "crc", "ppx 10 10 20 8", "px 10 10 20 8", "loc 0"])
+    shadow0 = run(arm + ["px 10 10 20 8"])
+    pp = [l.split()[1] for l in lines if l.startswith("ppx")]
+    check("a holding local is redrawn by the direct path at a phone frame's present (the panel keeps step T — what a PLAY"
+          " shows at its last step — while the shadow keeps the frame before the gesture)",
+          (pp, [l.split()[1] for l in lines if l.startswith("px ")], locs(lines)[0][:3], rcs(lines)[-1], gates(lines)[1][2] - gates(lines)[0][2]),
+          ([l.split()[1] for l in ref if l.startswith("ppx")] * 2, [l.split()[1] for l in shadow0 if l.startswith("px ")], [1, 1, 8], 0, 1))
+
+    print("-- C2: the stock path and a local instance (§6.2 step 11, D1)")
+    PRESS = bset(4, RING, TAP, 0, 0, 0, prog4=64)
+    RO = bset(4, RING, TAP, 0, 0, 0, prog4=0xFFFF)
+    stockpath = ["fb 0", "msg " + fill.hex(), "fb 1"]
+    lines = run(bound + [M(PRESS), "tick 2000", inp(RING, UP)] + stockpath + ["loc 0", "tick 2010", inp(RING, TAP), "loc 0"])
+    a = [l.split()[3] for l in asends(lines)]
+    check("a present on the stock path (a failed copy) turns a drawing local done and leaves its flag, with no notify; a tap"
+          " press is then still refused 17 by it, nothing closed",
+          (locs(lines)[0][:2], locs(lines)[1][:2], [x[8:12] for x in a], a[1]),
+          ([2, 1], [2, 1], ["9a07"] * 2,
+           applied(2, RING, TAP, 2010, entry=4, outcome=2, reason=17, cursor=1, P=(0, 0, 0, 0), prog=64).split()[3]))
+    lines = run(bound + [M(RO), "tick 2000", inp(RING, UP)] + stockpath + ["tick 2010", inp(RING, TAP), "loc 0"])
+    check("the report-only entry is refused 17 by a done local in its slot too",
+          ([l.split()[3] for l in asends(lines)][1:], locs(lines)[0][:2]),
+          ([applied(2, RING, TAP, 2010, entry=4, outcome=2, reason=17, cursor=1).split()[3]], [2, 1]))
+
+    print("-- C2: what ends a local instance (§6.4), its bodies (tag S, ordinal 0, CRC 0)")
+    w = lambda lines: [l for l in sends(lines) if l.split()[3][8:12] == "9207"]
+    lines = run(bound + ["tick 2000", inp(RING, UP), "tick 2010", play(0, prog4=64, tag=0x99), "loc 0"])
+    check("a phone PLAY into its slot closes a drawing local: outcome 1, tag S, END ordinal 0, CRC 0",
+          (w(lines), locs(lines)[0][:2]), ([motion(1, 1, 2010, slot=0, tag=1)], [1, 0]))
+    lines = run(bound + ["tick 2000", inp(RING, UP), "tick 2010", "msg " + kf, "loc 0"])
+    check("a live keyframe closes it (outcome 1)", (w(lines), locs(lines)[0][0]), ([motion(1, 1, 2010, slot=0, tag=1)], 0))
+    lines = run(bound + ["tick 2000", inp(RING, UP), "tick 2010", m19(4, REC), "loc 0"])
+    check("a cache write meeting its first read range closes it (outcome 1)", (w(lines), locs(lines)[0][0]),
+          ([motion(1, 1, 2010, slot=0, tag=1)], 0))
+    lines = run(bound + ["tick 2000", inp(RING, UP), "msg 0b", "loc 0", "bind"])
+    check("mode 11 empties it with no notify", (w(lines), locs(lines)[0][0]), ([], 0))
+    lines = run(bound + ["split 1", "msg " + kf, "tick 2000", inp(RING, UP), "split 0", "tick 2001", "wake",
+                         M(bset(4, RING, TAP, 0, 0, 0, prog4=0xFFFF)), "settings " + control(OP_TELEMETRY, 1).hex(),
+                         "tick 2010", inp(RING, TAP), "settings " + control(OP_TELEMETRY, 2).hex()])
+    check("field 37 is the fire's hook entry to its step 1 drawn (a 1,234-µs panel transfer fell between them here); a"
+          " report-only fire draws nothing and leaves it",
+          [telf(lines[:i + 1], [37]) for i, l in enumerate(lines) if l.startswith("send ") and "fa06" in l][-2:], [[1234], [1234]])
+
 def bind_release_checks(check, kf):
     """The release-point stores (F1 item 7): `bind_live` and S to 0 inside the masked section's IDLE branch and in the
     holder's settlement (FIRMWARE.md §6.3 the empty table, §6.8, §5.11 row 3)."""
@@ -1770,6 +1858,7 @@ def main():
     inst_checks(check, kf)
     bind_checks(check, kf)
     fire_checks(check, kf)
+    hold_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
