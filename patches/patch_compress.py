@@ -215,6 +215,15 @@ DISPLAY_REFRESH_BL_SITES = {
     0x473ce4: "56 f0 3e fc",
     0x473d80: "56 f0 f0 fb",
 }
+# C2 local input (Damage FIRMWARE.md §6.1, §6.2): the ui_task event loop's only call to the stock input
+# dispatcher FUN_00442D86 -- `ldrb r0,[r7]; cmp r0,#7; bne ...; ldr r1,[r7,#8]; ldr.w r0,[pc,#0x4f4]` (the
+# record 0x2034DC30), then this bl -- redirected to damage_input_hook, which always ends by tail-calling the
+# dispatcher with the unchanged record and length (it never consumes). C2's one new site: FORK.md Sec 3.1,
+# FUN_004437E0 is the ui_task's event loop, not a boot-time path (accepted 2026-11-17); it runs on every touch
+# from boot, and before the first Damage message the hook costs a peek and the stock call.
+# Stock bytes read from the image (Damage research/fwread.py dis 0x443f90 0x443fc0; calls 0x442d86 finds this
+# one site, 2026-11-18): 0x443fb0  f7fe fee9  bl 0x00442d86
+INPUT_DISPATCH_BL_SITE = (0x443fb0, "fe f7 e9 fe")
 
 def enc_bl(pc, target):
     """Encode a Thumb-2 BL (T1) from instruction address `pc` to `target`."""
@@ -325,6 +334,7 @@ def layout(img):
     wear_notify_addr = base + _fn(built, "faceclaw_send_wear_event")["offset"]
     compass_event_addr = base + _fn(built, "compass_event_forward")["offset"]
     refresh_hook_addr = base + _fn(built, "damage_refresh_hook")["offset"]
+    input_hook_addr = base + _fn(built, "damage_input_hook")["offset"]
 
     # --- assemble the appended payload bytes (old_ps .. end) ---
     pad = blob_off - old_ps                     # alignment gap before the blob
@@ -408,6 +418,8 @@ def layout(img):
         *[(g2f(site), orig, enc_bl(site, refresh_hook_addr),
            f"bl damage_refresh_hook @ {site:#x} (the panel-transfer stamp of a Damage frame; a pass-through otherwise)")
           for site, orig in DISPLAY_REFRESH_BL_SITES.items()],
+        (g2f(INPUT_DISPATCH_BL_SITE[0]), INPUT_DISPATCH_BL_SITE[1], enc_bl(INPUT_DISPATCH_BL_SITE[0], input_hook_addr),
+         f"bl damage_input_hook @ {INPUT_DISPATCH_BL_SITE[0]:#x} (C2 local input: the ui_task's event loop, FIRMWARE.md §6.2)"),
     ]
     return bytes(append), in_place, (idx, comp_off, old_ps)
 
