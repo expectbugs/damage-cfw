@@ -22,7 +22,8 @@ largest being the lease (3) and DRAW2 (9) checks of six of the eight v2 modes, w
 what a vector pass should work from. A dozen sites are structurally unreachable on the host (no
 shadow, an allocation that cannot fail there); those show as NOT CAUGHT and are named in §64.5.
 
-A mutant that fails to BUILD is reported as such, not counted as caught.
+A mutant that fails to BUILD is reported as such, not counted as caught, and the run exits 3 (C2 F0b: a run that
+skipped a mutant is not a clean run; a one-line site in either form, an EXTRA entry, or step 8's ARM build of one).
 
 Each mutant is a clang rebuild plus all three gate suites — a few seconds on beardos since the
 2026-11-12 shim (the hex read in one pass) — so a full sweep is tens of minutes. Use `--file`,
@@ -295,14 +296,15 @@ EXTRA = [
     X("meet-skip-12", TC, [("damage_motion_close_meeting_range(ctx, offset, offset + entry_len);", "(void)0;")],
       "a mode-12 write closes the open instances whose read ranges it meets",
       "T 'a mode-12 write (v1) inside its first range closes it'"),
+    # C2 F0b (A3): FX5 renamed the list write's `gates` to `zwrite` and inverted it (mode 19: zwrite 0, mode 25: 1)
     X("meet-skip-19", D, [("damage_motion_close_meeting_range(ctx, off, off + len);",
-                           "if (!gates) damage_motion_close_meeting_range(ctx, off, off + len);")],
+                           "if (zwrite) damage_motion_close_meeting_range(ctx, off, off + len);")],
       "a mode-19 write closes the open instances whose read ranges it meets",
       "T 'a mode-19 write between two of its records closes it'"),
     X("meet-skip-25", D, [("damage_motion_close_meeting_range(ctx, off, off + len);",
-                           "if (gates) damage_motion_close_meeting_range(ctx, off, off + len);")],
+                           "if (!zwrite) damage_motion_close_meeting_range(ctx, off, off + len);")],
       "a mode-25 write closes the open instances whose read ranges it meets",
-      "unknown: needs a mode 25 over an open instance's range"),
+      "v3-close step 18 (a mode 25 that meets an open instance; caught there since the entry builds again, C2 F0b)"),
     X("meet-first-only", M, [(" || damage_ranges_meet(lo, hi, in->cap_lo, in->cap_hi))\n            damage_motion_close(ctx, i);",
                               ")\n            damage_motion_close(ctx, i);")],
       "a cache write closes an instance whose CAPTURE range it meets",
@@ -720,6 +722,10 @@ def main():
     if a.json:
         pathlib.Path(a.json).write_text(json.dumps(results, indent=1) + "\n")
         print(f"\nevery verdict: {a.json}")
+    skipped = [r["id"] for r in results if r["verdict"] == "BUILD?" or r.get("step8") == "BUILD?"]
+    if skipped:
+        print(f"\n{len(skipped)} mutant(s) did not build ({', '.join(skipped)}): not a clean run (exit 3)")
+        return 3
     return 0
 
 
