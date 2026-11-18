@@ -981,16 +981,17 @@ def bind_checks(check, kf):
     got = refs_of(lease + ["settings " + FC_RELEASE.hex()], [M(bset(0, ANY, 4, 0, 1, 0)[:-1])])        # length, no lease
     got += refs_of(["lens R", "tick 1000", "eng claim"], [M(bset(0, ANY, 4, 0, 1, 0))])                # no lease, word held
     got += refs_of(lease + ["eng claim"], [M(bset(0, ANY, 4, 0, 1, 0))])                               # word held, no DRAW2
-    got += refs_of(lease + [flags(FLAG_ENGINE)], [M(bset(0, ANY, 4, 0, 1, 0))])                        # no DRAW2, no BIND
-    got += refs_of(lease + [flags(FLAG_DRAW2)], [M(bset(9, ANY, 4, 0, 1, 0))])                         # no BIND, a bad entry
+    got += refs_of(lease + [flags(FLAG_BIND)], [M(bset(0, ANY, 4, 0, 1, 0))])                          # BIND alone: no DRAW2 first
+    got += refs_of(lease + [flags(FLAG_DRAW2 | FLAG_BIND)], [M(bset(9, ANY, 4, 0, 1, 0))])             # no ENGINE, a bad entry
+    got += refs_of(lease + [flags(FLAG_DRAW2 | FLAG_ENGINE)], [M(bset(9, ANY, 4, 0, 1, 0))])           # no BIND, a bad entry
     got += refs_of(arm, [M(bset(0, ANY, 4, 0, 1, 0, period=15, prog4=0x100)),                          # 12 before 5
                          M(blst(0, items=0x3000, count=0)), M(blst(0, items=0x3FFF, count=8)),        # 12 before 5; then 5
                          M(bset(0, ANY, 4, 0, 1, 0, prog4=0x100)),                                     # no program there: 5
                          M(bytes([27, 3, 0])), M(bytes([27, 3])), M(bytes([27]))])                     # unknown sub: 12; 1; 1
-    check("mode 27's order: length (1) -> the lease (3) -> the word (14) -> DRAW2 (9) -> BIND (15) -> values (12) -> LIST's"
-          " item table (5) / SET's program (5); an unknown sub of 3 bytes is 12, any other length 1; every refusal leaves"
-          " the word IDLE", got,
-          [(-1, 27, 1, 0), (-1, 27, 3, 1), (-1, 27, 14, 1), (-1, 27, 9, 0), (-1, 27, 15, 0), (-1, 27, 12, 0), (-1, 27, 12, 0),
+    check("mode 27's order: length (1) -> the lease (3) -> the word (14) -> DRAW2 (9; BIND alone is 9) -> ENGINE (15; DRAW2"
+          " and BIND without it) -> BIND (15) -> values (12) -> LIST's item table (5) / SET's program (5); an unknown sub of"
+          " 3 bytes is 12, any other length 1; every refusal leaves the word IDLE", got,
+          [(-1, 27, 1, 0), (-1, 27, 3, 1), (-1, 27, 14, 1), (-1, 27, 9, 0), (-1, 27, 15, 0), (-1, 27, 15, 0), (-1, 27, 12, 0), (-1, 27, 12, 0),
            (-1, 27, 5, 0), (-1, 27, 5, 0), (-1, 27, 12, 0), (-1, 27, 1, 0), (-1, 27, 1, 0)])
     lines = run(arm + [M(bset(0, ANY, 4, 0, 1, 0, prog4=0x100)), "dmg"])
     n = len(sends(lines))
