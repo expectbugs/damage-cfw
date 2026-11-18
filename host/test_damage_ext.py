@@ -941,6 +941,141 @@ def inst_checks(check, kf):
     check("a segment whose ease table starts at the cache's end is refused (5), whatever lies past the end",
           (rcs(lines)[-1], dmg(lines)["refMode"], dmg(lines)["refReason"]), (-1, 26, 5))
 
+# ---- C2 (FIRMWARE.md §6): mode 27, the input hook, COMMIT · DISCARD · SETTLE, HOLD, notify 115 — each from the
+# contract's text; the build spec's F1 pins (C2-spec.md §3, F1) ----
+def bset(entry, dev, eid, lst, step, slot, period=34, prog4=16, params=((0, 0),) * 4):
+    # [27][0] entry · devType · eventId · list · step s8 · slot · period · prog u16 · 4 × {kind u8, arg s16} (§6.3)
+    return (bytes([27, 0, entry, dev, eid, lst, step & 0xFF, slot, period]) + struct.pack("<H", prog4)
+            + b"".join(struct.pack("<Bh", k, a) for k, a in params))
+def bclear(entry): return bytes([27, 1, entry])
+def blst(lst, items=0xFFFF, count=8, shift=0, pitch=32, mark=1):
+    return bytes([27, 2, lst]) + struct.pack("<HHhhB", items, count, shift, pitch, mark)
+def M(b): return "msg " + b.hex()
+ANY, RING = 0xFF, 4
+def blists(lines): return [[int(v) for v in l.split()[2:]] for l in lines if l.startswith("blist ")]
+def bentries(lines): return [[int(v) for v in l.split()[2:]] for l in lines if l.startswith("bentry ")]
+def binds(lines): return [[int(v) for v in l.split()[1:]] for l in lines if l.startswith("bind ")]
+def gates(lines): return [tuple(int(v) for v in l.split()[6].split("/")) + (int(l.split()[4]),) for l in lines if l.startswith("crc ")]
+
+def bind_checks(check, kf):
+    REC = bytes([8, 0, 4, 0, 0xFF, 0xFF, 0x2F])                       # an 8x4 v2 record of level 15 at off4 4
+    P1 = prog(track([seg(FILL, 4, kind=5)], 2, (10, 10, 20, 8)),
+              track([seg(DRAW, 8, src=4, xL=12, y=11, dxL=4, lvl0=15, lvl1=15)], NONE, (12, 11, 16, 6)))
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    arm = lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE | FLAG_BIND).hex(), "msg " + kf,
+                   m19(4, REC), m19(16, P1)]
+    def refs_of(setup, msgs):
+        """(rc, the refusal's mode byte, its reason, the busy word) after each of `msgs`."""
+        cmds = list(setup)
+        for m in msgs: cmds += [m, "dmg", "eng"]
+        lines = run(cmds)
+        d = [dmg([l]) for l in lines if l.startswith("dmg ")]
+        w = [int(l.split()[1]) for l in lines if l.startswith("eng ") and not l.startswith("eng claim")]
+        return [(r, x["refMode"], x["refReason"], e) for r, x, e in zip(rcs(lines)[-len(msgs):], d, w)]
+
+    print("-- C2: mode 27's check order (§6.3): each message fails the named check and a later one")
+    flags = lambda f: "settings " + control(OP_FLAGS_SET, f).hex()
+    got = refs_of(lease + ["settings " + FC_RELEASE.hex()], [M(bset(0, ANY, 4, 0, 1, 0)[:-1])])        # length, no lease
+    got += refs_of(["lens R", "tick 1000", "eng claim"], [M(bset(0, ANY, 4, 0, 1, 0))])                # no lease, word held
+    got += refs_of(lease + ["eng claim"], [M(bset(0, ANY, 4, 0, 1, 0))])                               # word held, no DRAW2
+    got += refs_of(lease + [flags(FLAG_ENGINE)], [M(bset(0, ANY, 4, 0, 1, 0))])                        # no DRAW2, no BIND
+    got += refs_of(lease + [flags(FLAG_DRAW2)], [M(bset(9, ANY, 4, 0, 1, 0))])                         # no BIND, a bad entry
+    got += refs_of(arm, [M(bset(0, ANY, 4, 0, 1, 0, period=15, prog4=0x100)),                          # 12 before 5
+                         M(blst(0, items=0x3000, count=0)), M(blst(0, items=0x3FFF, count=8)),        # 12 before 5; then 5
+                         M(bset(0, ANY, 4, 0, 1, 0, prog4=0x100)),                                     # no program there: 5
+                         M(bytes([27, 3, 0])), M(bytes([27, 3])), M(bytes([27]))])                     # unknown sub: 12; 1; 1
+    check("mode 27's order: length (1) -> the lease (3) -> the word (14) -> DRAW2 (9) -> BIND (15) -> values (12) -> LIST's"
+          " item table (5) / SET's program (5); an unknown sub of 3 bytes is 12, any other length 1; every refusal leaves"
+          " the word IDLE", got,
+          [(-1, 27, 1, 0), (-1, 27, 3, 1), (-1, 27, 14, 1), (-1, 27, 9, 0), (-1, 27, 15, 0), (-1, 27, 12, 0), (-1, 27, 12, 0),
+           (-1, 27, 5, 0), (-1, 27, 5, 0), (-1, 27, 12, 0), (-1, 27, 1, 0), (-1, 27, 1, 0)])
+    lines = run(arm + [M(bset(0, ANY, 4, 0, 1, 0, prog4=0x100)), "dmg"])
+    n = len(sends(lines))
+    lines = run(arm + [M(bset(0, ANY, 4, 0, 1, 0, prog4=0x100)), "dmg", "settings " + control(OP_TELEMETRY, 5).hex()])
+    check("a refusal of mode 27 sends no notify (the arming's own replies only); the record holds it (23-25)",
+          (len(sends(lines)) - n, sends(lines)[-1].split()[3][8:12], dmg(lines)["refMode"], dmg(lines)["refReason"]),
+          (1, "fa06", 27, 5))
+
+    print("-- C2: SET's two shapes, report-only, one slot per list (§6.3)")
+    bad = [bset(0, ANY, i, 0, 1, 0) for i in (1, 3, 0xD, 0xE)] + [bset(0, 0, 4, 0, 1, 0), bset(0, ANY, 5, 0, 0, 0),
+           bset(0, 0, 0, 0, 0, 0), bset(0, RING, 0, 0, 1, 0), bset(0, RING, 0, 0, 0, 0, period=15, prog4=0xFFFF),
+           bset(0, RING, 0, 0, 0, 0, prog4=0xFFFF, params=((3, 0), (0, 0), (0, 0), (0, 0)))]
+    got = refs_of(arm, [M(b) for b in bad] + [M(bset(0, ANY, 4, 0, 1, 0, prog4=0xFFFF))])
+    check("ids 1, 3, 0xD, 0xE; ids 4/5 with devType not 0xFF or step 0; id 0 with devType not 4 or step not 0; a report-only"
+          " SET with period 15 or a kind 3 — each refused 12; a scroll entry naming 0xFFFF refused 5",
+          [g[2] for g in got], [12] * 10 + [5])
+    lines = run(arm + [M(bset(0, RING, 0, 0, 0, 0, prog4=0xFFFF)), M(bset(1, ANY, 4, 0, 1, 0)), M(bset(2, ANY, 5, 0, -1, 0)),
+                       M(bset(3, ANY, 4, 1, 1, 1)), M(bset(4, ANY, 5, 0, -1, 1)), M(bset(5, RING, 0, 1, 0, 0, prog4=0xFFFF)),
+                       M(bset(1, ANY, 4, 0, 1, 2)), "bentry 0", "bentry 1", "bind", "dmg"])
+    check("a report-only tap entry (prog 0xFFFF) is taken; one slot per list: a second entry binding list 0 to slot 1 and a"
+          " tap entry binding list 1 to slot 0 are refused 12, and so is re-binding entry 1 to slot 2 while entry 2 holds"
+          " list 0 at slot 0", (rcs(lines)[-7:], bentries(lines)[0][:8], bentries(lines)[1][5], binds(lines)[0][4]),
+          ([0, 0, 0, 0, -1, -1, -1], [1, RING, 0, 0, 0, 0, 34, 0xFFFF], 0, 0b110001))
+
+    print("-- C2: the empty table, LIST, CLEAR (§6.3)")
+    lines = run(arm + [M(bset(0, ANY, 4, 0, 1, 0)), M(blst(0, count=8, shift=3, mark=7)), "blist 0", "bind",
+                       M(blst(0, count=8, shift=4, mark=8)), "blist 0", M(blst(0, count=8, shift=1, mark=9)), "blist 0",
+                       M(blst(0, count=8, shift=-9, mark=9)), "blist 0", M(blst(0, count=4, shift=0, mark=10)), "blist 0",
+                       M(blst(1, count=5, shift=2, pitch=-3, mark=2)), "blist 1",
+                       M(bclear(0)), "bentry 0", "bind", "blist 0"])
+    L = blists(lines)
+    check("LIST: a new list from 0 (0 + 3), its mark; a shift inside the count (3 + 4 = 7); past the end lost (0xFFFF); a"
+          " lost cursor stays lost under any shift and count; another list from 0 with its pitch; CLEAR of an entry leaves"
+          " the lists; the table stays live", ([l[2] for l in L], [l[4] for l in L], L[5][3], bentries(lines)[0][0],
+                                                binds(lines)[-1][0], L[6][:3]),
+          ([3, 7, 0xFFFF, 0xFFFF, 0xFFFF, 2, 0xFFFF], [7, 8, 9, 9, 10, 2, 10], 0xFFFD, 0, 1, [0xFFFF, 4, 0xFFFF]))
+    lines = run(arm + [M(bset(0, ANY, 4, 0, 1, 0)), M(bset(1, ANY, 5, 0, -1, 0)), M(bclear(0xFF)), "bentry 0", "bentry 1", "bind",
+                       M(bclear(8)), "dmg"])
+    check("CLEAR 0xFF removes every entry, the table stays live with none (field 39 reads 0); an entry past 7 is refused 12",
+          ([x[0] for x in bentries(lines)], binds(lines)[0][:1] + binds(lines)[0][4:5], dmg(lines)["refReason"]),
+          ([0, 0], [1, 0], 12))
+
+    print("-- C2: where mode 27 runs (§6.3): not gated, nothing presented; in a batch; refused 8 in a step")
+    fill = bytes([21, 0, 0, 0, 0, 8, 0, 8, 0, 5])
+    lines = run(arm + ["crc", M(bset(0, ANY, 4, 0, 1, 0)), "crc", "msg " + batch_hex(fill, bset(1, ANY, 5, 0, -1, 0)), "crc",
+                       "msg 1000", "msg " + (bytes([16, 1]) + bset(2, ANY, 4, 0, 1, 0)).hex(), "dmg",
+                       "msg " + (bytes([16, 1]) + bytes.fromhex(batch_hex(fill, bset(2, ANY, 4, 0, 1, 0)))).hex(), "dmg",
+                       "msg 1002", "bentry 1", "bentry 2"])
+    g = gates(lines)
+    refs = [(x["refMode"], x["refReason"]) for x in (dmg(lines[:i + 1]) for i, l in enumerate(lines) if l.startswith("dmg "))]
+    check("alone it takes no display gate and presents nothing; in a batch after a fill it is applied and the batch presents"
+          " once; in a self-test step it is refused 8, at the step's top level (its own byte) and in a batch the step"
+          " carries (its own byte too: the step's list reads the sub-message, §5.5's rule for 26), and writes nothing",
+          (g[1][0] - g[0][0], g[1][2] - g[0][2], g[2][0] - g[1][0], g[2][2] - g[1][2], rcs(lines)[-6:], refs,
+           bentries(lines)[0][0], bentries(lines)[1][0]),
+          (0, 0, 1, 1, [0, 0, 0, -1, -1, 0], [(27, 8), (27, 8)], 1, 0))
+
+
+def bind_release_checks(check, kf):
+    """The release-point stores (F1 item 7): `bind_live` and S to 0 inside the masked section's IDLE branch and in the
+    holder's settlement (FIRMWARE.md §6.3 the empty table, §6.8, §5.11 row 3)."""
+    REC = bytes([8, 0, 4, 0, 0xFF, 0xFF, 0x2F])
+    P1 = prog(track([seg(FILL, 4, kind=5)], 2, (10, 10, 20, 8)),
+              track([seg(DRAW, 8, src=4, xL=12, y=11, dxL=4, lvl0=15, lvl1=15)], NONE, (12, 11, 16, 6)))
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    arm = lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE | FLAG_BIND).hex(), "msg " + kf,
+                   m19(4, REC), m19(16, P1)]
+    print("-- C2: a release point and the binding table (§6.3 the empty table)")
+    lines = run(arm + [M(bset(0, ANY, 4, 0, 1, 0)), M(bset(1, RING, 0, 0, 0, 0, prog4=0xFFFF)), M(blst(0, count=8, shift=5, mark=7)),
+                       "bind", "settings " + FC_RELEASE.hex(), "bind", "bentry 0", "blist 0",
+                       "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE | FLAG_BIND).hex(),
+                       M(bset(9, ANY, 4, 0, 1, 0)), "bind", "bentry 0", "blist 0",
+                       M(bclear(5)), "bind", "bentry 0", "bentry 1", "blist 0"])
+    b, e, L = binds(lines), bentries(lines), blists(lines)
+    check("a release point makes the table not live (field 39 reads 0) and clears nothing itself; a refused mode 27 changes"
+          " nothing; the first accepted one (a CLEAR of another entry) empties every entry and list first (count 0, cursor"
+          " 0, mark 0, no newest S), then the table is live",
+          ([x[0] for x in b], [x[4] for x in b], e[0][0], L[0][1:3], e[1][0], L[1][1:3], e[2][0], e[3][0], L[2]),
+          ([1, 0, 0, 1], [0b10001, 0, 0, 0], 1, [8, 5], 1, [8, 5], 0, 0, [0xFFFF, 0, 0, 0, 0, 0, 0]))
+    print("-- C2: a release point while mode 27 holds the word (§6.3 the empty table, §5.11 row 3)")
+    lines = run(arm + ["door " + FC_RELEASE.hex(), M(bset(0, ANY, 4, 0, 1, 0)), "doorword", "eng", "bind", "bentry 0"])
+    check("an FB_RELEASE landing while a SET holds the word finds it held (PENDING); the let-down settles: the word IDLE, the"
+          " table not live, S 0 — the SET's own write stands in the entries until the next accepted mode 27 empties them",
+          ([int(v) for v in [l for l in lines if l.startswith("doorword")][0].split()[1:]], rcs(lines)[-1],
+           [int(v) for v in [l for l in lines if l.startswith("eng ")][0].split()[1:2]], binds(lines)[0][:2], bentries(lines)[0][0]),
+          ([1, 1], 0, [0], [0, 0], 1))
+
+
 def main():
     run_vectors.build()
     fails = 0
@@ -1478,6 +1613,7 @@ def main():
     fx1_checks(check, kf)
     fx3_checks(check, kf)
     inst_checks(check, kf)
+    bind_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

@@ -161,6 +161,14 @@ void host_ctx_slot(int show);
 uint32_t host_engine_wake_stale(void);
 uint32_t host_features(void);
 int cfw_fb_lease_active(void);          /* settings_ext.c: the lease check, which settles a lapse it notices */
+/* C2 (Damage FIRMWARE.md §6) */
+void host_bind_state(uint32_t *out);
+uint32_t host_bind_list(uint32_t n, uint32_t *out);
+uint32_t host_bind_entry(uint32_t n, uint32_t *out);
+uint32_t host_engine_word(void);
+uint32_t host_local(uint32_t n, uint32_t *out);
+uint32_t host_ctx_present(void);
+extern void (*volatile host_word_door)(void);   /* damage_input.c, host only: run while a holder holds the word */
 
 /* ---- fixed regions (addresses from the patch sources) ---- */
 #define CODE_BASE   0x00438000u   /* stock main app load address */
@@ -407,6 +415,22 @@ static uint32_t h_flags_wait(uint32_t id, uint32_t f, uint32_t o, uint32_t t) {
     (void)id; (void)f; (void)o; (void)t;
     fprintf(stderr, "cfw_host: the engine thread's wait was called; the thread does not run on the host\n");
     exit(3);
+}
+
+/* C2: the test door a holder of the engine's word runs just before its let-down (damage_input.c DMG_HOST_DOOR):
+ * `door HEX` arms it once with a whole sid-0x09 request, which goes through settings_decode_wrapper there — the
+ * settings task handling it (an FB_RELEASE, a fresh acquire, a FLAGS_SET) while the ui_task holds the word; the
+ * word's value is recorded as the door saw it (`doorword`). */
+static uint8_t door_msg[256];
+static size_t door_len;
+static unsigned door_runs;
+static uint32_t door_word = 0xFFFFFFFFu;
+static void h_door(void) {
+    host_word_door = 0;
+    door_runs++;
+    door_word = host_engine_word();
+    uint32_t stream[4] = {0, (uint32_t)(uintptr_t)door_msg, (uint32_t)door_len, 0};   /* pb_istream_t */
+    settings_decode_wrapper(stream, 0, 0);
 }
 
 struct jump { uint32_t addr; void *to; };
@@ -722,6 +746,25 @@ int main(void) {
             memcpy(state + 0x08, &a, 4);
         } else if (!strncmp(line, "toolong", 7)) {
             host_send_toolong();
+        } else if (!strncmp(line, "bind", 4) && (line[4] == '\n' || line[4] == '\0')) {
+            uint32_t b[7] = {0};
+            host_bind_state(b);
+            printf("bind %u %u %u %u %u %u %u\n", b[0], b[1], b[2], b[3], b[4], b[5], b[6]);
+        } else if (!strncmp(line, "blist ", 6) || !strncmp(line, "bentry ", 7) || !strncmp(line, "loc ", 4)) {
+            uint32_t v[16] = {0};
+            const char *word = line[1] == 'l' ? "blist" : line[1] == 'e' ? "bentry" : "loc";
+            uint32_t n = (uint32_t)strtoul(strchr(line, ' ') + 1, 0, 10);
+            uint32_t k = line[1] == 'l' ? host_bind_list(n, v) : line[1] == 'e' ? host_bind_entry(n, v) : host_local(n, v);
+            printf("%s %u", word, n);
+            for (uint32_t i = 0; i < k; i++) printf(" %u", v[i]);
+            printf("%s\n", k ? "" : " none");
+        } else if (!strncmp(line, "ctxany", 6)) {
+            printf("ctxany %u\n", host_ctx_present());
+        } else if (!strncmp(line, "door ", 5)) {
+            if (!unhex(line + 5, door_msg, sizeof door_msg, &door_len)) { printf("error door hex\n"); continue; }
+            host_word_door = h_door;
+        } else if (!strncmp(line, "doorword", 8)) {
+            printf("doorword %u %u\n", door_runs, door_word);
         } else if (!strncmp(line, "ops ", 4)) {
             *(uint32_t *)(uintptr_t)PANEL_OPS_WORD = !strncmp(line + 4, "jbd", 3) ? OPS_JBD4010
                                                    : !strncmp(line + 4, "a6ng", 4) ? OPS_A6NG : 0u;

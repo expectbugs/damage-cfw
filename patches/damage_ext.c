@@ -688,8 +688,8 @@ int damage_self_test(const uint8_t *src, uint32_t srclen) {
     uint32_t msglen = srclen - 2u;
     unsigned mode = msg[0] & 0x7fu;
     /* what a step may carry: the shadow messages and the v2 ops that draw or set batch context;
-     * a cache write (12, 19, 25), a motion program (26) and every non-drawing mode are refused */
-    int drawing = damage_step_mode_ok(mode) || mode == 8u;   /* zlib_glue.c: the batch's list without 26 */
+     * a cache write (12, 19, 25), a motion program (26), a binding (27, C2) and every non-drawing mode are refused */
+    int drawing = damage_step_mode_ok(mode) || mode == 8u;   /* zlib_glue.c: the batch's list without 26 and 27 */
     int rc = -1;
     if (!drawing) damage_refuse(msg, DMG_REF_MODE);
     if (!drawing && mode == 26u) damage_motion_refused(ctx, msg, msglen);   /* a motion message's refusal: its notify (C1) */

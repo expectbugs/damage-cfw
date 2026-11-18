@@ -463,8 +463,11 @@ static int damage_motion_name_record(customCfwContext *ctx, uint32_t off, uint32
 }
 
 /* The program record and every record and table it names, inside the cache and well formed (5). Fills
- * each track's shape and area and the first read range [lowest, highest) (§5.6). */
-static int damage_motion_walk(customCfwContext *ctx, damage_instance *in) {
+ * each track's shape and area and the first read range [lowest, highest) (§5.6). With `names` 0 (C2, mode 27's
+ * SET, FIRMWARE.md §6.3) only the record's own structure — the header, tracks and segments, enumerations and
+ * reserved bytes — is read: the records and tables a segment names depend on the parameters (src and steps
+ * are substituted), so a bound fire walks them again with its own (§6.2 step 10). */
+static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uint32_t names) {
     if (ctx->texture_cache == 0) return 0;
     uint32_t size = damage_cache_size(ctx);
     uint32_t off = (uint32_t)in->prog4 * 4u;
@@ -499,6 +502,7 @@ static int damage_motion_walk(customCfwContext *ctx, damage_instance *in) {
             if ((g.verb == DMG_VERB_WAIT || g.verb == DMG_VERB_FILL) && g.opt != 0u) return 0;
             if (g.verb == DMG_VERB_DRAW && ((g.opt & ~DMG_OPT_DRAW) || (g.kind != DMG_SRC_RECORD && g.kind != DMG_SRC_SELF))) return 0;
             if (g.verb == DMG_VERB_REVEAL && ((g.opt & ~DMG_OPT_REVEAL) || g.kind == 1u || g.kind > DMG_SRC_LEVEL)) return 0;
+            if (!names) continue;
             if ((g.verb == DMG_VERB_DRAW || g.verb == DMG_VERB_REVEAL) && g.kind == DMG_SRC_RECORD &&
                 !damage_motion_name_record(ctx, (uint32_t)g.src * 4u, &lo, &hi)) return 0;
             if (g.ease == DMG_EASE_TABLE) {
@@ -516,6 +520,24 @@ static int damage_motion_walk(customCfwContext *ctx, damage_instance *in) {
     if (pos != len) return 0;
     in->first_lo = lo; in->first_hi = hi;
     return 1;
+}
+
+static int damage_motion_walk(customCfwContext *ctx, damage_instance *in) { return damage_motion_walk_as(ctx, in, 1u); }
+
+/* C2 (FIRMWARE.md §6.2 step 10, §6.3, §6.5): a walked program with a track whose backdrop or any segment is
+ * `self`. A bound program and a COMMIT's are refused it (5): a local draw captures nothing. Neither the backdrop
+ * nor a segment's kind is ever substituted. */
+static int damage_motion_has_self(customCfwContext *ctx, const damage_instance *in) {
+    const uint8_t *rec = damage_motion_prog(ctx, in);
+    for (uint32_t t = 0; t < in->tracks; t++) {
+        const damage_track *tr = &in->track[t];
+        if (tr->backdrop == DMG_BACK_SELF) return 1;
+        for (uint32_t s = 0; s < tr->segs; s++) {
+            const uint8_t *sp = rec + tr->seg_off + s * DMG_SEG_BYTES;
+            if ((sp[0] == DMG_VERB_DRAW || sp[0] == DMG_VERB_REVEAL) && sp[3] == DMG_SRC_SELF) return 1;
+        }
+    }
+    return 0;
 }
 
 /* Areas inside the panel, not empty; a pair one size and one row range — every pair whole, both lenses (2). */

@@ -297,19 +297,20 @@ static void mic_cleanup_session(void);   /* mic_control.c (same TU): mic hw + le
 static int inflate_rle(uint8_t *strm, uint8_t *base, uint32_t stride, uint32_t rowbytes, uint32_t rows);
 
 /* What a mode-8 batch's sub-message may carry (Damage FIRMWARE.md §4; mode 26, C1: §5.5 allows it
- * alone or in a batch). Checked where the message is accepted AND again on the byte that
- * dispatches. Mode 25 (the deflated cache write) is the top level's only, as 19 is (§5.9). */
+ * alone or in a batch; mode 27, C2: §6.3 likewise). Checked where the message is accepted AND again
+ * on the byte that dispatches. Mode 25 (the deflated cache write) is the top level's only, as 19 is (§5.9). */
 static int damage_submode_ok(unsigned mode) {
     return mode == 3u || mode == 6u || mode == 9u ||
            mode == 13u || mode == 14u || mode == 15u ||
-           (mode >= 17u && mode <= 24u && mode != 19u) || mode == 26u;
+           (mode >= 17u && mode <= 24u && mode != 19u) || mode == 26u || mode == 27u;
 }
 /* What a self-test step may carry besides a batch (Damage FIRMWARE.md §3): a batch's list without
- * mode 26 — a motion program in a step is refused (8, §5.5): a step presents nothing. A separate
+ * mode 26 — a motion program in a step is refused (8, §5.5): a step presents nothing — nor mode 27
+ * (C2, §6.3: refused 8 at the step's top level or in a batch the step carries). A separate
  * list since C1: the step check used the batch's, and 26 joined the batch's. Used by both of the
  * step's checks (image_dispatch below, damage_ext.c damage_self_test). */
 static int damage_step_mode_ok(unsigned mode) {
-    return damage_submode_ok(mode) && mode != 26u;
+    return damage_submode_ok(mode) && mode != 26u && mode != 27u;
 }
 static void present_shadow(uint8_t *state, uint32_t w, uint32_t h, cfw_rectlist *rl);
 static int image_dispatch(uint8_t *state, const uint8_t *src, uint32_t srclen, int present, cfw_rectlist *rl);
@@ -577,6 +578,11 @@ static int image_dispatch(uint8_t *state, const uint8_t *src, uint32_t srclen, i
     if (mode == 26) {
         /* Damage C1, motion programs (damage_motion.c; Damage FIRMWARE.md §5.5) */
         return damage_op_motion(state, src, srclen, present, rl);
+    }
+
+    if (mode == 27) {
+        /* Damage C2, lists and bindings (damage_input.c; Damage FIRMWARE.md §6.3): not gated, presents nothing */
+        return damage_op_bind(state, src, srclen, present, rl);
     }
 
     /* Custom shadow geometry is deliberately independent from the EvenHub carrier. */

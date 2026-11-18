@@ -223,3 +223,57 @@ uint32_t host_engine_wake_stale(void) {
 uint32_t host_features(void) {
     return DMG_FEATURES;
 }
+
+/* ---- C2: local input (Damage FIRMWARE.md §6) ------------------------------------------------------------ */
+
+/* out: the table live, the lens's S, field 35, field 38, field 39, field 37 and whether it is sent. */
+void host_bind_state(uint32_t *out) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (!ctx) return;
+    out[0] = ctx->bind_live; out[1] = ctx->bind_seq; out[2] = ctx->bind_matched; out[3] = ctx->bind_send_fails;
+    out[4] = damage_bind_ids(ctx); out[5] = ctx->bind_fire_us; out[6] = ctx->bind_fire_us_seen;
+}
+
+/* List n as `blist` prints it: items, count, cursor, pitch (as u16), mark, newest S, whether it has one.
+ * Returns the count of values (0 with no context or a list past 3). */
+uint32_t host_bind_list(uint32_t n, uint32_t *out) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (!ctx || n >= DMG_BIND_LISTS) return 0;
+    const damage_bind_list *L = &ctx->bind_list[n];
+    out[0] = L->items; out[1] = L->count; out[2] = L->cursor; out[3] = (uint16_t)L->pitch; out[4] = L->mark;
+    out[5] = L->newest; out[6] = L->has_newest;
+    return 7;
+}
+
+/* Entry n as `bentry` prints it: live, devType, eventId, list, step (as u8), slot, period, prog, then the four
+ * {kind, arg (as u16)}. Returns the count of values. */
+uint32_t host_bind_entry(uint32_t n, uint32_t *out) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (!ctx || n >= DMG_BIND_ENTRIES) return 0;
+    const damage_bind_entry *e = &ctx->bind_entry[n];
+    uint32_t k = 0;
+    out[k++] = e->live; out[k++] = e->devType; out[k++] = e->eventId; out[k++] = e->list; out[k++] = (uint8_t)e->step;
+    out[k++] = e->slot; out[k++] = e->period; out[k++] = e->prog4;
+    for (uint32_t i = 0; i < 4u; i++) { out[k++] = e->kind[i]; out[k++] = (uint16_t)e->arg[i]; }
+    return k;
+}
+
+/* The engine's busy word (0xFF with no context): the send and dispatch stubs read it at each call. */
+uint32_t host_engine_word(void) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    return ctx ? ctx->eng_busy : 0xFFu;
+}
+
+/* Slot n's C2 state as `loc` prints it: state, the local flag, d, T, tag. Returns the count of values. */
+uint32_t host_local(uint32_t n, uint32_t *out) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (!ctx || n >= DMG_ENG_SLOTS) return 0;
+    const damage_instance *in = &ctx->eng_inst[n];
+    out[0] = in->state; out[1] = in->local; out[2] = in->d; out[3] = in->T; out[4] = in->tag;
+    return 5;
+}
+
+/* The context's slot word holds a block (whatever peek says of it): did a get make one? */
+uint32_t host_ctx_present(void) {
+    return *(customCfwContext **)CFW_CTX_SLOT != 0;
+}
