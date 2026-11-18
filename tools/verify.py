@@ -64,7 +64,15 @@ patch list turns it into the custom image. This script proves, on this machine:
      in its declaration; (C1-R6) the raise's value and the saved register are read along
      every path, a branch or call from outside into a section FAILS (note 5c), the word's
      address is taken only as a compare-exchange's word, and a call made while an argument
-     register its callee reads holds the word's address FAILS (A6-1)
+     register its callee reads holds the word's address FAILS (A6-1); (C2 F0, the resolver's four
+     known limits) a table branch or other computed jump anywhere in the object FAILS (its targets
+     get no edge); a store over the word's own offset through a register the walk cannot read
+     FAILS, a store-multiple is placed like any store, and a store-release or vector store off sp
+     FAILS; a stack slot is written by a store through a copy of sp (read exactly when one `str`
+     covers it), by a move of sp, and, once the function takes the address of an object at or
+     below the slot, by a call or a store through any register that may hold that address; a
+     load through a copy of sp reads its slot; a register written besides the first operand
+     (umull's RdHi and the other two-result forms, an ldm or stm writeback, an svc) is written
 
     python3 tools/verify.py                       # stock image at ./g2_2.2.6.10.bin
     python3 tools/verify.py --selftest            # steps 7 and 8's readers on synthetic code
@@ -747,6 +755,8 @@ def stack_check(b, r):
         cs, ind = set(), []
         for i in range(len(fl.insns)):
             ck = call_kind(fl.insns, i, f)
+            if ck is None and i in fl.jumps:            # C2 F0, limit 1: a table branch's targets are not read
+                untargeted.append(f"{f}: {fl.insns[i][1]} {fl.insns[i][2]} (a computed jump: its targets are not read)")
             if ck is None: continue
             if ck[0] == "direct": cs.add(ck[1])        # a call, or a branch into another function (a tail call)
             elif ck[0] == "none": untargeted.append(f"{f}: {ck[1]}")
@@ -888,6 +898,10 @@ WIDTH = {None: 4, "b": 1, "sb": 1, "h": 2, "sh": 2, "d": 8}
 ACCESS = re.compile(r"^(ldr|str)(ex)?(b|h|d|sb|sh)?$")
 NO_DEST = re.compile(r"^(str\w*|stm\w*|push|vst\w*|cmp|cmn|tst|teq|it[te]*|dmb|dsb|isb|nop|cbz|cbnz|msr|clrex|pld|bkpt|"
                      r"udf|svc|b|bx|wfi|wfe|sev|cpsie|cpsid)$")
+# C2 F0, limit 4: the instructions that write two registers, the first two operands — the long multiplies, v8.1-M's
+# long shifts and a vmov to two core registers
+TWO_DEST = re.compile(r"^([us](mull|mlal|maal|mlal(bb|bt|tb|tt)|mlaldx?|mlsldx?)|asrl|lsll|lsrl|sqrshrl|sqshll|srshrl|"
+                      r"uqrshll|uqshll|urshrl|vmov(\.\w+)?)$")
 
 class Flow:
     """One function of the build as llvm-objdump lists it, with each instruction's predecessors: the fallthrough
@@ -900,6 +914,11 @@ class Flow:
         self.pred, self.cond, self.core = [[] for _ in range(n)], [False] * n, []
         self.at = {a: i for i, (a, _, _) in enumerate(insns)}
         self.memo, self.target, self.open = {}, [None] * n, set()
+        # C2 F0: `jumps`, the table branches and other computed writes of pc, whose targets get no edge (limit 1:
+        # masked_check FAILS them); `sp_low`, the lowest offset from sp the function puts in another register — where
+        # the lowest object whose address it takes may start (limit 3: a slot at or above it may be written through
+        # that address; None when it takes none, -inf when an offset is not read)
+        self.jumps, self.sp_low = [], None
         left = 0
         for i, (a, mn, ops) in enumerate(insns):
             b = re.sub(r"\.(w|n)$", "", mn)
@@ -908,11 +927,20 @@ class Flow:
             if m: left = 1 + len(m.group(1))
             core = re.sub(COND + r"$", "", b) if self.cond[i] else b
             self.core.append(core)
+            o = [x.strip() for x in ops.split(",")]
+            if len(o) > 1 and o[0] != "sp" and "sp" in o[1:]:
+                k = 0 if core in ("mov", "movs") else (-1 if core.startswith("sub") else 1) * int(o[2][1:], 0) \
+                    if len(o) == 3 and o[1] == "sp" and o[2].startswith("#") else float("-inf")
+                self.sp_low = k if self.sp_low is None else min(self.sp_low, k)
+            if re.fullmatch(r"tb[bh]", core) or (o[0] == "pc" and not re.match(r"(cmp|cmn|tst|teq)", core) and
+                                                  not re.fullmatch(r"pc,\[sp\],#(0x[0-9a-f]+|\d+)", ops.replace(" ", ""))) or \
+                    (core.startswith("ldm") and o[0].rstrip("!") != "sp" and re.search(r"\bpc\b", ops)):
+                self.jumps.append(i)
             t = branch_target(mn, ops)
             if t and not IS_CALL.match(b) and t[1] == name and t[0] in self.at:
                 self.target[i] = self.at[t[0]]
                 self.pred[self.at[t[0]]].append(i)
-            ends = not self.cond[i] and (b in ("b", "bx", "udf", "bkpt") or
+            ends = not self.cond[i] and (b in ("b", "bx", "udf", "bkpt") or self.jumps[-1:] == [i] or
                                          (b.startswith(("pop", "ldm")) and re.search(r"\bpc\b", ops) is not None) or
                                          (b.startswith("ldr") and ops.startswith("pc")))
             if not ends and i + 1 < n: self.pred[i + 1].append(i)
@@ -927,22 +955,49 @@ class Flow:
         o = [x.strip() for x in ops.split(",")]
         where = f"0x{a:x} {mn} {ops}"
         mem = MEM.search(ops)
-        if isinstance(loc, tuple):                            # a stack slot: written by a store to [sp, #k]
-            if not (c.startswith("str") and mem and SP_SLOT.match("[" + mem.group(1) + "]") and not mem.group(2)
-                    and mem.group(3) is None):
-                return None
-            k = int(SP_SLOT.match("[" + mem.group(1) + "]").group(1) or "0", 0)
-            if c == "str" and k == loc[1]: return ("copy", o[0], 0)
-            if c == "strd" and k == loc[1]: return ("copy", o[0], 0)
-            if c == "strd" and k + 4 == loc[1]: return ("copy", o[1], 0)
-            w = {"strb": 1, "strh": 2, "strd": 8}.get(c, 4)
-            if k < loc[1] + 4 and loc[1] < k + w: return ("unknown", f"{where}: a part of the slot")
+        if isinstance(loc, tuple):
+            # a stack slot, sp + loc[1]: written by a store to [sp, #k]. C2 F0, limit 3: every other way to reach it
+            # writes it "unknown" — sp moves (a return, a load or pop of pc, writes nothing on the path that goes on);
+            # a store at a register offset from sp; a store through a register holding sp plus an offset that covers
+            # the slot (read exactly when it is one `str` on every path; a register offset covers the slots from its
+            # base up); and, when the slot lies at or above `sp_low` (inside an object whose address the function
+            # takes, as far as the code tells), a call, or a store through any other register that may hold that
+            # address
+            k = loc[1]
+            if c.startswith(("pop", "ldm", "ldr")) and re.search(r"\bpc\b", ops.split("[")[0]): return None
+            if c in ("push", "pop", "vpush", "vpop") or (o[0] in ("sp", "sp!") and not re.match(r"(cmp|cmn|tst|teq)", c)) or \
+                    re.search(r"\[sp[^\]]*\](!|\s*,)", ops):
+                return ("unknown", f"{where}: sp moves")
+            taken = self.sp_low is not None and k + 4 > self.sp_low
+            if IS_CALL.match(c): return ("unknown", f"{where}: a call, and the slot may lie in an object whose address "
+                                                    "the function takes") if taken else None
+            s = store_at(self, i)
+            if s is None: return None
+            b0, imm, w = s
+            if b0 == "sp":
+                if imm is None: return ("unknown", f"{where}: a store at a register offset from sp")
+                if c in ("str", "strd") and imm == k: return ("copy", o[0], 0)
+                if c == "strd" and imm + 4 == k: return ("copy", o[1], 0)
+                return ("unknown", f"{where}: a part of the slot") if imm < k + 4 and k < imm + w else None
+            if self.sp_low is None: return None
+            vals = self.values(i, b0, imm or 0)
+            if c == "str" and imm is not None and vals == {("stack", k)}: return ("copy", o[0], 0)
+            if any(v[0] == "stack" and (taken if v[1] is None else k + 4 > v[1] if imm is None else v[1] < k + 4 and k < v[1] + w)
+                   or v[0] not in ("stack", "const", "other") and taken for v in vals):
+                return ("unknown", f"{where}: a store through a copy of sp, or through a register that may hold one")
             return None
         if IS_CALL.match(c):
             if loc not in CALL_CLOBBERED: return None
             return ("root",) if loc == "r0" else ("unknown", f"{where}: the call writes {loc}")
         if "<reloc" in ops:                                    # C1-R6 A6-2 (b): a fixup's part, not a constant
             return ("other", f"{where}: a relocation") if o[0] == loc and not NO_DEST.match(c) else None
+        # C2 F0, limit 4's class: a register written besides the first operand — an ldm or stm's base moved by its
+        # writeback, the second of TWO_DEST's results (umull's RdHi), what an svc's handler leaves — which `values`
+        # read straight past
+        if c.startswith(("ldm", "stm")) and o[0] == loc + "!":
+            return ("copy", loc, (-4 if c.endswith("db") else 4) * reglist(ops)[0])
+        if TWO_DEST.match(c) and loc in o[:2]: return ("unknown", f"{where}: one of its two results")
+        if c == "svc" and loc in CALL_CLOBBERED: return ("unknown", f"{where}: a supervisor call writes {loc}")
         if c.startswith(("pop", "ldm")):
             # C1-R6 note 5a: a pop or ldm that loads pc returns; it is a predecessor only as a conditional one (an IT
             # block's), and on the path that goes on it did not run: it writes nothing there
@@ -962,14 +1017,20 @@ class Flow:
             if loc not in dests: return None
             if acc.group(2): return ("root",)                 # ldrex: a value loaded
             if base[0] == "pc": return ("other", "a literal")
-            if base[0] == "sp" and not wb and acc.group(3) in (None, "d") and len(base) <= 2:
-                k = int(base[1].lstrip("#"), 0) if len(base) == 2 else 0
-                return ("copy", ("slot", k + (4 if acc.group(3) == "d" and loc == o[1] else 0)), 0)
+            imm = 0 if len(base) == 1 else int(base[1][1:], 0) if base[1].startswith("#") else None
+            if base[0] == "sp" and not wb and acc.group(3) in (None, "d") and imm is not None:
+                return ("copy", ("slot", imm + (4 if acc.group(3) == "d" and loc == o[1] else 0)), 0)
             if base[0] == "sp": return ("unknown", f"{where}: from the stack")
+            if self.sp_low is not None:                        # C2 F0, limit 3's reader: a load through a copy of sp
+                vals = self.values(i, base[0], imm or 0)
+                if acc.group(3) is None and imm is not None and len(vals) == 1 and next(iter(vals))[0] == "stack" \
+                        and next(iter(vals))[1] is not None:
+                    return ("copy", ("slot", next(iter(vals))[1]), 0)
+                if any(v[0] == "stack" for v in vals): return ("unknown", f"{where}: a load through a copy of sp")
             return ("root",)
         if not o or o[0] != loc or NO_DEST.match(c): return None
         if c in ("mov", "movs") and len(o) == 2:
-            if o[1] == "sp": return ("other", "the stack")
+            if o[1] == "sp": return ("stack", 0)                # C2 F0, limit 3: sp plus an offset, followed
             if re.fullmatch(r"r\d+|lr", o[1]): return ("copy", o[1], 0)
         if c in ("mov", "movs", "movw") and len(o) == 2 and o[1].startswith("#"): return ("const", int(o[1].lstrip("#"), 0) & 0xFFFFFFFF)
         if c in ("mvn", "mvns") and len(o) == 2 and o[1].startswith("#"): return ("const", ~int(o[1].lstrip("#"), 0) & 0xFFFFFFFF)
@@ -980,10 +1041,12 @@ class Flow:
         if c in ("add", "adds", "addw", "sub", "subs", "subw"):
             sign = -1 if c.startswith("sub") else 1
             if len(o) == 3 and o[2].startswith("#"):
-                if o[1] in ("sp", "pc"): return ("other", "the stack" if o[1] == "sp" else "pc-relative")
+                if o[1] == "sp": return ("stack", sign * int(o[2].lstrip("#"), 0))
+                if o[1] == "pc": return ("other", "pc-relative")
                 return ("copy", o[1], sign * int(o[2].lstrip("#"), 0))
             if len(o) == 2 and o[1].startswith("#"): return ("copy", loc, sign * int(o[1].lstrip("#"), 0))
-            if "sp" in o[1:] or "pc" in o[1:]: return ("other", "the stack" if "sp" in o[1:] else "pc-relative")
+            if "sp" in o[1:]: return ("stack", None)          # sp plus a register: an offset not read
+            if "pc" in o[1:]: return ("other", "pc-relative")
             return ("index", where)
         if c in ("mla", "mls"): return ("index", where)
         return ("unknown", where)
@@ -991,9 +1054,9 @@ class Flow:
     def values(self, i, loc, delta=0):
         """What `loc` holds, plus delta, just before instruction i, along every path back: a set of ("off", d) — a
         base pointer plus d —, ("const", k), ("saved", j) — BASEPRI as the mrs at j read it —, ("other", why),
-        ("index", why), ("unknown", why)."""
+        ("index", why), ("stack", k) — sp plus k, None when not read (C2 F0) —, ("unknown", why)."""
         key0 = (i, loc)
-        if key0 in self.open: return {("unknown", "a movt inside a loop")}
+        if key0 in self.open: return {("unknown", "a value its own walk needs (a movt, or a copy of sp, in a loop)")}
         if key0 not in self.memo:
             self.open.add(key0)
             out, seen, work, steps = set(), {}, [(i, loc, 0)], 0
@@ -1007,6 +1070,8 @@ class Flow:
                 if steps > self.LIMIT: out.add(("unknown", "the walk was cut")); break
                 if j == 0:                                    # the function's entry: an argument
                     out.add(("unknown", "a stack slot read before any store") if isinstance(l, tuple) else ("off", d))
+                elif not self.pred[j] and self.jumps:         # C2 F0, limit 1: maybe a computed jump's target
+                    out.add(("unknown", f"0x{self.insns[j][0]:x} has no predecessor read, and the function has a computed jump"))
                 for p in self.pred[j]:
                     e = self.effect(p, l)
                     if e is None or self.cond[p]: work.append((p, l, d))   # not written, or only when its condition holds
@@ -1014,6 +1079,7 @@ class Flow:
                     if e[0] == "copy": work.append((p, e[1], d + e[2]))
                     elif e[0] == "root": out.add(("off", d))
                     elif e[0] == "const": out.add(("const", (e[1] + d) & 0xFFFFFFFF))
+                    elif e[0] == "stack": out.add(("stack", None if e[1] is None else e[1] + d))
                     elif e[0] == "movt":
                         out |= {("const", ((v[1] & 0xFFFF | e[1] << 16) + d) & 0xFFFFFFFF) if v[0] == "const"
                                 else ("other", "a constant") for v in self.values(p, l)}
@@ -1021,7 +1087,7 @@ class Flow:
             self.memo[key0] = frozenset(out)
             self.open.discard(key0)
         return {(("off", v[1] + delta) if v[0] == "off" else ("const", (v[1] + delta) & 0xFFFFFFFF) if v[0] == "const"
-                 else v) for v in self.memo[key0]}
+                 else ("stack", v[1] + delta) if v[0] == "stack" and v[1] is not None else v) for v in self.memo[key0]}
 
     def origins(self, i, loc):
         """The instructions whose write `loc` holds just before i, along every path back through moves and stack
@@ -1074,6 +1140,7 @@ def arg_live(flows, f, reg, onpath=()):
         if j in seen: continue
         seen.add(j)
         c, ops, ck = fl.core[j], fl.insns[j][2], call_kind(fl.insns, j, f)
+        if j in fl.jumps: return True                     # C2 F0, limit 1: where it goes is not read
         if ck is not None and (ck[0] != "direct" or arg_live(flows, ck[1], reg, onpath + (f,))): return True
         writes = ck is not None or fl.effect(j, reg) is not None
         if ck is None and k < 2 and (c == "bx" or c in ("pop", "ldm") and re.search(r"\bpc\b", ops)): return True
@@ -1083,25 +1150,39 @@ def arg_live(flows, f, reg, onpath=()):
         if not (writes and not fl.cond[j]): work += succ[j]
     return False
 
-def word_access(fl, i, off, size):
-    """("load" | "store", exclusive, "word" | "unresolved") when instruction i of Flow fl reads or writes bytes that
-    overlap [off, off + size) of a struct its base register points at ("word"), or when it is an access of the word's
-    own width at offset 0 through a register the walk cannot read on some path ("unresolved": it may be the word;
-    C1-R5 A-S2); else None. A register offset ([rN, rM]) is an element of an array, not a field (the step checks the
-    word's offset fits an immediate)."""
-    _, mn, ops = fl.insns[i]
-    m = ACCESS.match(fl.core[i])
-    mem = MEM.search(ops)
-    if not m or not mem: return None
+def store_at(fl, i):
+    """(base register, offset — None for a register offset —, bytes) of instruction i of Flow fl when it is a store
+    (str, strb, strh, strd, strex*, and since C2 F0 a store-multiple: 4 B per register up from its base, or down for
+    stmdb), else None."""
+    c, ops = fl.core[i], fl.insns[i][2]
+    if c.startswith("stm"):
+        n = reglist(ops)[0]
+        return ops.split(",")[0].strip().rstrip("!"), (-4 * n if c.endswith("db") else 0), 4 * n
+    m, mem = ACCESS.match(c), MEM.search(ops)
+    if not m or m.group(1) != "str" or not mem: return None
     parts = [x.strip() for x in mem.group(1).split(",")]
-    if parts[0] in ("sp", "pc"): return None
-    if len(parts) == 1: imm = 0
-    elif parts[1].startswith("#"): imm = int(parts[1][1:], 0)
+    return parts[0], 0 if len(parts) == 1 else int(parts[1][1:], 0) if parts[1].startswith("#") else None, WIDTH[m.group(3)]
+
+def word_access(fl, i, off, size):
+    """("load" | "store", exclusive, "word" | "unresolved", base register) when instruction i of Flow fl reads or
+    writes bytes that overlap [off, off + size) of a struct its base register points at ("word"), or when it is an
+    access through a register the walk cannot read on some path (it may be the word: "unresolved") of the word's own
+    width at offset 0 (a pointer to the word; C1-R5 A-S2) or over the word's own offset (a pointer to the context; C2
+    F0, limit 2); else None. A register offset ([rN, rM]) is an element of an array, not a field (the step checks the
+    word's offset fits an immediate). A store-multiple is read too (C2 F0, limit 2's class)."""
+    m, mem = ACCESS.match(fl.core[i]), MEM.search(fl.insns[i][2])
+    s = store_at(fl, i)
+    if s is not None: (base, imm, w), kind, ex = s, "store", bool(m and m.group(2))
+    elif m and mem:
+        parts = [x.strip() for x in mem.group(1).split(",")]
+        base, imm, w, kind, ex = parts[0], 0 if len(parts) == 1 else int(parts[1][1:], 0) if parts[1].startswith("#") \
+            else None, WIDTH[m.group(3)], "load", bool(m.group(2))
     else: return None
-    kind, ex, w = ("load" if m.group(1) == "ldr" else "store"), bool(m.group(2)), WIDTH[m.group(3)]
-    vals = fl.values(i, parts[0], imm)
-    if any(v[0] == "off" and v[1] < off + size and off < v[1] + w for v in vals): return (kind, ex, "word")
-    if w == size and imm == 0 and any(v[0] == "unknown" for v in vals): return (kind, ex, "unresolved")
+    if base in ("sp", "pc") or imm is None: return None
+    vals = fl.values(i, base, imm)
+    if any(v[0] == "off" and v[1] < off + size and off < v[1] + w for v in vals): return (kind, ex, "word", base)
+    if any(v[0] == "unknown" for v in vals) and (w == size and imm == 0 or imm < off + size and off < imm + w):
+        return (kind, ex, "unresolved", base)
     return None
 
 def exclusive_shape(fl, i, off, size, want, base=0):
@@ -1235,6 +1316,18 @@ def masked_check(b, r):
                         "the section's test or write is not on the word: a read hoisted out of the section, or a store "
                         "to another byte, decides nothing about the word")
     r.check(f"the build has its masked section ({found} function(s) hold `msr basepri`)", found >= 1)
+    # C2 F0, limit 1: the walk follows a function's branches; a table branch's or another computed jump's targets get
+    # no edge, so what runs there is read on no path — refused rather than read (the build has -fno-jump-tables)
+    jumps = [f"{f} 0x{base + fl.insns[j][0]:08x} {fl.insns[j][1]} {fl.insns[j][2]}" for f, fl in flows.items() for j in fl.jumps]
+    r.check(f"every jump in the object has its targets read: no table branch (tbb, tbh) and no other computed write "
+            f"of pc ({len(jumps)} found; C2 F0)", not jumps,
+            "; ".join(jumps) + " — the code it reaches has no predecessor in step 8's walk, so its stores and values are not read")
+    # C2 F0, limit 2's class: a store step 8 does not decode is not skipped: store-release (stl*) and vector stores
+    # (vst*) off sp FAIL until they are read (the build targets thumbv7em with no FPU: none today)
+    odd = [f"{f} 0x{base + a:08x} {mn} {ops}" for f, fl in flows.items() for (a, mn, ops), c in zip(fl.insns, fl.core)
+           if re.match(r"(stl|vst)", c) and not re.search(r"\[sp\b|^sp!?,", ops)]
+    r.check(f"every store in the object is of a form step 8 reads (str*, strd, strex*, stm*; {len(odd)} stl* or vst* "
+            f"off sp; C2 F0)", not odd, "; ".join(odd) + " — a store step 8 does not place")
     busy_source_check(r)
     if busy is None:
         r.check(f"the stores to the busy word ({BUSY_FIELD}) listed", False, "its offset was not found (the probe compile)")
@@ -1273,13 +1366,13 @@ def masked_check(b, r):
                 live = [q for q in held if ck[0] != "direct" or arg_live(flows, ck[1], q)]
                 if live: passed.append(f"{f} 0x{base + a:08x} {mn} {ops}: {', '.join(live)} = the word's address")
                 elif held: dead.append(f"{f} 0x{base + a:08x} -> {ck[1]}: {', '.join(held)}")
-            if not fl.core[i].startswith("str"): continue
+            if store_at(fl, i) is None: continue
             x = word_access(fl, i, *busy)
             if not x: continue
             where = f"{f} 0x{base + a:08x} {mn} {ops}"
             if x[2] == "unresolved":
                 print(f"      {base + a:08x}  {mn:10s} {ops:24s} {f}  (NOT RESOLVED: "
-                      + "; ".join(sorted(v[1] for v in fl.values(i, MEM.search(ops).group(1).split(',')[0].strip()) if v[0] == "unknown"))[:160] + ")")
+                      + "; ".join(sorted(v[1] for v in fl.values(i, x[3]) if v[0] == "unknown"))[:160] + ")")
                 unresolved.append(where); continue
             inside = any(i0 < i < i1 for i0, i1 in sections.get(f, ()))
             n += 1
@@ -1292,8 +1385,9 @@ def masked_check(b, r):
     r.check(f"every store to the busy word outside the masked section is an exclusive store, a claim's or a let-down's "
             f"compare-exchange ({n} stores listed above, {len(outside_plain)} plain outside)", n > 0 and not outside_plain,
             "; ".join(outside_plain) or "no store to the word found at all")
-    r.check(f"every store of the word's width ({busy[1]} B) at offset 0 is placed: the register it goes through is "
-            f"read on every path ({len(unresolved)} not resolved)", not unresolved,
+    r.check(f"every store of the word's width ({busy[1]} B) at offset 0, and every store over the word's own offset "
+            f"(0x{busy[0]:x}; C2 F0), is placed: the register it goes through is read on every path ({len(unresolved)} "
+            f"not resolved)", not unresolved,
             "; ".join(unresolved) + " — may be the word: resolve it, or review it by name")
     r.check(f"every exclusive store to the busy word ({nx}) is a compare-exchange's: an ldrex of the word, its value "
             f"tested against IDLE ({idle}, the store writes ACTIVE) or ACTIVE ({active}, the store writes IDLE), the "
@@ -1391,9 +1485,71 @@ def busy_source_check(r):
             + "; ".join(seen) + ")", bool(seen) and not bad, "; ".join(bad) + " — the word is touched only by the claim, "
             "the let-down and the decision (§5.11 row 3)")
 
+# C2 F0: hand-laid objects for step 8 as a whole (masked_check on llvm-objdump's text). STEP8_BASE passes: a claim's
+# compare-exchange and a decision's masked section. Each plant is one more function: (name, rows, the start of the
+# check it must FAIL, or None for a look-alike that must pass). C1's step 8 passes every one of them (the watch:
+# Damage private/c2-design/C2-F0-built.md).
+STEP8_BASE = [("damage_engine_claim", [
+    (0x0, "addw", "r2, r0, #0xd88"), (0x4, "movs", "r1, #0x1"), (0x6, "ldrexb", "r3, [r2]"), (0xa, "cmp", "r3, #0x0"),
+    (0xc, "bne", "0x18 <damage_engine_claim+0x18>"), (0xe, "strexb", "r12, r1, [r2]"), (0x12, "cmp.w", "r12, #0x0"),
+    (0x16, "bne", "0x6 <damage_engine_claim+0x6>"), (0x18, "bx", "lr")]), ("damage_engine_decide", [
+    (0x1a, "mrs", "r2, basepri"), (0x1e, "mov.w", "r1, #0x30"), (0x22, "msr", "basepri, r1"),
+    (0x26, "ldrb.w", "r1, [r0, #0xd88]"), (0x2a, "cmp", "r1, #0x0"), (0x2c, "movs", "r1, #0x0"),
+    (0x2e, "strb.w", "r1, [r0, #0xd88]"), (0x32, "msr", "basepri, r2"), (0x36, "bx", "lr")])]
+_EVERY_JUMP, _PLACED, _PLAIN = "every jump in the object", "every store of the word's width", "every store to the busy word outside"
+STEP8_PLANTS = [
+    # limit 1: a table branch; the case that stores through the word's address has no predecessor in the walk
+    ("plant_l1_tbb", [(0x40, "addw", "r3, r0, #0xd88"), (0x44, "tbb", "[pc, r1]"), (0x48, "01", "02 .short 0x0201"),
+                (0x4a, "bx", "lr"), (0x4c, "movs", "r2, #0x0"), (0x4e, "strb", "r2, [r3]"), (0x50, "bx", "lr")], _EVERY_JUMP),
+    ("plant_l1_chain", [(0x40, "str", "lr, [sp, #-4]!"), (0x44, "cmp", "r1, #0x1"), (0x46, "bne", "0x4e <plant_l1_chain+0xe>"),
+                  (0x48, "movs", "r2, #0x0"), (0x4a, "strb", "r2, [r0, #0x5]"), (0x4c, "nop", ""),
+                  (0x4e, "ldr", "pc, [sp], #4")], None),
+    # limit 2: the word's own offset through a base the walk cannot read (r1 after a call); its class, a store-multiple
+    ("plant_l2_unread", [(0x40, "push", "{r7, lr}"), (0x42, "bl", "0x0 <damage_engine_claim>"), (0x46, "movs", "r2, #0x1"),
+                   (0x48, "strb.w", "r2, [r1, #0xd88]"), (0x4c, "pop", "{r7, pc}")], _PLACED),
+    ("plant_l2_stm", [(0x40, "addw", "r1, r0, #0xd84"), (0x44, "movs", "r2, #0x0"), (0x46, "movs", "r3, #0x0"),
+                (0x48, "stm.w", "r1, {r2, r3}"), (0x4c, "bx", "lr")], _PLAIN),
+    ("plant_l2_vst", [(0x40, "addw", "r1, r0, #0xd80"), (0x44, "vstrb.8", "q0, [r1]"), (0x48, "bx", "lr")],
+     "every store in the object is of a form"),
+    ("plant_l2_beside", [(0x40, "push", "{r7, lr}"), (0x42, "bl", "0x0 <damage_engine_claim>"), (0x46, "movs", "r2, #0x1"),
+                   (0x48, "str.w", "r2, [r1, #0xd84]"), (0x4c, "addw", "r3, r0, #0xd8c"), (0x50, "stm.w", "r3, {r1, r2}"),
+                   (0x54, "pop", "{r7, pc}")], None),
+    # limit 3: the word's address spilled through a copy of sp over a slot that held the context, then reloaded
+    ("plant_l3_copy", [(0x40, "push", "{r4, lr}"), (0x42, "sub", "sp, #0x10"), (0x44, "str", "r0, [sp, #0x8]"),
+                 (0x46, "addw", "r1, r0, #0xd88"), (0x4a, "add", "r3, sp, #0x8"), (0x4c, "str", "r1, [r3]"),
+                 (0x4e, "ldr", "r2, [sp, #0x8]"), (0x50, "movs", "r1, #0x1"), (0x52, "strb", "r1, [r2]"),
+                 (0x54, "add", "sp, #0x10"), (0x56, "pop", "{r4, pc}")], _PLAIN),
+    ("plant_l3_other_slot", [(0x40, "push", "{r4, lr}"), (0x42, "sub", "sp, #0x10"), (0x44, "str", "r0, [sp, #0x8]"),
+                       (0x46, "addw", "r1, r0, #0xd88"), (0x4a, "add", "r3, sp, #0xc"), (0x4c, "str", "r1, [r3]"),
+                       (0x4e, "ldr", "r2, [sp, #0x8]"), (0x50, "movs", "r1, #0x1"), (0x52, "strb", "r1, [r2]"),
+                       (0x54, "add", "sp, #0x10"), (0x56, "pop", "{r4, pc}")], None),
+    # limit 4: a long multiply's RdHi used as a base; its class, an ldm or stm's writeback
+    ("plant_l4_umull", [(0x40, "add.w", "r3, r0, #0x10"), (0x44, "umull", "r1, r3, r1, r2"), (0x48, "movs", "r2, #0x1"),
+                  (0x4a, "strb", "r2, [r3]"), (0x4c, "bx", "lr")], _PLACED),
+    ("plant_l4_stm_wb", [(0x40, "addw", "r1, r0, #0xd80"), (0x44, "movs", "r2, #0x0"), (0x46, "movs", "r3, #0x0"),
+                   (0x48, "stm", "r1!, {r2, r3}"), (0x4a, "movs", "r2, #0x1"), (0x4c, "strb", "r2, [r1]"),
+                   (0x4e, "bx", "lr")], _PLAIN),
+    ("plant_l4_quotient", [(0x40, "umull", "r1, r3, r1, r2"), (0x44, "lsrs", "r3, r3, #0x6"), (0x46, "strb", "r3, [r0, #0x5]"),
+                     (0x48, "bx", "lr")], None)]
+
+def step8_text(fns):
+    """llvm-objdump -dr's text for [(function, rows)] (C2 F0's hand-laid objects)."""
+    return "\n".join(f"{rows[0][0]:08x} <{name}>:\n" + "".join(f"{a:8x}: \t{mn}\t{ops}\n" for a, mn, ops in rows)
+                     for name, rows in fns)
+
+def step8_fails(module, plant_rows=None, name="plant"):
+    """The checks `module`'s step 8 FAILS on STEP8_BASE plus one plant (its printing kept out of the way)."""
+    import io, contextlib
+    r = module.Report()
+    with contextlib.redirect_stdout(io.StringIO()):
+        module.masked_check({"dis": step8_text(STEP8_BASE + ([(name, plant_rows)] if plant_rows else [])), "base": 0,
+                             "busy": (0xd88, 1)}, r)
+    return r.fails
+
 def selftest():
     """The kept tests of steps 7 and 8's readers on synthetic code (C1-R6: note 5a's probe from focused read A, and one
-    case each for A6-1's source rule, A6-2 (a) and (b) and note 5e). `python3 tools/verify.py --selftest`."""
+    case each for A6-1's source rule, A6-2 (a) and (b) and note 5e; C2 F0: step 8 whole on each plant of STEP8_PLANTS,
+    and the stack's other routes). `python3 tools/verify.py --selftest`."""
     def F(rows): return Flow("syn", [(a, mn, ops) for a, mn, ops in rows])
     ok = []
     def t(name, got, want): ok.append(got == want); print(f"  {'PASS' if got == want else 'FAIL'}  {name}" + ("" if got == want else f": got {got!r}, want {want!r}"))
@@ -1431,6 +1587,28 @@ def selftest():
                     ("n = offsetof(T, eng_busy);", True), ("ctx->eng_busy = 1u;", False), ("if (ctx->eng_busy == 0u)", False),
                     ("a[i].eng_busy = 0;", False), ("v = c && ctx->eng_busy;", False)):
         t(f"A6-1: {s!r} takes the address: {want}", busy_address_taken(s, s.index("eng_busy")), want)
+    # C2 F0: step 8 whole on each plant: the base passes; a plant FAILS its check; a look-alike passes
+    me = sys.modules[__name__]
+    t("C2 F0: step 8 passes the hand-laid base", step8_fails(me), [])
+    for name, rows, want in STEP8_PLANTS:
+        got = step8_fails(me, rows, name)
+        t(f"C2 F0: {name}: step 8 " + (f"FAILS `{want}…`" if want else "passes"),
+          any(f.startswith(want) for f in got) if want else got, True if want else [])
+    # C2 F0, limit 3: the stack's other routes, read on the slot's walk (C1 read the context, offset 0, in each)
+    pre = [(0x0, "push", "{r4, lr}"), (0x2, "sub", "sp, #0x10"), (0x4, "str", "r0, [sp, #0x8]")]
+    fl = F(pre + [(0x6, "add", "r0, sp, #0x8"), (0x8, "bl", "0x40 <g>"), (0xc, "ldr", "r2, [sp, #0x8]"), (0xe, "bx", "lr")])
+    t("limit 3: a call that has the slot's address writes it", {v[0] for v in fl.values(6, "r2")}, {"unknown"})
+    fl = F(pre + [(0x6, "push", "{r5}"), (0x8, "ldr", "r2, [sp, #0x8]"), (0xa, "bx", "lr")])
+    t("limit 3: sp moved, the slot is another word", {v[0] for v in fl.values(5, "r2")}, {"unknown"})
+    fl = F(pre + [(0x6, "add", "r3, sp, #0x4"), (0x8, "strb", "r1, [r3, r2]"), (0xa, "ldr", "r2, [sp, #0x8]"), (0xc, "bx", "lr")])
+    t("limit 3: a register offset from a copy of sp covers the slots above it", {v[0] for v in fl.values(6, "r2")}, {"unknown"})
+    fl = F(pre + [(0x6, "addw", "r1, r0, #0xd88"), (0x8, "str", "r1, [sp, #0x8]"), (0xa, "add", "r3, sp, #0x8"),
+                  (0xc, "ldr", "r2, [r3]"), (0xe, "bx", "lr")])
+    t("limit 3: a load through a copy of sp reads the slot", fl.values(7, "r2"), {("off", 0xd88)})
+    # C2 F0, limit 4's class: the second core register of a vmov, what an svc leaves in r0
+    fl = F([(0x0, "mov", "r1, r0"), (0x2, "vmov", "r2, r1, d0"), (0x6, "svc", "#0x0"), (0x8, "bx", "lr")])
+    t("limit 4: a vmov to two core registers writes the second", {v[0] for v in fl.values(2, "r1")}, {"unknown"})
+    t("limit 4: an svc writes r0", {v[0] for v in fl.values(3, "r0")}, {"unknown"})
     print(f"selftest: {sum(ok)} of {len(ok)} pass")
     return 0 if all(ok) else 1
 
