@@ -133,6 +133,16 @@
  * hold the record's worst case (cfw_context.h DMG_TELEMETRY_BODY_MAX, checked below at compile
  * time); a package that still does not fit is not sent and sets field 11 bit 5, sticky until mode 7
  * sub 0 clears the diagnostics.
+ *
+ * ---- C2 (Damage FIRMWARE.md §6): local input -------------------------------------------------------
+ * DamageCaps features bit 10: the input hook, mode 27, mode 26's subs 3-5, notify 115 and 114's outcome 3,
+ * telemetry 35-39, reasons 17 and 18, flag bit 4 BIND (damage_input.c, damage_motion.c). BIND (needs ENGINE
+ * and DRAW2, checked at every fire and mode 27 under the engine's word, so a FLAGS_SET of BIND alone is taken)
+ * clears at every release point with the other flags. Telemetry: 35 matched events since boot, 36 the lens's
+ * S (0 after a release point), 37 the last fire that drew (hook entry to its step 1 drawn, µs; omitted until
+ * one this boot), 38 reports whose send returned non-zero, 39 the event ids with a live entry (0 while the
+ * table is not live). damage_send_package returns the stock sender's result: the input hook counts the
+ * report's (field 38).
  */
 
 #define DMG_CAPS_FIELD        110u
@@ -148,17 +158,19 @@
 #define DMG_FEATURE_LINK      (1u << 6)      /* the three link edits (patch_compress.py): LE 2M, 7.5 ms, no slow set */
 #define DMG_FEATURE_ENGINE    (1u << 7)      /* C1: mode 26, notify 114, telemetry 30-34 (FIRMWARE.md §5.8) */
 #define DMG_FEATURE_RIDERS    (1u << 8)      /* C1: op 5 to 256 KiB, fields 27-29, mode 25, the survival check (§5.9) */
+#define DMG_FEATURE_BIND      (1u << 10)     /* C2: local input (FIRMWARE.md §6.8); bit 9, the link item, is not in */
 #define DMG_FEATURES (DMG_FEATURE_TELEMETRY | DMG_FEATURE_FLAGS | DMG_FEATURE_PRESENTED | \
                       DMG_FEATURE_CACHEKEEP | DMG_FEATURE_SELFTEST | DMG_FEATURE_DRAW2 | DMG_FEATURE_LINK | \
-                      DMG_FEATURE_ENGINE | DMG_FEATURE_RIDERS)
+                      DMG_FEATURE_ENGINE | DMG_FEATURE_RIDERS | DMG_FEATURE_BIND)
 #define DMG_FLAG_PRESENTED    (1u << 0)
 #define DMG_FLAG_CACHE_KEEP   (1u << 1)
 #define DMG_FLAG_DRAW2        (1u << 2)      /* the v2 drawing ops answer */
 #define DMG_FLAG_ENGINE       (1u << 3)      /* C1: mode 26 answers (needs DRAW2 too, §5.8) */
+#define DMG_FLAG_BIND         (1u << 4)      /* C2: bound fires and mode 27 answer (needs ENGINE and DRAW2, §6.8) */
 #define DMG_FLAG_ZWRITE       (1u << 5)      /* C1: mode 25 answers (§5.9) */
 #define DMG_FLAG_PROBE        (1u << 15)
 #define DMG_FLAGS_IMPLEMENTED (DMG_FLAG_PRESENTED | DMG_FLAG_CACHE_KEEP | DMG_FLAG_DRAW2 | DMG_FLAG_ENGINE | \
-                               DMG_FLAG_ZWRITE | DMG_FLAG_PROBE)
+                               DMG_FLAG_BIND | DMG_FLAG_ZWRITE | DMG_FLAG_PROBE)
 #define DMG_OP_TELEMETRY      1u
 #define DMG_OP_FLAGS_SET      2u
 #define DMG_OP_FLAGS_CLEAR    3u
@@ -353,10 +365,13 @@ static unsigned damage_put_varint_field(unsigned char *p, unsigned field, unsign
 }
 
 /* G2SettingPackage{ 1: commandId 3, 2: magic 0, <field>: body } through the stock
- * response sender, from RIGHT only (the sender's own lens rule, above). */
-static void damage_send_package(unsigned char *buf, unsigned capacity, unsigned field,
-                                const unsigned char *body, unsigned n) {
-    if (FW_SIDE_ID() != 1u) return;
+ * response sender, from RIGHT only (the sender's own lens rule, above). Returns the sender's
+ * result (C2: FUN_00475B14 returns its put's, 0 sent, -1 when the 500-tick put failed, 8 on its own
+ * early refusal — Damage FIRMWARE.md §6.1); 0 on LEFT, which sends nothing; -1 for a package that
+ * did not fit. Only the input hook's report reads it (field 38). */
+static int damage_send_package(unsigned char *buf, unsigned capacity, unsigned field,
+                               const unsigned char *body, unsigned n) {
+    if (FW_SIDE_ID() != 1u) return 0;
     unsigned m = 0;
     buf[m++] = 0x08; buf[m++] = 0x03;
     buf[m++] = 0x10; buf[m++] = 0x00;
@@ -364,9 +379,9 @@ static void damage_send_package(unsigned char *buf, unsigned capacity, unsigned 
     if (m == 4u) {                               /* did not fit: nothing half-built is sent, and the */
         customCfwContext *ctx = peekCustomCfwContext();   /* next reply says so (field 11 bit 5, C1) */
         if (ctx) ctx->dmg_reply_dropped = 1;
-        return;
+        return -1;
     }
-    ((send_fn)FW_SEND)(1, 9, buf, m);
+    return ((send_fn)FW_SEND)(1, 9, buf, m);
 }
 
 /* Both buffers hold the record's worst case (C1-decisions A.19; cfw_context.h). */
@@ -488,6 +503,13 @@ static void damage_send_telemetry(customCfwContext *ctx, unsigned request_id, in
     n += damage_put_varint_field(body + n, 32, ctx->eng_frames);
     n += damage_put_varint_field(body + n, 33, ctx->eng_folds);
     if (ctx->eng_step_us_seen) n += damage_put_varint_field(body + n, 34, ctx->eng_last_step_us);
+    /* C2, local input (FIRMWARE.md §6.8): 35, 36, 38 and 39 always; 37 once a fire drew this boot. Counters and
+     * the table read without the word: a torn read of 39 costs one wrong `tapsLive` on the phone (§6.8). */
+    n += damage_put_varint_field(body + n, 35, ctx->bind_matched);
+    n += damage_put_varint_field(body + n, 36, ctx->bind_seq);
+    if (ctx->bind_fire_us_seen) n += damage_put_varint_field(body + n, 37, ctx->bind_fire_us);
+    n += damage_put_varint_field(body + n, 38, ctx->bind_send_fails);
+    n += damage_put_varint_field(body + n, 39, damage_bind_ids(ctx));
     damage_send_package(ctx->dmg_reply_buf, sizeof(ctx->dmg_reply_buf), DMG_TELEMETRY_FIELD, body, n);
 }
 

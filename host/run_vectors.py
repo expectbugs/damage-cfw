@@ -73,6 +73,13 @@ def build():
         if r.stderr.strip():
             print(r.stderr.strip(), file=sys.stderr)
 
+def feature_sets(vec):
+    """The DamageCaps feature sets a vector answers alike on (Damage FIRMWARE.md §9): its "features" key, a number or
+    (C2, the build spec's 9.2 as ruled) a list of numbers; None for a vector without the key."""
+    if "features" not in vec: return None
+    f = vec["features"]
+    return [int(x) for x in f] if isinstance(f, list) else [int(f)]
+
 def build_features():
     """The DamageCaps feature bits the built harness reports (the `features` command)."""
     r = subprocess.run([str(BIN)], input="features\n", capture_output=True, text=True)
@@ -223,10 +230,11 @@ def main(argv):
     for f in files:
         bad_before = bad
         vec = json.loads(f.read_text())
-        if "features" in vec and int(vec["features"]) != feats:
+        sets = feature_sets(vec)
+        if sets is not None and feats not in sets:
             # a vector written for other feature bits is neither filled nor compared here: not a pass
             not_run.append(vec["name"])
-            print(f"  NOT RUN  {vec['name']}: written for features {int(vec['features'])}, this build reports {feats}")
+            print(f"  NOT RUN  {vec['name']}: written for features {sets}, this build reports {feats}")
             continue
         res = {lens: run_lens(vec, lens) for lens in ("L", "R")}
         for lens, r in res.items():

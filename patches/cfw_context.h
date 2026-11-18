@@ -76,6 +76,8 @@ typedef struct {
                                  * glasses cannot happen — damage_motion.c) */
 #define DMG_REF_FLAG      15u   /* the op's own flag not armed: ENGINE for 26, ZWRITE for 25 (FIRMWARE.md §5.8) */
 #define DMG_REF_NO_INSTANCE 16u /* no such instance (mode 26 RETARGET; FIRMWARE.md §5.8) */
+#define DMG_REF_TAP_LOCAL 17u   /* C2: a tap fire whose close set holds a local instance, nothing closed (§6.8) */
+#define DMG_REF_LOST      18u   /* C2: a fire on a list whose cursor is lost (§6.3, §6.8) */
 
 /* ---- C1: the engine's state (Damage FIRMWARE.md §5; damage_motion.c) ---------------------------
  * Four instance slots, each a program of up to eight tracks. The ui_task writes a slot while it
@@ -117,7 +119,10 @@ typedef struct {
     uint8_t  period;              /* P in OS ticks, 16..128 */
     volatile uint8_t d;           /* the last step the hook drew (0 = none since t0); written under the word */
     uint8_t  T;                   /* steps, 1..255 after substitution */
-    uint8_t  spare[3];
+    uint8_t  local;               /* C2: opened by a bound fire (FIRMWARE.md §6.4): never written into the shadow, holds
+                                   * at step T; cleared by a COMMIT's adoption, or a new instance in the slot. Meaningful
+                                   * only while the state is not EMPTY */
+    uint8_t  spare[2];
     uint16_t prog4;               /* the program record (off4) */
     uint16_t tag;
     uint16_t cap4;                /* the PLAY's capture offset (off4) */
@@ -129,6 +134,7 @@ typedef struct {
     uint32_t end_crc;             /* RIGHT's CRC-32 of its shadow over the areas after the END write (§5.6) */
     uint16_t drawn, folded;       /* steps drawn and folded since t0 (notify fields 6, 7) */
     uint32_t step_us_max;         /* the largest step-drawing µs (notify field 9) */
+    uint32_t entry_dwt;           /* C2: a local instance's input-hook entry stamp (DWT), for telemetry field 37 */
     damage_track track[DMG_ENG_TRACKS];
 } damage_instance;
 
@@ -151,12 +157,49 @@ typedef struct {
 } damage_motion_note;
 
 /* The telemetry record's worst case (C1-decisions A.19): every field this build can send — 1..12,
- * 14..34 — at its largest varint (5 bytes) with its tag (1 byte below field 16, 2 bytes from 16 on).
- * A field added to damage_send_telemetry is added here; damage_ext.c checks both buffers against it. */
+ * 14..39 (C2: 35..39, FIRMWARE.md §6.8) — at its largest varint (5 bytes) with its tag (1 byte below
+ * field 16, 2 bytes from 16 on). A field added to damage_send_telemetry is added here; damage_ext.c
+ * checks both buffers against it. */
 #define DMG_TELEMETRY_TAG1_FIELDS 14u    /* 1..12, 14, 15 */
-#define DMG_TELEMETRY_TAG2_FIELDS 19u    /* 16..34 */
+#define DMG_TELEMETRY_TAG2_FIELDS 24u    /* 16..39 */
 #define DMG_TELEMETRY_BODY_MAX (DMG_TELEMETRY_TAG1_FIELDS * (1u + 5u) + DMG_TELEMETRY_TAG2_FIELDS * (2u + 5u))
 #define DMG_PACKAGE_OVERHEAD   8u        /* 08 03 10 00, the field's tag (2 B for 110..127), its length (2 B to 16,383) */
+
+/* ---- C2: local input and bindings (Damage FIRMWARE.md §6; damage_input.c) ------------------------
+ * Per lens, in the context: 8 binding entries and 4 lists, written by image mode 27 on the ui_task while
+ * it holds the engine's busy word, and read by the input hook's fire under the same word. */
+#define DMG_BIND_ENTRIES 8u
+#define DMG_BIND_LISTS   4u
+#define DMG_BIND_LOST    0xFFFFu          /* a list's cursor that is lost (§6.3 LIST) */
+#define DMG_BIND_NONE    0xFFFFu          /* LIST's "no item table"; a tap entry's prog: report-only */
+
+typedef struct {
+    uint8_t  live;        /* 1: the entry is present (its presence is its own mark, never `prog`: §6.3) */
+    uint8_t  devType;     /* 0xFF any (a scroll entry) · 4 the ring (a tap entry) */
+    uint8_t  eventId;     /* 4 or 5 a scroll entry · 0 a tap entry */
+    uint8_t  list;        /* 0..3 */
+    int8_t   step;        /* the cursor's move: a scroll entry's is not 0, a tap entry's is 0 */
+    uint8_t  slot;        /* 0..3, one per list */
+    uint8_t  period;      /* 16..128 */
+    uint8_t  spare;
+    uint16_t prog4;       /* the program record (off4); 0xFFFF on a tap entry: report-only, no program */
+    uint8_t  kind[4];     /* per parameter: 0 arg · 1 the item table's entry at c' + arg · 2 c' × pitch + arg */
+    int16_t  arg[4];
+} damage_bind_entry;
+
+typedef struct {
+    uint16_t items;       /* off4 of a table of `count` u16 off4 entries, or 0xFFFF none */
+    uint16_t count;       /* 1..1024; 0 = not live (the empty table) */
+    uint16_t cursor;      /* 0..count-1, or 0xFFFF lost */
+    int16_t  pitch;
+    uint16_t newest;      /* the S of the list's newest fire, while has_newest */
+    uint8_t  mark;        /* the last LIST's mark (report field 17) */
+    uint8_t  has_newest;  /* 0: no fire since the table was last emptied */
+} damage_bind_list;
+
+/* The notify-115 body's worst case (C1-decisions A.19's form): fields 1..15 with 1-byte tags, 16 and 17
+ * with 2-byte tags, each value at its largest varint (5 bytes). */
+#define DMG_APPLIED_BODY_MAX (15u * (1u + 5u) + 2u * (2u + 5u))
 
 typedef struct {
     uint32_t magic;      /* CFW_CTX_MAGIC when valid */
@@ -357,6 +400,24 @@ typedef struct {
      * refuses a context whose record is ahead of the tick (written by a boot that has since restarted). */
     volatile uint32_t dmg_alive_tick;
     volatile uint8_t dmg_reply_dropped;     /* telemetry field 11 bit 5: a package did not fit and was not sent */
+    /* --- C2: local input and bindings (Damage FIRMWARE.md §6; damage_input.c). Appended at the tail as every
+     * phase did; all of C2's fields are here so its later pieces add no layout change. --- */
+    volatile uint8_t bind_live;             /* 0 when the context is made and after every release point (one store
+                                             * in damage_engine_decide); the first mode 27 accepted while it is 0
+                                             * empties every entry and list, then sets it (§6.3) */
+    uint8_t  bind_fire_us_seen;             /* field 37 is sent once a fire drew this boot */
+    uint8_t  eng_commit_mask;               /* bit n (0..3): eng_commit[n] holds a COMMIT's outcome-3 body */
+    uint8_t  bind_spare;
+    volatile uint16_t bind_seq;             /* S: one atomic add per matched event; 0 after every release point */
+    uint16_t bind_spare2;
+    uint32_t bind_matched;                  /* field 35: matched events since boot (every S taken) */
+    uint32_t bind_send_fails;               /* field 38: reports whose send returned non-zero since boot */
+    uint32_t bind_fire_us;                  /* field 37: the last fire that drew, hook entry to its step 1 drawn */
+    damage_bind_entry bind_entry[DMG_BIND_ENTRIES];
+    damage_bind_list  bind_list[DMG_BIND_LISTS];
+    damage_motion_note eng_commit[DMG_ENG_SLOTS];   /* the ui_task's outcome-3 captures (§6.5), sent after its let-down */
+    uint8_t  bind_send_buf[(DMG_APPLIED_BODY_MAX + DMG_PACKAGE_OVERHEAD + 3u) & ~3u];   /* the ui_task's field-115 send
+                                             * buffer: the worst case fits (checked in damage_input.c) */
 } customCfwContext;
 
 /* The busy handshake between a task that is USING a buffer and a task that wants it FREED.
@@ -369,9 +430,10 @@ typedef struct {
 #define CFW_CTX_SLOT  0x202a6270U    /* first word of the CFW-reserved TLSF tail */
 #define CFW_ALLOC_DIAG_SLOT 0x202a6274U /* second word: magic | sticky failure bit */
 #define CFW_ALLOC_DIAG_MAGIC 0xA110CA7EU
-#define CFW_CTX_MAGIC 0xC0FFEE6DU    /* bumped for the context layout change (Damage Phase 2 fields;
+#define CFW_CTX_MAGIC 0xC0FFEE6EU    /* bumped for the context layout change (Damage Phase 2 fields;
                                       * again 2026-09-16: the two busy flags became one state word;
-                                      * again for C1: the engine, the larger reply, the survival record) */
+                                      * again for C1: the engine, the larger reply, the survival record;
+                                      * again for C2: the binding table, S, the local instance) */
 
 #define FW_MS_TICK  (*(volatile uint32_t *)0x20074a34U)  /* firmware OS tick (SysTick chain): 1.024 per
                                                           * wall-clock ms, measured (Damage CLAIMS.md) */
@@ -411,3 +473,6 @@ static void damage_motion_send_ui(customCfwContext *ctx);    /* the ui_task's no
 #define DMG_PRESENT_LAST  2u     /* it drew an instance's last step: the next present goes whole (C1-decisions A.12) */
 static uint32_t damage_engine_present(customCfwContext *ctx, uint32_t path);
 static void damage_engine_send_owed(customCfwContext *ctx, uint32_t owed);
+/* damage_input.c, C2 (Damage FIRMWARE.md §6): image mode 27, routed from image_dispatch; telemetry field 39 */
+static int  damage_op_bind(uint8_t *state, const uint8_t *src, uint32_t srclen, int present, void *rl);
+static uint32_t damage_bind_ids(const customCfwContext *ctx);

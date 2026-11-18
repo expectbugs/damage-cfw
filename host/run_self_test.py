@@ -124,9 +124,10 @@ def main(argv):
         if vec["name"] in SKIP:
             skips["by name"].append(vec["name"])
             print(f"  skip  {vec['name']} (by name: the lapse inside it refuses the step itself)"); continue
-        if "features" in vec and int(vec["features"]) != feats:
+        sets = run_vectors.feature_sets(vec)
+        if sets is not None and feats not in sets:
             skips["features"].append(vec["name"])
-            print(f"  skip  {vec['name']} (written for features {int(vec['features'])}, this build reports {feats})"); continue
+            print(f"  skip  {vec['name']} (written for features {sets}, this build reports {feats})"); continue
         why = no_form(vec)
         if why:
             skips["engine (C1)"].append(vec["name"])

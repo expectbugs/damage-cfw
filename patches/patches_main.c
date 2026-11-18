@@ -33,5 +33,6 @@
 #include "damage_ext.c"
 #include "damage_draw.c"
 #include "damage_motion.c"
+#include "damage_input.c"
 #include "gesture_fwd.c"
 #include "debug.c"
