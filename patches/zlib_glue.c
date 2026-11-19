@@ -91,6 +91,9 @@
  *                              write with 4-byte-unit offsets · 20 clip (in a batch) · 21 fill ·
  *                              22 LUT over a rect · 23 save-under · 24 present hint (in a batch).
  *                              Off until the phone arms flag bit 2 (DRAW2) for the session.
+ *   25..27      -> C1's deflated cache write (damage_draw.c), C1's motion control (damage_motion.c),
+ *                              C2's lists and bindings (damage_input.c).
+ *   28          -> C2's scaled draw (damage_draw.c; Damage FIRMWARE.md §6.6): mode 17 drawn H rows tall.
  *   anything else / too short  -> load_bmp_fast (rejects cleanly if not a BMP).
  *
  * Every refusal on this lane (v1 modes included) records its mode byte and a reason in the
@@ -297,12 +300,13 @@ static void mic_cleanup_session(void);   /* mic_control.c (same TU): mic hw + le
 static int inflate_rle(uint8_t *strm, uint8_t *base, uint32_t stride, uint32_t rowbytes, uint32_t rows);
 
 /* What a mode-8 batch's sub-message may carry (Damage FIRMWARE.md §4; mode 26, C1: §5.5 allows it
- * alone or in a batch; mode 27, C2: §6.3 likewise). Checked where the message is accepted AND again
- * on the byte that dispatches. Mode 25 (the deflated cache write) is the top level's only, as 19 is (§5.9). */
+ * alone or in a batch; mode 27, C2: §6.3 likewise; mode 28, C2: §6.6, a self-test step's too). Checked where
+ * the message is accepted AND again on the byte that dispatches. Mode 25 (the deflated cache write) is the top
+ * level's only, as 19 is (§5.9). */
 static int damage_submode_ok(unsigned mode) {
     return mode == 3u || mode == 6u || mode == 9u ||
            mode == 13u || mode == 14u || mode == 15u ||
-           (mode >= 17u && mode <= 24u && mode != 19u) || mode == 26u || mode == 27u;
+           (mode >= 17u && mode <= 24u && mode != 19u) || mode == 26u || mode == 27u || mode == 28u;
 }
 /* What a self-test step may carry besides a batch (Damage FIRMWARE.md §3): a batch's list without
  * mode 26 — a motion program in a step is refused (8, §5.5): a step presents nothing — nor mode 27
@@ -325,7 +329,8 @@ static int is_shadow_message(const uint8_t *src, uint32_t srclen) {
     return mode == 3 || mode == 6 || mode == 8 || mode == 9 || mode == 11 ||
            mode == 13 || mode == 14 || mode == 15 ||
            mode == 17 || mode == 18 || mode == 21 || mode == 22 || mode == 23 ||   /* Damage v2 (damage_draw.c) */
-           mode == 26;                                    /* Damage C1, motion (damage_motion.c): takes the gate, §5.5 */
+           mode == 26 ||                                  /* Damage C1, motion (damage_motion.c): takes the gate, §5.5 */
+           mode == 28;                                    /* Damage C2, the scaled draw: gated as 17 (§6.6) */
 }
 
 /* The image worker: static, called from image_deferred (the deferred consumer, which
@@ -568,10 +573,11 @@ static int image_dispatch(uint8_t *state, const uint8_t *src, uint32_t srclen, i
         return damage_self_test(src, srclen);
     }
 
-    if (mode >= 17 && mode <= 25) {
+    if ((mode >= 17 && mode <= 25) || mode == 28) {
         /* The Damage drawing contract v2 (damage_draw.c): shadow ops that present at the top
          * level and mutate only inside a batch, a cache write, and two batch-context ops; and
-         * C1's deflated cache write, mode 25 (top level only, not gated, as 19). */
+         * C1's deflated cache write, mode 25 (top level only, not gated, as 19); and C2's scaled
+         * draw, mode 28 (gated, as 17). */
         return damage_dispatch_v2(state, src, srclen, present, rl);
     }
 
@@ -1052,7 +1058,7 @@ void display_copy_hook(void) {
         /* Damage C1 (damage_motion.c, FIRMWARE.md §5.3): every drawing instance's due step over the copied
          * shadow, under the overlay; the FW_FLUSH below covers it */
         eng = damage_engine_present(ctx, DMG_PATH_DIRECT);
-        if (!hide) cfw_draw_flags(fb, PANEL_W, PANEL_H);
+        if (!hide) cfw_draw_flags(ctx, fb, PANEL_W, PANEL_H);
     }
 
     /* Damage mode 24: the job's hint is latched for the refresh that follows this copy — a

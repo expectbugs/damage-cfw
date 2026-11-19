@@ -137,12 +137,16 @@ static void append_free_kib(char *out, uint32_t free_bytes, uint32_t maxlen) {
  * `f13/20/27=A/B/Ck` values are free KiB (rounded down) in the TLSF arenas beginning at
  * 0x2013be70, 0x20208e70, and 0x20279670 respectively. Suppressed when diag_hide is set
  * (mode 7). Drawn into the physical packed-4bpp framebuffer. */
-static void cfw_draw_flags(uint8_t *disp, uint32_t w, uint32_t h) {
+static void cfw_draw_flags(customCfwContext *ctx, uint8_t *disp, uint32_t w, uint32_t h) {
     /* The switch is read ONCE per copy, by the caller (zlib_glue.c display_copy_hook): the one
      * value decides the draw, the hint and the mark. A second read here could disagree with it
      * and cost a full refresh for an overlay that was not drawn (2026-09-15, the third review
-     * — the second review's "read once" was not literally true). */
-    customCfwContext *ctx = getCustomCfwContext();
+     * — the second review's "read once" was not literally true).
+     * Damage C2 F2: the context is the caller's (both callers, the copy hook and the engine's preserve
+     * path, hold it), no longer a get here: a get can make a context — an allocation, through the stock
+     * heap's lock — and this runs on the display task inside the copy hook. It also left the engine's
+     * preserve path handing the stock allocator whatever its let-down left in r3 (the busy word's address;
+     * tools/verify.py step 8, A6-1). */
     if (ctx == 0) return;
 
     char line[96]; line[0] = 0;

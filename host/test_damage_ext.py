@@ -188,7 +188,7 @@ def motion_checks(check, kf):
              P(track([seg(DRAW, **dict(sd, kind=1))], 2, bad_area)), P(track([seg(REVEAL, 4, kind=1, src=4)], 2, bad_area)),
              P(track([seg(DRAW, **sd, opt=0x01)], 2, bad_area)), P(track([seg(FILL, 4, kind=5, opt=0x10)], 2, bad_area)),
              P(track([seg(REVEAL, 4, kind=0, src=4, opt=0x10)], 2, bad_area)),
-             P(track([seg(DRAW, **sd, anchor=1)], 2, bad_area)), P(track([seg(DRAW, **sd, z0=1)], 2, bad_area)),
+             P(track([seg(DRAW, **sd, anchor=3)], 2, bad_area)), P(track([seg(DRAW, **sd, z0=1)], 2, bad_area)),
              P(track([seg(DRAW, **sd, z1=1)], 2, bad_area)), P(track([seg(DRAW, **sd, pref0=pref(14))], 2, bad_area)),
              P(track([seg(DRAW, **dict(sd, src=0x3F00))], 2, bad_area)), P(track([seg(DRAW, **dict(sd, src=0x200))], 2, bad_area)),
              P(track([seg(DRAW, **sd, ease=2, table=0x100)], 2, bad_area)) + "\n" + m19(0x100, table(1024, 2048, 4096)),
@@ -200,7 +200,7 @@ def motion_checks(check, kf):
         got += refusals(arm + f.split("\n"), [play(0)])
     check(f"the record walk (5) before the areas (2): {len(fives)} malformed programs — version, track count 0 and 9, a"
           " trailing byte, 0 segments, backdrop 16, perLens 2, a track's reserved byte, verb 4, ease 3, DRAW kind 1, REVEAL"
-          " kind 1, an opt bit DRAW, FILL or REVEAL does not use, anchor, both reserved bytes, a pref field 14, a record past"
+          " kind 1, an opt bit DRAW, FILL or REVEAL does not use, anchor 3 (outside a bit-10 build's 0..2, C2 §6.6), both reserved bytes, a pref field 14, a record past"
           " the cache, a record that is not one, a table whose n is not the steps, whose E[n] is not 4096, whose reserved byte"
           " is set, past the cache", got, refused(5, len(fives)))
     check("a program past the cache, and a PLAY with no cache at all (5)",
@@ -1475,6 +1475,25 @@ def bind_release_checks(check, kf):
           ([int(v) for v in [l for l in lines if l.startswith("doorword")][0].split()[1:]], rcs(lines)[-1],
            [int(v) for v in [l for l in lines if l.startswith("eng ")][0].split()[1:2]], binds(lines)[0][:2], bentries(lines)[0][0]),
           ([1, 1], 0, [0], [0, 0], 1))
+    print("-- C2 F2: while `bind_live` is 0 the table is empty for every reader (§6.3; C2-decisions I.1)")
+    rearm = ["settings " + FC_RELEASE.hex(), "settings " + FC_ACQUIRE.hex(),
+             "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE | FLAG_BIND).hex()]
+    staged = arm + [M(bset(0, ANY, 4, 0, 1, 0)), M(blst(0, count=8, shift=5, mark=7)), "blist 0"]
+    ans = [commit_msg(0, 1, 0, 1), discard_msg(0xFF, 1, 0, 1), settle_msg(0xFF, 1, 0, 1, 0), discard_msg(0xFF, 1, 0xFF, 1),
+           settle_msg(0xFF, 1, 0xFF, 1, 0)]
+    cmds = staged + rearm
+    for m in ans: cmds += [M(m), "dmg", "blist 0"]
+    lines = run(cmds)
+    d = [dmg([l]) for l in lines if l.startswith("dmg ")]
+    check("after a release point a COMMIT, DISCARD or SETTLE naming list 0 (count 8 and cursor 5 still in the bytes) reads"
+          " count 0: refused 12, no cursor written; naming no list (0xFF) they are taken",
+          (rcs(lines)[-5:], [x["refReason"] for x in d], [x[1:3] for x in blists(lines)]),
+          ([-1, -1, -1, 0, 0], [12, 12, 12, 12, 12], [[8, 5]] * 6))
+    lines = run(staged + rearm + [m19(4, REC), m19(16, P1), M(bset(1, ANY, 5, 0, -1, 1)), "dmg", "bind", "bentry 1"])
+    check("a re-staging after a release point that binds list 0 to another slot (entry 1, slot 1; the old entry 0 bound it to"
+          " slot 0) is taken, the program written again (the release point took the cache): the one-slot-per-list check"
+          " reads no entry while the table is not live",
+          (rcs(lines)[-1], binds(lines)[0][0], bentries(lines)[0][:1]), (0, 1, [1]))
 
 
     lines = run(arm + [M(bset(0, ANY, UP, 0, 1, 0)), M(blst(0, count=8)), "tick 2000", "input 4 4 0", "bind", "tick 200000",
@@ -1498,6 +1517,175 @@ def bind_release_checks(check, kf):
           " only at a fire and at mode 27); a release point clears it", sends(lines),
           [tel(0, 1000, 0, 3, 0, 1), tel(0, 1000, FLAG_BIND, 0, 90000, 1), tel(4, 1000, 0, 0, 0, 1)])
 
+
+# ---- C2 F2: the vertical-scale draw (FIRMWARE.md §6.6) — written from the contract text --------------------------------
+def rle1(pix):
+    """v1 tokens for a pixel list, runs crossing rows (count 1..15 in the high nibble, else a count byte)."""
+    out, i = bytearray(), 0
+    while i < len(pix):
+        j = i
+        while j < len(pix) and pix[j] == pix[i] and j - i < 255: j += 1
+        out += bytes([((j - i) << 4) | pix[i]]) if j - i < 16 else bytes([pix[i], j - i])
+        i = j
+    return bytes(out)
+VW, VH = 6, 5                                       # a 6x5 record whose runs cross rows (rows 2-3: one run of 8 sevens)
+VPIX = [1, 1, 2, 2, 3, 3, 4, 4, 4, 0, 0, 5, 7, 7, 7, 7, 7, 7, 7, 7, 9, 9, 0, 0, 10, 11, 12, 13, 14, 15]
+VREC = struct.pack("<HH", VW, VH) + rle1(VPIX)
+def scale_row(r, h, H): return (2 * r + 1) * h // (2 * H)          # §6.6's row map
+def vlut(options):
+    top = options & 15
+    return [((15 - i if options & 0x20 else i) * top) // 15 for i in range(16)]
+def vpaint(region, grid, x0, y0, H, options, clip=(0, 0, 640, 480), w=VW, h=VH, pix=VPIX):
+    """The record (w x h, `pix`) drawn H rows tall at (x0, y0) into `grid` (rows of hex digits over `region` = l, t, w, h):
+    output row r takes source row (2r + 1)·h / (2H), columns as they are, the LUT of `options`, transparency on the source
+    level, clipped to `clip` (l, t, r, b exclusive) and the panel."""
+    L, (gl, gt, gw, gh), (cl, ct, cr, cb) = vlut(options), region, clip
+    for r in range(H):
+        sy, py = scale_row(r, h, H), y0 + r
+        for x in range(w):
+            v, px = pix[sy * w + x], x0 + x
+            if (options & 0x10 and v == 0) or not (max(cl, 0) <= px < min(cr, 640) and max(ct, 0) <= py < min(cb, 480)): continue
+            if gl <= px < gl + gw and gt <= py < gt + gh: grid[py - gt][px - gl] = "%x" % L[v]
+    return grid
+def vgrid(s, region): return [list(s[r * region[2]:(r + 1) * region[2]]) for r in range(region[3])]
+def vflat(grid): return "".join("".join(r) for r in grid)
+def m28(off4, x, y, options, H, xR=None):
+    if xR is None: return bytes([28]) + struct.pack("<HhhBH", off4, x, y, options, H)
+    return bytes([0x9C]) + struct.pack("<HhhhBH", off4, x, xR, y, options, H)
+def anchor_off(a, h, H): return (h - H) >> 1 if a == 1 else h - H if a == 2 else 0
+
+def vscale_checks(check, kf):
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    arm = lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE | FLAG_BIND).hex(), "msg " + kf, m19(4, VREC)]
+    def pxs(lines, word="px"): return [l.split()[1] for l in lines if l.startswith(word + " ")]
+    def region_of(x0, y0, H):
+        l, t = max(0, x0 - 2), max(0, y0 - 2)
+        return (l, t, min(640, x0 + VW + 2) - l, min(480, y0 + H + 2) - t)
+    def drawn(msg, x0, y0, H, options, lens="R", clip=(0, 0, 640, 480), pre=()):
+        reg = region_of(x0, y0, H)
+        q = "px %d %d %d %d" % reg
+        lines = run([("lens " + lens) if c == "lens R" else c for c in arm] + list(pre) + [q, msg, q, "dmg"])
+        before, after = pxs(lines)
+        return (rcs(lines)[-1], dmg(lines)["refReason"], after), (0, 0, vflat(vpaint(reg, vgrid(before, reg), x0, y0, H, options, clip)))
+
+    print("-- C2 F2: mode 28, the record drawn H rows tall (§6.6: row r takes source row (2r + 1)·h / (2H))")
+    for H in (1, 2, 3, 5, 7, 12):
+        got, want = drawn(M(m28(4, 20, 30, 0x0F, H)), 20, 30, H, 0x0F)
+        check(f"H {H} of a 6x5 record whose runs cross rows: each output row is its mapped source row", got, want)
+    got, want = drawn(M(m28(4, -2, -3, 0x0F, 9)), -2, -3, 9, 0x0F)
+    check("clipped to the panel at its top-left (x -2, y -3, H 9)", got, want)
+    got, want = drawn(M(m28(4, 300, 474, 0x0F, 12)), 300, 474, 12, 0x0F)
+    check("clipped at the panel's bottom (y 474, H 12)", got, want)
+    got, want = drawn(M(m28(4, 50, 60, 0x1F, 7)), 50, 60, 7, 0x1F)
+    check("transparency (option bit 4) on the source level: level 0 leaves the shadow", got, want)
+    got, want = drawn(M(m28(4, 50, 60, 0x2A, 4)), 50, 60, 4, 0x2A)
+    check("options as mode 17: inverse (bit 5) and level 10", got, want)
+    for lens, x0 in (("L", 100), ("R", 110)):
+        got, want = drawn(M(m28(4, 100, 70, 0x0F, 8, xR=110)), x0, 70, 8, 0x0F, lens=lens)
+        check(f"0x9C per lens: lens {lens} draws at its own x ({x0})", got, want)
+    clip = bytes([20]) + rect(22, 31, 3, 4)
+    got, want = drawn("msg " + batch_hex(clip, m28(4, 20, 30, 0x0F, 12)), 20, 30, 12, 0x0F, clip=(22, 31, 25, 35))
+    check("in a batch, under the batch's clip (mode 20)", got, want)
+    lines = run(arm + ["px 0 0 6 480", M(m28(4, 0, 0, 0x0F, 2048)), "dmg", "px 0 0 6 480"])
+    check("H 2048 is taken and drawn to the panel's end", (rcs(lines)[-1], pxs(lines)[1]),
+          (0, vflat(vpaint((0, 0, 6, 480), vgrid(pxs(lines)[0], (0, 0, 6, 480)), 0, 0, 2048, 0x0F))))
+
+    def refs(setup, msgs):
+        cmds = list(setup)
+        for m in msgs: cmds += [m, "dmg"]
+        lines = run(cmds)
+        d = [dmg([l]) for l in lines if l.startswith("dmg ")]
+        return [(r, x["refMode"], x["refReason"]) for r, x in zip(rcs(lines)[-len(msgs):], d)]
+    print("-- C2 F2: mode 28's order (§6.6: no shadow 4 -> length 1 -> the lease 3 -> DRAW2 9 -> H 12 -> the record 5)")
+    short = m28(4, 0, 0, 0x0F, 0)[:-1]
+    check("H 0 and H 2049 are refused 12; a record past the cache 5; H 1 and 2048 taken (the record stays the last refusal's)",
+          refs(arm, [M(m28(4, 0, 0, 0x0F, 0)), M(m28(4, 0, 0, 0x0F, 2049)), M(m28(0x4000, 0, 0, 0x0F, 30)),
+                     M(m28(4, 0, 0, 0x0F, 1)), M(m28(4, 0, 0, 0x0F, 2048))]),
+          [(-1, 28, 12), (-1, 28, 12), (-1, 28, 5), (0, 28, 5), (0, 28, 5)])
+    check("each check before the next: no shadow and short (4), short and no lease (1), no lease and no DRAW2 (3), no DRAW2"
+          " and H 0 (9), H 0 and a record past the cache (12); a per-lens message of 11 B (1)",
+          refs(["lens R", "tick 1000", "shadow 0"], [M(short)]) + refs(["lens R", "tick 1000"], [M(short)]) +
+          refs(["lens R", "tick 1000"], [M(m28(4, 0, 0, 0x0F, 0))]) +
+          refs(lease + ["msg " + kf, m19(4, VREC)], [M(m28(4, 0, 0, 0x0F, 0))]) +
+          refs(arm, [M(m28(0x4000, 0, 0, 0x0F, 0)), M(m28(4, 0, 0, 0x0F, 3, xR=5)[:-1])]),
+          [(-1, 28, 4), (-1, 28, 1), (-1, 28, 3), (-1, 28, 9), (-1, 28, 12), (-1, 156, 1)])
+
+    print("-- C2 F2: DRAW's h0, h1, anchor in the engine (§6.6: H eased h0 -> h1; anchor 0 top, 1 centre, 2 bottom)")
+    AREA = (300, 100, 40, 40)
+    def pd(h0, h1, a, steps=4, **kw): return prog(track([seg(DRAW, steps, src=4, xL=305, y=110, lvl0=15, lvl1=15, h0=h0, h1=h1, anchor=a, **kw)], 2, AREA))
+    def area_model(H, a, y=110, x=305):
+        g = [["2"] * AREA[2] for _ in range(AREA[3])]
+        if H == 0: H, off = VH, 0
+        else: off = anchor_off(a, VH, H)
+        clip = (AREA[0], AREA[1], AREA[0] + AREA[2], AREA[1] + AREA[3])
+        return vflat(vpaint(AREA, g, x, y + off, H, 0x0F, clip))
+    q = "%d %d %d %d" % AREA
+    for h0, h1, a in ((2, 3, 0), (2, 3, 1), (2, 3, 2), (2, 12, 1), (2, 12, 2), (0, 0, 1)):
+        lines = run(arm + [m19(16, pd(h0, h1, a)), "tick 2000", play(0, prog4=16), "px " + q, "ppx " + q])
+        H1 = 0 if h1 == 0 else h0 + (((h1 - h0) * (4096 * 1 // 4) + 2048) >> 12)
+        check(f"h0 {h0}, h1 {h1}, anchor {a}: END in the shadow H {h1 or 'as stored'} at its anchor; step 1 on the panel H "
+              f"{H1 or 'as stored'}", (rcs(lines)[-1], pxs(lines)[0], pxs(lines, "ppx")[0]),
+              (0, area_model(h1, a), area_model(H1, a)))
+    CAP = (400, 100, 8, 6)
+    fills = batch_hex(*[bytes([21]) + rect(CAP[0], CAP[1] + r, CAP[2], 1) + bytes([r + 3]) for r in range(CAP[3])])
+    ps = prog(track([seg(DRAW, 2, kind=2, xL=CAP[0], y=CAP[1], lvl0=15, lvl1=15, h0=3, h1=3, anchor=1)], 2, CAP))
+    lines = run(arm + ["msg " + fills, m19(16, ps), "tick 2000", play(0, prog4=16, cap4=200), "px %d %d %d %d" % CAP])
+    g = [["2"] * CAP[2] for _ in range(CAP[3])]
+    cap = [r + 3 for r in range(CAP[3]) for _ in range(CAP[2])]
+    vpaint(CAP, g, CAP[0], CAP[1] + anchor_off(1, CAP[3], 3), 3, 0x0F, (400, 100, 408, 106), w=CAP[2], h=CAP[3], pix=cap)
+    check("a `self` DRAW scaled: the capture's rows 1, 3, 5 drawn 3 rows tall, centred (offset 1)",
+          (rcs(lines)[-1], pxs(lines)[0]), (0, vflat(g)))
+
+    def prefs(setup, msgs):
+        cmds = list(setup)
+        for m in msgs: cmds += [m, "dmg"]
+        lines = run(cmds)
+        d = [dmg([l]) for l in lines if l.startswith("dmg ")]
+        return [(r, x["refReason"]) for r, x in zip(rcs(lines)[-len(msgs):], d)]
+    print("-- C2 F2: the H rule (§6.6: h0 and h1 both 0, or every step's eased H inside 1..2048, else 12) at PLAY")
+    cases = [pd(0, 5, 0), pd(5, 0, 0), pd(2049, 2049, 0), pd(1, 2048, 0), pd(1, 2048, 0, steps=2, ease=2, table=0x100),
+             pd(1, 10, 0, steps=2, ease=2, table=0x104), pd(0, 0, 2), pd(7, 7, 2, steps=2, ease=2, table=0x104)]
+    got = []
+    for c in cases:
+        got += prefs(arm + [m19(0x100, table(5000, 4096)), m19(0x104, table(-4096, 4096)), m19(16, c)], [play(0, prog4=16)])
+    check("h0 0 with h1 5, h0 5 with h1 0, 2049, an overshoot table past 2048, an undershoot below 1: 12; 1 -> 2048, unscaled"
+          " with anchor 2, and a constant H under any table: taken", got,
+          [(-1, 12)] * 3 + [(0, 0), (-1, 12), (-1, 12), (0, 0), (0, 0)])
+    fl = lambda h0, h1, a=0: prog(track([seg(FILL, 4, kind=5, h0=h0, h1=h1, anchor=a)], 2, AREA))
+    rv = lambda a: prog(track([seg(REVEAL, 4, kind=3, src=5, dxL=4, dy=4, anchor=a)], 2, AREA))
+    got = []
+    for c in (fl(7, 7), fl(0, 7), fl(0, 0, 1), rv(2), rv(0)):
+        got += prefs(arm + [m19(16, c)], [play(0, prog4=16)])
+    check("on a verb other than DRAW, h0/h1 and the anchor stay C1's refusals (C2-decisions I.7): a FILL's h0 = h1 = 7 and"
+          " h1 7 are 12, a FILL's and a REVEAL's anchor 1 and 2 are 5; a REVEAL with anchor 0 is taken",
+          got, [(-1, 12), (-1, 12), (-1, 5), (-1, 5), (0, 0)])
+
+    print("-- C2 F2: the H rule at a fire and at a COMMIT (12), the parameters substituted first")
+    PH = prog(track([seg(DRAW, 4, src=4, xL=305, y=110, lvl0=15, lvl1=15, pref0=pref(11, 0), pref1=pref(12, 1))], 2, AREA))
+    bound = arm + [m19(16, PH), M(blst(0, count=8, shift=0, mark=1))]
+    inp = f"input {RING} {UP} 0"
+    lines = run(bound + [M(bset(0, ANY, UP, 0, 1, 0, params=((0, 0), (0, 5), (0, 0), (0, 0)))), "tick 2000", inp, "blist 0"])
+    check("a fire whose parameters give h0 0 and h1 5: refused 12, nothing opened, the cursor kept",
+          (asends(lines), blists(lines)[0][2]), ([applied(1, RING, UP, 2000, outcome=2, reason=12, cursor=0)], 0))
+    lines = run(bound + [M(bset(0, ANY, UP, 0, 1, 0, params=((0, 3), (0, 3), (0, 0), (0, 0)))), "tick 2000", inp, "tick 2001",
+                         "wake", "ppx " + q])
+    check("a fire whose parameters give h0 = h1 = 3: drawn, step 1 three rows tall",
+          (asends(lines), pxs(lines, "ppx")[0]), ([applied(1, RING, UP, 2000, cursor=1, P=(3, 3, 0, 0))], area_model(3, 0)))
+    lines = run(bound + [M(bset(0, ANY, UP, 0, 1, 0)), "tick 2000", inp, M(commit_msg(0, 1, 0, 1, P=(0, 2049, 0, 0))), "dmg",
+                         M(commit_msg(0, 1, 0, 1, P=(4, 4, 0, 0))), "dmg", "px " + q])
+    d = [dmg([l]) for l in lines if l.startswith("dmg ")]
+    check("a COMMIT whose P gives h1 2049 is refused 12; one giving h0 = h1 = 4 writes END four rows tall",
+          (rcs(lines)[-2:], [x["refReason"] for x in d], pxs(lines)[0]), ([-1, 0], [12, 12], area_model(4, 0)))
+
+    print("-- C2 F2: RETARGET's restart path clamps H to 1..2048 (§6.6, as levels are, R1.10)")
+    PR = prog(track([seg(DRAW, 2, src=4, xL=305, y=110, lvl0=15, lvl1=15, ease=2, table=0x104, pref0=pref(11, 0),
+                         pref1=pref(12, 0))], 2, AREA))
+    lines = run(arm + [m19(0x104, table(-4096, 4096)), m19(16, PR), "tick 2000", play(0, prog4=16, P=(2, 0, 0, 0)), "ppx " + q,
+                       "tick 2010", retarget(0, (10, 0, 0, 0)), "ppx " + q, "tick 2044", "wake", "ppx " + q, "px " + q])
+    check("from 2 rows drawn to h1 10 under a table whose E[1] is -4096: step 1 eases to 2 - 8 = -6, clamped to 1 row; step 2"
+          " is 10; END 10 (without the clamp the row count would leave the range)",
+          (rcs(lines)[-2:], pxs(lines, "ppx"), pxs(lines)[0]),
+          ([0, 0], [area_model(2, 0), area_model(1, 0), area_model(10, 0)], area_model(10, 0)))
 
 def main():
     run_vectors.build()
@@ -2041,6 +2229,7 @@ def main():
     hold_checks(check, kf)
     answer_checks(check, kf)
     bind_release_checks(check, kf)
+    vscale_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

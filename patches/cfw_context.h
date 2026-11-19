@@ -98,7 +98,7 @@ typedef struct {
     int32_t  ext;        /* REVEAL's extent */
     uint8_t  lvl;
     uint8_t  set;        /* 1 once written */
-    uint8_t  spare[2];
+    uint16_t h;          /* C2 (FIRMWARE.md §6.6): a DRAW's rows as drawn — H scaled, the source's height not; 0 other verbs */
 } damage_track_state;
 
 typedef struct {

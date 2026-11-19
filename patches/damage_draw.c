@@ -29,6 +29,10 @@
  *   24  present hint     [24][y0 u16][y1 u16]  inside a batch only: the batch's present transfers
  *                        rows y0..y1 (inclusive) through the JBD4010's per-row partial entry
  *                        instead of the full refresh (damage_ext.c damage_refresh_hook)
+ *   28  scaled draw      [28|80][off4 u16][x s16 (or xL · xR)][y s16][options u8][H u16]   (C2, Damage
+ *                        FIRMWARE.md §6.6) mode 17's record drawn H rows tall (1..2048): output row r
+ *                        takes source row (2r + 1)·h / (2H), columns as they are; gated, in a batch
+ *                        and in a self-test step as mode 17
  *
  * The high bit of the mode byte means "lenses differ" exactly as modes 3 and 9: the left
  * lens takes the first rect or x, the right lens the second, one payload. A rect on the
@@ -52,6 +56,7 @@
 #define DMG_MODE_LUT       22u
 #define DMG_MODE_SAVE      23u
 #define DMG_MODE_HINT      24u
+#define DMG_MODE_VSCALE    28u              /* C2 (FIRMWARE.md §6.6) */
 
 #define DMG_SAVE_BUDGET    (48u * 1024u)   /* the save-under pool, budget A (FIRMWARE.md §4) */
 #define DMG_CACHE_MIN      CFW_TEXTURE_CACHE_SIZE   /* modes 12/13/14 address the first 64 KiB of any cache */
@@ -229,6 +234,61 @@ static void damage_render_runs(uint8_t *shadow, uint32_t stride, const damage_cl
     }
 }
 
+/* C2 (FIRMWARE.md §6.6): output row r of a source h rows tall drawn H rows tall takes source row
+ * ⌊(2r + 1)·h / (2H)⌋ — in u32, which holds it for r < 2048 and h < 65,536. Mode 28 and DRAW's h0/h1 share it. */
+static uint32_t damage_scale_row(uint32_t r, uint32_t h, uint32_t H) {
+    return ((2u * r + 1u) * h) / (2u * H);
+}
+
+/* A validated run stream of `width` x `height` pixels drawn H rows tall at (x0, y0), clipped to `c`, columns as
+ * stored, transparency on the source level before the LUT as damage_render_runs. The stream is read front to back
+ * once: a source row no output row takes is passed over, and one that several take is read again from its start
+ * for each. No row buffer, so the copy hook's stack (the engine's scaled DRAW) does not grow by a row. */
+static void damage_render_scaled(uint8_t *shadow, uint32_t stride, const damage_clip *c,
+                                 int32_t x0, int32_t y0, const uint8_t *rle, uint32_t rle_len,
+                                 uint32_t width, uint32_t height, uint32_t H, const uint8_t *lut, int transparent) {
+    uint32_t pos = 0, left = 0, sy = 0;      /* source row sy starts with `left` pixels of the token before pos */
+    uint8_t color = 0;
+    for (uint32_t r = 0; r < H; r++) {
+        int32_t py = y0 + (int32_t)r;
+        if (py >= c->b) return;
+        uint32_t want = damage_scale_row(r, height, H);
+        uint32_t skip = (want - sy) * width;   /* the rows before it (the map never goes back) */
+        while (skip) {
+            if (left == 0) {
+                uint32_t used;
+                if (!cfw_texture_rle_token(rle + pos, rle_len - pos, &used, &left, &color)) return;   /* validated: never */
+                pos += used;
+                continue;
+            }
+            uint32_t take = left < skip ? left : skip;
+            left -= take;
+            skip -= take;
+        }
+        sy = want;
+        if (py < c->t) continue;
+        uint32_t p = pos, l = left, x = 0;
+        uint8_t col = color;
+        while (x < width) {
+            if (l == 0) {
+                uint32_t used;
+                if (!cfw_texture_rle_token(rle + p, rle_len - p, &used, &l, &col)) return;   /* validated: never */
+                p += used;
+                continue;
+            }
+            uint32_t take = l < width - x ? l : width - x;
+            if (!(transparent && col == 0)) {
+                uint8_t mapped = lut[col];
+                int32_t px = x0 + (int32_t)x;
+                for (uint32_t i = 0; i < take; i++, px++)
+                    if (px >= c->l && px < c->r) damage_put_nibble(shadow, stride, px, py, mapped);
+            }
+            x += take;
+            l -= take;
+        }
+    }
+}
+
 /* The rect list entry a v2 draw contributes: its box cut to the clip (empty = nothing). */
 static void damage_add_rect(cfw_rectlist *rl, const damage_clip *c, int32_t x, int32_t y,
                             uint32_t w, uint32_t h) {
@@ -305,11 +365,13 @@ static void damage_slots_leave(customCfwContext *ctx) {
 
 /* ---- the ops ------------------------------------------------------------------------------ */
 
-/* Mode 17. Payload after the mode byte: 7 (one x) or 9 (two x). */
+/* Mode 17. Payload after the mode byte: 7 (one x) or 9 (two x). With `scaled`, mode 28 (C2, FIRMWARE.md §6.6): the
+ * same with H u16 after the options, the record drawn H rows tall; its order no shadow (4, the door's) -> length (1)
+ * -> the lease (3) -> DRAW2 (9) -> H (12) -> the record (5). */
 static int damage_op_image(customCfwContext *ctx, uint8_t *shadow, uint32_t stride,
                            uint32_t panel_w, uint32_t panel_h, const uint8_t *src, uint32_t srclen,
-                           cfw_rectlist *rl, int lenses_differ) {
-    uint32_t need = lenses_differ ? 10u : 8u;
+                           cfw_rectlist *rl, int lenses_differ, int scaled) {
+    uint32_t need = (lenses_differ ? 10u : 8u) + (scaled ? 2u : 0u);
     if (srclen != need) { damage_refuse(src, DMG_REF_LENGTH); return -1; }
     if (!cfw_fb_lease_active()) { damage_refuse(src, DMG_REF_NO_LEASE); return -1; }
     if (!damage_draw2_armed(ctx)) { damage_refuse(src, DMG_REF_DRAW2); return -1; }
@@ -325,14 +387,17 @@ static int damage_op_image(customCfwContext *ctx, uint8_t *shadow, uint32_t stri
     }
     int32_t y = (int32_t)(int16_t)rd16(p);
     uint8_t options = p[2];
+    uint32_t H = scaled ? rd16(p + 3) : 0u;
+    if (scaled && (H < 1u || H > DMG_IMAGE2_MAX_H)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     damage_image2 img;
     if (!damage_image2_at(ctx, off, &img)) { damage_refuse(src, DMG_REF_RECORD); return -1; }
     uint8_t lut[16];
     cfw_texture_make_lut(options, lut);
     damage_clip c = damage_clip_of(rl, panel_w, panel_h);
-    damage_render_runs(shadow, stride, &c, x, y, img.rle, img.rle_len, img.width, img.height,
-                       lut, (options & CFW_TEXTURE_OPT_TRANSPARENT) != 0);
-    damage_add_rect(rl, &c, x, y, img.width, img.height);
+    int transparent = (options & CFW_TEXTURE_OPT_TRANSPARENT) != 0;
+    if (scaled) damage_render_scaled(shadow, stride, &c, x, y, img.rle, img.rle_len, img.width, img.height, H, lut, transparent);
+    else damage_render_runs(shadow, stride, &c, x, y, img.rle, img.rle_len, img.width, img.height, lut, transparent);
+    damage_add_rect(rl, &c, x, y, img.width, scaled ? H : img.height);
     return 0;
 }
 
@@ -749,7 +814,7 @@ static int damage_op_hint(customCfwContext *ctx, uint32_t panel_h, const uint8_t
 
 /* ---- the dispatcher's door ------------------------------------------------------------------ */
 
-/* Modes 17–25 from image_dispatch (zlib_glue.c): `present` is 1 at the top level (present the
+/* Modes 17–25 and 28 (C2) from image_dispatch (zlib_glue.c): `present` is 1 at the top level (present the
  * shadow after a mutation), 0 inside a batch. Returns the firmware's 0 / -1. */
 int damage_dispatch_v2(uint8_t *state, const uint8_t *src, uint32_t srclen, int present, void *rl_) {
     cfw_rectlist *rl = (cfw_rectlist *)rl_;
@@ -767,7 +832,8 @@ int damage_dispatch_v2(uint8_t *state, const uint8_t *src, uint32_t srclen, int 
     uint32_t stride = (w + 1u) >> 1;
     int r;
     switch (mode) {
-    case DMG_MODE_IMAGE2:  r = damage_op_image(ctx, shadow, stride, w, h, src, srclen, rl, lenses_differ); break;
+    case DMG_MODE_IMAGE2:  r = damage_op_image(ctx, shadow, stride, w, h, src, srclen, rl, lenses_differ, 0); break;
+    case DMG_MODE_VSCALE:  r = damage_op_image(ctx, shadow, stride, w, h, src, srclen, rl, lenses_differ, 1); break;
     case DMG_MODE_STRING2: r = damage_op_string(ctx, shadow, stride, w, h, src, srclen, rl, lenses_differ); break;
     case DMG_MODE_FILL:    r = damage_op_fill(ctx, shadow, stride, w, h, src, srclen, rl, lenses_differ); break;
     case DMG_MODE_LUT:     r = damage_op_lut(ctx, shadow, stride, w, h, src, srclen, rl, lenses_differ); break;
