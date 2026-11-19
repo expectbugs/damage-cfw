@@ -1158,6 +1158,19 @@ def fire_checks(check, kf):
     lines = run(bound + [m19(16, bad), "tick 2000", inp(RING, UP), "eng", "loc 0"])
     check("a program rewritten after its SET: the walk at the fire refuses 5, nothing opens",
           (asends(lines), words(lines), locs(lines)[0][0]), ([applied(1, RING, UP, 2000, reason=5, outcome=2)], [0], 0))
+    # C2 F2: three of F1's guards the mutation sweep found pinned by nothing (each watched by the sweep, C2-F2-built.md)
+    selfp = prog(track([seg(FILL, 4, kind=5)], SELF, (10, 10, 20, 8)))     # a well-formed program with a `self` backdrop
+    lines = run(bound + [m19(16, selfp), "tick 2000", inp(RING, UP), "eng", "loc 0"])
+    check("C2 F2: a program rewritten after its SET into one with a `self` backdrop: the fire refuses 5 (a local draw captures"
+          " nothing), nothing opens", (asends(lines), words(lines), locs(lines)[0][0]),
+          ([applied(1, RING, UP, 2000, reason=5, outcome=2)], [0], 0))
+    lines = run(bound + ["engnull 1", "tick 2000", inp(RING, UP), "eng", "loc 0"])
+    check("C2 F2: the thread's flags not made at the fire's first use: refused 11, nothing opens",
+          (asends(lines), words(lines), locs(lines)[0][0]), ([applied(1, RING, UP, 2000, reason=11, outcome=2)], [0], 0))
+    lines = run(arm + [M(bset(0, ANY, UP, 0, 1, 4)), "dmg", M(bset(0, ANY, UP, 0, 1, 3)), "dmg"])
+    d = [dmg([l]) for l in lines if l.startswith("dmg ")]
+    check("C2 F2: a SET naming slot 4 is refused 12 (slots 0..3; a fire would index past the instance table); slot 3 taken",
+          (rcs(lines)[-2:], d[0]["refMode"], d[0]["refReason"]), ([-1, 0], 27, 12))
 
     print("-- C2: the close set and the sends' order (§6.2 steps 11, 15)")
     lines = run(bound + ["tick 2000", play(1, prog4=16, tag=0x77), "tick 2010", inp(RING, UP), "loc 1", "loc 0"])

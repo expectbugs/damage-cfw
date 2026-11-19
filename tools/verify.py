@@ -467,14 +467,14 @@ NAMED_BYTE_CHANGES = {}
 # damage_motion_apply and damage_motion_commit, r3 the stacked fifth argument `rl`) and F2's two (damage_motion_source's
 # call of damage_render_scaled, r1 its own stacked fifth argument `c`, the paint's clip, and r2 its sixth, `x`); each
 # read by hand, named in DAMAGE.md.
-UNREAD_ARGS = (30, "2046f9e325c2380cd221b94486bca84172e07ef71f76f377be736bc7e3b6de30")
+UNREAD_ARGS = (30, "d0694877de194401ac8433a3339d0835a188118b06202167503e96dbebe51c4d")
 
 # C2 F2 (C2-decisions H.2): the calls step 8's A6-1 check FAILS — the busy word's address in an argument register its
 # callee may read — whose callee was read at INSTRUCTION level, the register followed until it is overwritten through
 # every call it is handed on to, and found never to be stored through. Each is "function, the call (its target: a symbol,
 # or a call register's constant), [the register]"; the reading is in DAMAGE.md. Step 8 FAILS when the build's set differs
 # (a new site is read by hand, or made a source change, before this moves; one that no longer occurs is taken out).
-WORD_ARGS_READ = (1, "2046f9e325c2380cd221b94486bca84172e07ef71f76f377be736bc7e3b6de30",
+WORD_ARGS_READ = (1, "d0694877de194401ac8433a3339d0835a188118b06202167503e96dbebe51c4d",
                   ("damage_engine_present blx 0x0047510f [r3]",))
 
 # C2 F2 (C2-decisions B.8; FORK.md §3.1): the code sites the installed build lacks that a person has reviewed and

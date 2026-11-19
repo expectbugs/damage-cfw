@@ -285,6 +285,42 @@ commit.
   **`7ce82312…`** (33 patches, an 88,732-byte block, 280 KB below the OTA flag); `tools/verify.py` fails step 6 on
   the new site until build F2 names it, and step 8's A6-1 check and its unread-argument count, each read by hand in
   the stage's report.
+- **Build C2, its second patch stage (F2, 2026-11-18; Damage `FIRMWARE.md` §6.6), not flashed — on `c2`:** the
+  vertical-scale draw, the rulings on the points F1 found silent, and the build's checks. `patches/damage_draw.c`: image
+  mode 28 (`0x9C` per lens, 10 or 12 B), mode 17's record drawn H rows tall (1..2048) — output row r takes source row
+  ⌊(2r + 1)·h / (2H)⌋, columns as stored; clip, options, transparency, the gate and the batch's and self-test step's
+  lists as mode 17; order no shadow 4, length 1, the lease 3, DRAW2 9, H 12, the record 5. `patches/damage_motion.c`: a
+  DRAW segment's h0, h1 and anchor — H eased from h0 to h1 (both 0: as stored), anchor 0 top, 1 centre, 2 bottom; at
+  every values check (PLAY, RETARGET, COMMIT, a fire) both 0, or both 1..2048 with every step's eased H inside 1..2048,
+  else 12; on any other verb h0/h1 and the anchor keep C1's refusals; a RETARGET's restart moves H from the rows this
+  lens last drew, clamped to 1..2048. While the binding table is not live, a COMMIT, DISCARD or SETTLE naming a list
+  reads count 0 (refused 12, no cursor written). `patches/debug.c`: the diagnostic overlay takes its caller's context
+  instead of a get, so the copy hook never makes a context (an allocation) on the display task. `tools/verify.py`:
+  step 6 names the one new site in `NAMED_NEW_SITES` (`0x00443FB0`, the ui_task event loop's only call to the stock
+  input dispatcher: an event loop, not a boot-time path) and checks that every exit of `damage_input_hook` is a tail
+  call to `0x00442D87` with the frame released and r0, r1 the entry's; step 7 walks the input hook against the
+  ui_task's 0xC000 stack; step 8 holds the A6-1 calls read at instruction level in `WORD_ARGS_READ`, checks that the
+  masked section stores `bind_live` and S, and `UNREAD_ARGS` is 30. `tools/mutate.py`: the input hook, mode 27 and
+  the overlay in `SOURCES`, the fire's one-line refusals as checks, C2's entries. Candidate pin **`d0694877…`**.
+  - **A6-1, read at instruction level (`WORD_ARGS_READ`).** `damage_engine_present`'s preserve-path tail runs after
+    the inlined let-down, which leaves the busy word's address in r3. (1) `bl cfw_draw_flags`: through the overlay's
+    old `getCustomCfwContext()` the value reached `cfw_context_create` → `cfw_malloc` → the stock allocator
+    `FUN_00474CD2` → the heap's lock `FUN_004497B6`, the heap `FUN_004D0722`, the give `FUN_0044981C` and a log
+    function `FUN_004733EE` that calls through a pointer, none of which writes r3 first: a store through it could not
+    be ruled out, so the source changed (the caller's context). In the candidate `cfw_draw_flags` writes r3 before
+    any read and hands it to no call (step 8's argument reading; a register-following pass over the object agrees).
+    (2) `blx r1` to `FUN_0047510E` (`0x0047510F`, the data cache's clean of the framebuffer), read with
+    `research/fwread.py dis 0x47510e 0x4751c8`: the early exit (`0x00475118`–`0x00475122`, the cache off) writes only
+    r0 and r1; the descriptor branch (`0x00475168`–`0x0047518A`) reads r0, r1 and r2 and stores only
+    through r0 = the literal `0xE000EF68` (DCCMVAC); the r0 = 0 branch writes r3 (`ubfx r3, r1, #3, #10` at
+    `0x0047513A`) before its one read and stores only through the literals `0xE000ED84` and `0xE000EF6C`; no call;
+    `pop {r4}; bx lr` at `0x00475190`. No path reads r3 before writing it, so none stores through it: recorded.
+  - **The unread call arguments, 30** (c1's 29, less three gone from `damage_op_motion`'s tail, plus F1's two and
+    F2's two). F2's: `damage_motion_source`'s call of `damage_render_scaled` with r1 = its own stacked fifth argument
+    `c` (a pointer to `damage_motion_paint`'s stack clip) and r2 = its sixth, `x` (a coordinate), each reloaded from
+    its incoming stack slot — not the word's address (the sources name `eng_busy` only in the claim, the let-down and
+    the decision). F1's: `damage_op_motion`'s calls of `damage_motion_apply` and `damage_motion_commit`, r3 = the
+    stacked `rl`.
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).

@@ -610,11 +610,12 @@ static void damage_motion_source_size(customCfwContext *ctx, const damage_track 
 
 /* C2 (FIRMWARE.md §6.6, a bit-10 build's form of §5.5's "h0/h1 = 0"): h0 and h1 both 0 (unscaled), or both inside
  * 1..2048 with the eased H inside 1..2048 at every j = 0..n (h0 = 0 with h1 not, or the reverse: 12, ruled 2026-11-18).
+ * The loop covers "both inside": H at j = 0 is h0 and at j = n is h1 exactly (E[0] = 0, E[n] = 4096, §5.4; steps >= 1
+ * was checked first), so a separate test of the two was a mutant no input tells apart (C2 F2's sweep).
  * Only a DRAW: on any other verb h0 and h1 stay C1's zeros (C2-decisions I.7). */
 static int damage_motion_scale_ok(const uint8_t *cache, const damage_seg *g) {
     if (g->h0 == 0u && g->h1 == 0u) return 1;
     if (g->verb != DMG_VERB_DRAW) return 0;
-    if (g->h0 < 1u || g->h0 > DMG_IMAGE2_MAX_H || g->h1 < 1u || g->h1 > DMG_IMAGE2_MAX_H) return 0;
     for (uint32_t j = 0; j <= g->steps; j++) {
         int32_t H = damage_motion_ease(g->h0, (int32_t)g->h1 - (int32_t)g->h0, damage_motion_E(cache, g, j));
         if (H < 1 || H > (int32_t)DMG_IMAGE2_MAX_H) return 0;
