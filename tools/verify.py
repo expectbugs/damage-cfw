@@ -327,10 +327,16 @@ def main(argv):
     if inst_sites is not None:
         gone = [f"0x{o + pc.DELTA:08x}" for o in inst_sites if o not in cand_sites]
         if gone: r.note(f"{len(gone)} installed site(s) not in this build: {', '.join(gone)}")
-        r.check(f"no code site the installed build lacks ({len(cand_sites)} sites: "
-                f"{len(cand_sites) - len(new_sites) - changed} same, {changed} with changed bytes, {len(new_sites)} new)",
-                not new_sites, "new: " + "; ".join(new_sites) + " — review each against FORK.md §3.1 (no new site on "
-                "a boot-time path) before anything else")
+        # C2 F2 (C2-decisions B.8): a new site passes only when it is named, with its reason, in NAMED_NEW_SITES
+        unnamed, stale_new = new_site_problems([int(x.split()[0], 16) for x in new_sites], NAMED_NEW_SITES)
+        for x in new_sites:
+            if int(x.split()[0], 16) in NAMED_NEW_SITES: r.note(f"new site named in NAMED_NEW_SITES: {x} — {NAMED_NEW_SITES[int(x.split()[0], 16)]}")
+        r.check(f"no code site the installed build lacks other than those named with their reason in NAMED_NEW_SITES "
+                f"({len(cand_sites)} sites: {len(cand_sites) - len(new_sites) - changed} same, {changed} with changed bytes, "
+                f"{len(new_sites)} new, {len(new_sites) - len(unnamed)} of them named; C2-decisions B.8)", not unnamed and not stale_new,
+                ("new and not named: " + "; ".join(x for x in new_sites if int(x.split()[0], 16) in unnamed) +
+                 " — review each against FORK.md §3.1 (no new site on a boot-time path) before anything else" if unnamed else "") +
+                (" named but not a new site here: " + ", ".join(f"0x{a:08x}" for a in stale_new) if stale_new else ""))
     # C1-R2 A-N3: the symbol each branch site lands on is printed above; a site whose branch lands anywhere but
     # on a function's entry in the built block is a redirect the site list cannot show as "moved with the layout"
     r.check(f"every code site that is a BL or B.W lands on a function's entry in the built block ({branch_sites} "
@@ -349,6 +355,13 @@ def main(argv):
                 f"reason in NAMED_BYTE_CHANGES ({len(nb_named)} named; C1-R6 note 5d)", not nb_bad and not stale,
                 ("changed: " + "; ".join(nb_bad) + " — a person reviews it against FORK.md §3.1 and names it in "
                  "verify.py with its reason" if nb_bad else "") + (" named but not changed: " + ", ".join(stale) if stale else ""))
+    # C2 F2 (§6.2: the hook never consumes): every exit of the input hook is the stock dispatcher's tail call with the
+    # record and its length as they came in, read in the built object as the copy hook's stock path is (step 7)
+    if built is not None:
+        probs, tails = input_hook_exits(parse_dis(built["dis"]))
+        r.check(f"every exit of {INPUT_HOOK} is a tail call to the stock input dispatcher 0x{INPUT_DISPATCH:08x}, the frame "
+                f"released and r0, r1 the entry's on every path ({tails} found; Damage FIRMWARE.md §6.2: it never consumes)",
+                not probs, "; ".join(probs))
 
     if built is not None:
         # the stock main app's code, for step 7's walk of the stock code Damage calls: file offsets
@@ -358,6 +371,7 @@ def main(argv):
         stack_check(built, r)
         print("== 8. the masked section ==")
         built["unread_args"] = UNREAD_ARGS
+        built["word_args"] = WORD_ARGS_READ
         masked_check(built, r)
     tdo.cleanup()
 
@@ -400,7 +414,11 @@ def compile_for_checks(td, spec, r, pcm, old_ps):
     if dis.returncode != 0:
         r.check("llvm-objdump ran", False, dis.stderr.strip()[-300:]); return None
     return {"obj": obj, "su": su.read_text(), "funcs": funcs, "base": base, "dis": dis.stdout,
-            "busy": probe_field(td, build, BUSY_FIELD, r)}
+            "busy": probe_field(td, build, BUSY_FIELD, r),
+            "c2_fields": {k: probe_field(td, build, k, r) for k in C2_RELEASE_FIELDS}}
+
+# C2 F2: the two fields a release point clears inside the masked section beside the word (§6.3, §6.8)
+C2_RELEASE_FIELDS = ("bind_live", "bind_seq")
 
 # C1-R2 A-N2: the engine's busy word, by its offset in the context as the build's own compiler lays it out
 BUSY_FIELD = "eng_busy"
@@ -445,7 +463,87 @@ NAMED_BYTE_CHANGES = {}
 # C2 F0b (the lead's ruling on the read's answer 3): step 8's A6-1 check passes a call argument whose value the stack
 # reading leaves unread (the source rule is the backstop). Their number on the pinned build, read by hand, with the pin
 # it was read at; step 8 FAILS when the build's number differs, so a new one is read before this moves.
-UNREAD_ARGS = (29, "0dab2154d977af39f56d988976fedd32df513af7a966f4c0e748b9ca8062fb1b")
+# C2 F2: 30 — c1's 29, less three gone from damage_op_motion's tail, plus F1's two (damage_op_motion's calls of
+# damage_motion_apply and damage_motion_commit, r3 the stacked fifth argument `rl`) and F2's two (damage_motion_source's
+# call of damage_render_scaled, r1 its own stacked fifth argument `c`, the paint's clip, and r2 its sixth, `x`); each
+# read by hand, named in DAMAGE.md.
+UNREAD_ARGS = (30, "2046f9e325c2380cd221b94486bca84172e07ef71f76f377be736bc7e3b6de30")
+
+# C2 F2 (C2-decisions H.2): the calls step 8's A6-1 check FAILS — the busy word's address in an argument register its
+# callee may read — whose callee was read at INSTRUCTION level, the register followed until it is overwritten through
+# every call it is handed on to, and found never to be stored through. Each is "function, the call (its target: a symbol,
+# or a call register's constant), [the register]"; the reading is in DAMAGE.md. Step 8 FAILS when the build's set differs
+# (a new site is read by hand, or made a source change, before this moves; one that no longer occurs is taken out).
+WORD_ARGS_READ = (1, "2046f9e325c2380cd221b94486bca84172e07ef71f76f377be736bc7e3b6de30",
+                  ("damage_engine_present blx 0x0047510f [r3]",))
+
+# C2 F2 (C2-decisions B.8; FORK.md §3.1): the code sites the installed build lacks that a person has reviewed and
+# accepted, by run address, with the reason. Any other new site FAILS step 6, and so does a name here the build lacks.
+NAMED_NEW_SITES = {0x00443FB0: "bl damage_input_hook: the ui_task event loop's only call to the stock input dispatcher "
+                               "FUN_00442D86 (Damage FIRMWARE.md §6.1, §6.2), C2's one new site — an event loop, not a "
+                               "boot-time path (FORK.md §3.1); accepted 2026-11-17"}
+
+# C2 F2: the input hook (Damage FIRMWARE.md §6.2: it never consumes) and the ui_task it runs on (§5.2's table)
+INPUT_HOOK = "damage_input_hook"
+INPUT_DISPATCH = 0x00442D87   # FUN_00442D86, the stock input dispatcher, Thumb bit set: the hook's every exit
+UI_TASK_STACK = 0xC000        # V: the ui_task FUN_004437E0's stack, attr 0x0075378C, created at 0x00444842 (§5.2)
+UI_TASK_FRAME = 40            # V: its frame at the dispatcher's call, `push.w {r1-r9, lr}` at 0x004437E0 (read with
+                              # research/fwread.py dis); I: no sp move between it and 0x00443FB0 (not walked)
+
+def new_site_problems(new_runs, named):
+    """C2 F2: (the new code sites not named in `named`, the names `named` holds that are not new sites) — run addresses."""
+    return sorted(a for a in new_runs if a not in named), sorted(a for a in named if a not in new_runs)
+
+def entry_copies(fl, i, loc):
+    """C2 F2: what `loc` holds just before instruction i of Flow fl, along every path back through register moves and
+    stack spills (a copy with no offset): ("entry", reg) for a path that reaches the function's entry holding the entry's
+    `reg`, else the index of the instruction whose write it holds (origins with the register named)."""
+    out, seen, work = set(), set(), [(i, loc)]
+    while work:
+        j, l = work.pop()
+        if (j, l) in seen: continue
+        seen.add((j, l))
+        if j == 0: out.add(("entry", l))
+        for p in fl.pred[j]:
+            e = fl.effect(p, l)
+            if e is None or fl.cond[p]: work.append((p, l))
+            if e is None: continue
+            if e[0] == "copy" and e[2] == 0: work.append((p, e[1]))
+            else: out.add(p)
+    return out
+
+def input_hook_exits(dis, name=INPUT_HOOK, target=INPUT_DISPATCH):
+    """C2 F2 (§6.2: the hook never consumes): (problems, tail calls) of function `name` in parse_dis's output. Every exit
+    must be a tail call — a `bx` through a register holding `target` on every path, or a branch to it — made with the
+    frame released (a pop of lr, not of pc, on every path back, as the copy hook's stock path is read) and with r0 and r1
+    holding the entry's r0 and r1 on every path (the record and its length, unchanged). A return, a call or tail call
+    of anything else, and a jump whose target is not read are problems."""
+    if name not in dis: return [f"{name} is not in the built object"], 0
+    fl = Flow(name, dis[name])
+    probs, tails = [], 0
+    for i, (a, mn, ops) in enumerate(fl.insns):
+        c, o = fl.core[i], ops.replace(" ", "")
+        where = f"0x{a:x} {mn} {ops}"
+        if (c == "bx" and o.startswith("lr")) or (c.startswith(("pop", "ldm")) and re.search(r"\bpc\b", ops)) or \
+                (c.startswith("ldr") and o.startswith("pc,")):
+            probs.append(f"{where}: a return, not the stock dispatcher's tail call"); continue
+        ck = call_kind(fl.insns, i, name)
+        if ck is None: continue
+        if ck[0] == "none": probs.append(f"{where}: {ck[1]}"); continue
+        tail = c in ("b", "bx") or (re.fullmatch(r"b" + COND, c) is not None)
+        if not tail: continue                                  # a call: it returns into the hook
+        k = call_constant(fl, i, ck[1]) if ck[0] == "reg" else None
+        if k != target: probs.append(f"{where}: a tail call of " + (f"0x{k:08x}" if k is not None else str(ck[1])) +
+                                     f", not 0x{target:08x} on every path"); continue
+        if fl.cond[i]: probs.append(f"{where}: a conditional tail call"); continue
+        if not fl.released(i): probs.append(f"{where}: the frame is not released on every path")
+        for q in ("r0", "r1"):
+            got = entry_copies(fl, i, q)
+            if got != {("entry", q)}:
+                probs.append(f"{where}: {q} is not the entry's {q} on every path ({sorted(map(str, got))})")
+        tails += 1
+    if tails == 0: probs.append("no tail call of the stock dispatcher found")
+    return probs, tails
 
 def desc_target(desc):
     """(kind, symbol) a site's description names, else None."""
@@ -762,6 +860,25 @@ def damage_worst(root, calls, fr, flows, walk, named=None):
     w = go(root)
     return w[0], w[1], listed + (walk.listed if walk else []), unresolved
 
+def static_chain(f, calls, fr, memo=None, onpath=None):
+    """(bytes, chain) of f's deepest static chain of Damage functions, f's own frame included (module level since C2
+    F2, so --selftest keeps step 7's 1 KiB plant)."""
+    memo = {} if memo is None else memo
+    onpath = set() if onpath is None else onpath
+    if f in memo: return memo[f]
+    if f in onpath: raise RuntimeError(f"a cycle in the static call graph through {f}: unbounded")
+    if f not in fr: raise RuntimeError(f"no -fstack-usage frame for {f}")
+    size, qual = fr[f]
+    if qual != "static": raise RuntimeError(f"{f}'s frame is {qual} ({size} B): not bounded at build")
+    onpath.add(f)
+    best = (0, [])
+    for c in sorted(calls.get(f, ())):
+        d = static_chain(c, calls, fr, memo, onpath)
+        if d[0] > best[0]: best = d
+    onpath.discard(f)
+    memo[f] = (size + best[0], [f"{f} {size}"] + best[1])
+    return memo[f]
+
 def stack_check(b, r):
     fr = frames(b["su"])
     dis = parse_dis(b["dis"])
@@ -794,22 +911,8 @@ def stack_check(b, r):
            + f"; calls through a register: {nreg}, {nconst} resolved to one constant on every path")
     r.check(f"every call and branch in the built object has its target read (C1-R6 A6-2 b: {len(relocated)} from "
             f"relocations)", not untargeted, "; ".join(untargeted))
-    memo, onpath = {}, set()
-    def depth(f):
-        """(bytes, chain) of f's deepest static chain, f's own frame included."""
-        if f in memo: return memo[f]
-        if f in onpath: raise RuntimeError(f"a cycle in the static call graph through {f}: unbounded")
-        if f not in fr: raise RuntimeError(f"no -fstack-usage frame for {f}")
-        size, qual = fr[f]
-        if qual != "static": raise RuntimeError(f"{f}'s frame is {qual} ({size} B): not bounded at build")
-        onpath.add(f)
-        best = (0, [])
-        for c in sorted(calls.get(f, ())):
-            d = depth(c)
-            if d[0] > best[0]: best = d
-        onpath.discard(f)
-        memo[f] = (size + best[0], [f"{f} {size}"] + best[1])
-        return memo[f]
+    memo = {}
+    def depth(f): return static_chain(f, calls, fr, memo)
     def walk_indirect(f, seen):
         if f in seen: return []
         seen.add(f)
@@ -893,6 +996,20 @@ def stack_check(b, r):
                     f"{EXC_FRAMES} exception frames (an estimate, graded I as §5.2's), every call through a register in "
                     f"its Damage code walked ({len(dw[3])} not)", dw[0] <= bound and not dw[3],
                     (f"{dw[0] - bound} B over; " if dw[0] > bound else "") + "; ".join(dw[3]))
+        # C2 F2: the input hook on the ui_task (§6.2): its Damage chain and the stock code it calls at a constant address
+        # walked as the copy hook's is — the stock dispatcher it tail-calls counted inside the hook's frame, which is
+        # more than it uses (a tail call releases the frame first) — against the ui_task's stack less its frame at the site
+        if INPUT_HOOK not in fr:
+            r.check(f"{INPUT_HOOK} has a frame in the build", False, "no -fstack-usage frame")
+        else:
+            iw = damage_worst(INPUT_HOOK, calls, fr, flows, StockWalk(code), record_calls(code))
+            total = UI_TASK_FRAME + iw[0] + EXC_FRAMES
+            r.note(f"{INPUT_HOOK} with the stock code it calls at a constant address walked: {iw[0]} B = " + " -> ".join(iw[1])
+                   + f"; {len(iw[2])} stock sites listed, not followed")
+            r.check(f"{INPUT_HOOK}'s walked depth on the ui_task: {UI_TASK_FRAME} B its frame at the site + {iw[0]} B + "
+                    f"{EXC_FRAMES} exception frames = {total} B <= 0x{UI_TASK_STACK:x} (an estimate, graded I as §5.2's), every "
+                    f"call through a register in its Damage code walked ({len(iw[3])} not)", total <= UI_TASK_STACK and not iw[3],
+                    (f"{total - UI_TASK_STACK} B over; " if total > UI_TASK_STACK else "") + "; ".join(iw[3]))
         r.note(f"the stock walk decoded {len(code.insn):,} instructions in {code.decodes} windows")
     except (RuntimeError, KeyError, subprocess.CalledProcessError, OSError) as exc:
         r.check("the engine thread's stack walk", False, f"{type(exc).__name__}: {exc}")
@@ -1439,6 +1556,23 @@ def exclusive_shape(fl, i, off, size, want, base=0):
                                                          f"{sorted(map(str, stored))}, not {want[k]}")
     return probs
 
+def store_offsets(fl, i):
+    """C2 F2: the offsets from a struct's base pointer the store at i reaches, its base register read along every path,
+    and an `add rD, rN, rM` with rN the base pointer and rM one constant on every path folded to that constant (step 8's
+    own reading takes such a base as an index, F0b's limit 7, and is not changed: this serves the release-point check
+    only, which is a check that a store IS made, so a base it cannot read only makes it FAIL)."""
+    s = store_at(fl, i)
+    if s is None or s[1] is None or s[0] in ("sp", "pc"): return set()
+    base, imm = s[0], s[1]
+    out = {v[1] for v in fl.values(i, base, imm) if v[0] == "off"}
+    for o in fl.origins(i, base):
+        if not isinstance(o, int): continue
+        q = [x.strip() for x in fl.insns[o][2].split(",")]
+        if fl.core[o] in ("add", "adds") and len(q) == 3 and re.fullmatch(r"r\d+|lr", q[2] or "") and \
+                fl.values(o, q[1]) == {("off", 0)} and call_constant(fl, o, q[2]) is not None:
+            out.add(call_constant(fl, o, q[2]) + imm)
+    return out
+
 def masked_check(b, r):
     dis = parse_dis(b["dis"])
     flows = {f: Flow(f, insns) for f, insns in dis.items()}
@@ -1515,6 +1649,17 @@ def masked_check(b, r):
                         f"; {len(ws)} store(s) at " + (", ".join(f"0x{a:08x}" for a in ws) or "-"), bool(wl) and bool(ws),
                         "the section's test or write is not on the word: a read hoisted out of the section, or a store "
                         "to another byte, decides nothing about the word")
+            # C2 F2 (§6.3 the empty table, §6.8; C2 F1 item 7): a release point's two C2 stores, `bind_live` and S, made
+            # inside the section, beside its decision — the listing above shows them
+            if f == BUSY_DECIDE and b.get("c2_fields"):
+                got = {}
+                for name, (off, size) in b["c2_fields"].items():
+                    got[name] = [base + insns[j][0] for j in range(i0 + 1, i1)
+                                 if store_at(fl, j) and any(off <= k < off + size for k in store_offsets(fl, j))]
+                r.check(f"{f}: the section also stores C2's " + " and ".join(f"{n} (offset 0x{o:x}): {len(got[n])} at "
+                        + (", ".join(f"0x{x:08x}" for x in got[n]) or "-") for n, (o, _) in b["c2_fields"].items())
+                        + " (FIRMWARE.md §6.3: the table not live and S 0 at every release point)", all(got.values()),
+                        "a release point that leaves the table live or S standing, or stores them outside the section")
     r.check(f"the build has its masked section ({found} function(s) hold `msr basepri`)", found >= 1)
     # C2 F0, limit 1: the walk follows a function's branches; a table branch's or another computed jump's targets get
     # no edge, so what runs there is read on no path — refused rather than read (the build has -fno-jump-tables)
@@ -1559,7 +1704,7 @@ def masked_check(b, r):
     idle, active = (int(lv[k].group(1)) for k in ("IDLE", "ACTIVE"))
     want = {idle: active, active: idle}
     print(f"    stores to {BUSY_FIELD} (offset 0x{busy[0]:x}) in the build:")
-    outside_plain, unresolved, shapes, n, nx, passed, ncalls, dead, unread = [], [], [], 0, 0, [], 0, [], []
+    outside_plain, unresolved, shapes, n, nx, passed, ncalls, dead, unread, keys = [], [], [], 0, 0, [], 0, [], [], []
     for f, insns in dis.items():
         fl = flows[f]
         for i, (a, mn, ops) in enumerate(insns):
@@ -1574,6 +1719,11 @@ def masked_check(b, r):
                         if any(v[0] == "off" and busy[0] <= v[1] < busy[0] + busy[1] for v in fl.values(i, q))]
                 live = [q for q in held if ck[0] != "direct" or arg_live(flows, ck[1], q)]
                 if live: passed.append(f"{f} 0x{base + a:08x} {mn} {ops}: {', '.join(live)} = the word's address")
+                # C2 F2 (C2-decisions H.2): each such argument by its function, its call's target and its register
+                if live:
+                    k = call_constant(fl, i, ck[1]) if ck[0] == "reg" and ck[1] != "svc" else None
+                    tgt = ck[1] if ck[0] == "direct" else "svc" if ck[1] == "svc" else f"0x{k:08x}" if k is not None else ck[1]
+                    keys += [f"{f} {re.sub(r'[.](w|n)$', '', mn)} {tgt} [{q}]" for q in live]
                 elif held: dead.append(f"{f} 0x{base + a:08x} -> {ck[1]}: {', '.join(held)}")
                 # C2 F0b (the read's answer 3): an argument the stack reading leaves unread passes the check above
                 # (the source rule is the backstop); counted, listed, and held to the number read by hand
@@ -1607,9 +1757,22 @@ def masked_check(b, r):
             f"tested against IDLE ({idle}, the store writes ACTIVE) or ACTIVE ({active}, the store writes IDLE), the "
             f"store on the equal side", nx > 0 and not shapes, "; ".join(shapes) or "no exclusive store to the word")
     if dead: r.note(f"the word's address left in a register the callee does not read ({len(dead)}): " + "; ".join(dead))
+    # C2 F2 (C2-decisions H.2): a call whose callee was read at instruction level and never stores through the register
+    # is held, by its function, target and register, in WORD_ARGS_READ beside the pin (the reading in DAMAGE.md); the
+    # check FAILS on any other such call and when the build's set differs from the record's
+    wr = b.get("word_args")
+    held_by_hand = sorted(k for k in keys if wr is not None and k in wr[2])
+    if held_by_hand: r.note(f"the word's address in an argument register at a call whose callee was read at instruction level "
+                            f"and never stores through it (WORD_ARGS_READ, DAMAGE.md): " + "; ".join(held_by_hand))
+    want = sorted(wr[2]) if wr is not None else []
     r.check(f"no call is made with the busy word's address in an argument register ({ncalls} calls and tail calls read, "
-            f"r0-r3 on every path; C1-R6 A6-1)", not passed,
-            "; ".join(passed) + " — the callee writes the word as through a base pointer, which step 8 does not place")
+            f"r0-r3 on every path; C1-R6 A6-1), other than the {len(want)} read at instruction level at pin "
+            f"{wr[1][:8] if wr else '-'}… (WORD_ARGS_READ; C2-decisions H.2)", sorted(keys) == want and (wr is None or wr[0] == len(want)),
+            ("not in the record: " + "; ".join(sorted(set(keys) - set(want))) + " (" + "; ".join(passed) + ") — the callee "
+             "may write the word as through a base pointer, which step 8 does not place: read it at instruction level, or "
+             "change the source" if set(keys) - set(want) else "") +
+            ("; the record names what the build does not have: " + "; ".join(sorted(set(want) - set(keys))) if set(want) - set(keys) else "") +
+            ("" if len(keys) == len(set(keys)) else "; a site appears more than once: " + "; ".join(keys)))
     rec = b.get("unread_args")
     if rec is None: r.note(f"{len(unread)} call argument(s) the stack reading leaves unread: " + "; ".join(unread))
     else:
@@ -1823,14 +1986,15 @@ def step8_text(fns):
     return "\n".join(f"{rows[0][0]:08x} <{name}>:\n" + "".join(f"{a:8x}: \t{mn}\t{ops}\n" for a, mn, ops in rows)
                      for name, rows in fns)
 
-def step8_fails(module, plant_rows=None, name="plant", record=None):
+def step8_fails(module, plant_rows=None, name="plant", record=None, word=None):
     """The checks `module`'s step 8 FAILS on STEP8_BASE plus one plant (its printing kept out of the way); `record`, the
-    unread call arguments' number as UNREAD_ARGS gives it (C2 F0b)."""
+    unread call arguments' number as UNREAD_ARGS gives it (C2 F0b); `word`, the A6-1 sites read by hand as WORD_ARGS_READ
+    gives them (C2 F2)."""
     import io, contextlib
     r = module.Report()
     with contextlib.redirect_stdout(io.StringIO()):
         module.masked_check({"dis": step8_text(STEP8_BASE + ([(name, plant_rows)] if plant_rows else [])), "base": 0,
-                             "busy": (0xd88, 1), "unread_args": record}, r)
+                             "busy": (0xd88, 1), "unread_args": record, "word_args": word}, r)
     return r.fails
 
 def selftest():
@@ -1904,8 +2068,77 @@ def selftest():
     fl = F([(0x0, "mov", "r1, r0"), (0x2, "vmov", "r2, r1, d0"), (0x6, "svc", "#0x0"), (0x8, "bx", "lr")])
     t("limit 4: a vmov to two core registers writes the second", {v[0] for v in fl.values(2, "r1")}, {"unknown"})
     t("limit 4: an svc writes r0", {v[0] for v in fl.values(3, "r0")}, {"unknown"})
+    # C2 F2: step 6's named new site — the one new site named passes; its entry removed, a second site, or a name with
+    # no such site FAILS
+    t("C2 F2: step 6: the one new site 0x00443FB0, named, passes", new_site_problems([0x00443FB0], NAMED_NEW_SITES), ([], []))
+    t("C2 F2: step 6: its entry removed FAILS it", new_site_problems([0x00443FB0], {}), ([0x00443FB0], []))
+    t("C2 F2: step 6: a second new site FAILS", new_site_problems([0x00443FB0, 0x00450000], NAMED_NEW_SITES), ([0x00450000], []))
+    t("C2 F2: step 6: a name the build lacks FAILS", new_site_problems([], NAMED_NEW_SITES), ([], [0x00443FB0]))
+    # C2 F2: the input hook's exits, on the hook as clang lays it out (the candidate's object, 2026-11-18) and on plants
+    for name, rows, want in HOOK_PLANTS:
+        got = input_hook_exits({INPUT_HOOK: rows})
+        t(f"C2 F2: the hook's exits: {name}: " + (f"FAILS `{want}…`" if want else "passes"),
+          any(want in p for p in got[0]) if want else got, True if want else ([], 1))
+    # C2 F2 (C2-decisions H.2): the A6-1 sites read by hand are held as a set beside the pin — the word's address in r3 at
+    # a call through a register to the stock flush passes only with the record naming it, and FAILS when it names another
+    rows = [(0x40, "addw", "r3, r0, #0xd88"), (0x44, "movw", "r1, #0x510f"), (0x48, "movt", "r1, #0x47"), (0x4c, "blx", "r1"),
+            (0x4e, "bx", "lr")]
+    key = "plant_word blx 0x0047510f [r3]"
+    t("C2 F2: an A6-1 site with no record: step 8 FAILS `no call is made…`",
+      any(f.startswith(_CALLWORD) for f in step8_fails(me, rows, "plant_word")), True)
+    t("C2 F2: the same site held in the record: step 8 passes", step8_fails(me, rows, "plant_word", word=(1, "-", (key,))), [])
+    t("C2 F2: a record naming another site: step 8 FAILS `no call is made…` (the set differs)",
+      any(f.startswith(_CALLWORD) for f in step8_fails(me, rows, "plant_word", word=(1, "-", ("plant_word blx 0x0047510f [r2]",)))), True)
+    t("C2 F2: a record naming a site the build lacks: step 8 FAILS `no call is made…`",
+      any(f.startswith(_CALLWORD) for f in step8_fails(me, None, word=(1, "-", (key,)))), True)
+    # C2 F2: step 7's 1 KiB plant (C1's F3 form) on the candidate's figures: Damage's chain under the copy hook, 588 B,
+    # within the stock copy's 1,512 B; with 1 KiB more in damage_engine_present's frame it is not
+    fr = {HOOK: (40, "static"), ENGINE_FN: (96, "static"), "damage_motion_paint": (272, "static"),
+          "damage_motion_source": (128, "static"), "damage_render_scaled": (92, "static")}
+    calls = {HOOK: {ENGINE_FN}, ENGINE_FN: {"damage_motion_paint"}, "damage_motion_paint": {"damage_motion_source"},
+             "damage_motion_source": {"damage_render_scaled"}}
+    t("C2 F2: step 7: the engine's chain, 588 B, is within the stock copy's chain", static_chain(ENGINE_FN, calls, fr)[0] <= STOCK_COPY_CHAIN, True)
+    fr[ENGINE_FN] = (96 + 1024, "static")
+    t("C2 F2: step 7: a planted 1 KiB array in damage_engine_present takes it past (the check FAILS)",
+      static_chain(ENGINE_FN, calls, fr)[0] <= STOCK_COPY_CHAIN, False)
     print(f"selftest: {sum(ok)} of {len(ok)} pass")
     return 0 if all(ok) else 1
+
+# C2 F2: the input hook as clang 22 lays it out in the candidate (2026-11-18), and plants of the exit check's failures.
+HOOK_BASE = [
+    (0x0, "push", "{r4, r5, r7, lr}"), (0x2, "movw", "r2, #0x1004"), (0x6, "movw", "r3, #0x6270"), (0xa, "movt", "r2, #0xe000"),
+    (0xe, "movt", "r3, #0x202a"), (0x12, "ldr", "r2, [r2]"), (0x14, "ldr", "r5, [r3]"), (0x16, "mov", "r3, r5"),
+    (0x18, "bfc", "r3, #2, #21"), (0x1c, "cmp.w", "r3, #0x20000000"), (0x20, "bne", "0x56 <damage_input_hook+0x56>"),
+    (0x22, "ldr", "r3, [r5]"), (0x24, "movw", "r4, #0xee6e"), (0x28, "movt", "r4, #0xc0ff"), (0x2c, "cmp", "r3, r4"),
+    (0x2e, "bne", "0x56 <damage_input_hook+0x56>"), (0x30, "movw", "r4, #0x4a34"), (0x34, "movw", "r3, #0x1830"),
+    (0x38, "movt", "r4, #0x2007"), (0x3c, "ldr", "r3, [r5, r3]"), (0x3e, "ldr", "r4, [r4]"), (0x40, "subs", "r3, r3, r4"),
+    (0x42, "cmp", "r3, #0x0"), (0x44, "bgt", "0x56 <damage_input_hook+0x56>"), (0x46, "mov", "r4, r0"), (0x48, "mov", "r0, r5"),
+    (0x4a, "mov", "r5, r1"), (0x4c, "mov", "r1, r4"), (0x4e, "bl", "0x64 <damage_input_fire>"), (0x52, "mov", "r0, r4"),
+    (0x54, "mov", "r1, r5"), (0x56, "movw", "r2, #0x2d87"), (0x5a, "movt", "r2, #0x44"), (0x5e, "pop.w", "{r4, r5, r7, lr}"),
+    (0x62, "bx", "r2")]
+def _hook(edit):
+    rows = list(HOOK_BASE)
+    for at, new in edit:
+        k = next(j for j, x in enumerate(rows) if x[0] == at)
+        rows[k:k + 1] = new
+    return rows
+HOOK_PLANTS = [
+    ("the hook as built", HOOK_BASE, None),
+    # an early `return 0` when the length is 0, ahead of the stock call (the spec's plant)
+    ("a planted early return", _hook([(0x2, [(0x2, "cbnz", "r1, 0x5 <damage_input_hook+0x5>"), (0x3, "pop", "{r4, r5, r7, pc}"),
+                                            (0x5, "movw", "r2, #0x1004")])]), "a return"),
+    # the record handed on is the context, not the record (the restore of r0 dropped)
+    ("r0 not restored after the fire", _hook([(0x52, [(0x52, "nop", "")])]), "r0 is not the entry's r0"),
+    # the length handed on is another value
+    ("r1 changed", _hook([(0x54, [(0x54, "movs", "r1, #0xa")])]), "r1 is not the entry's r1"),
+    # the frame kept: the tail call made with lr still pushed
+    ("the frame not released", _hook([(0x5e, [(0x5e, "pop.w", "{r4, r5, r7}")])]), "the frame is not released"),
+    # another target
+    ("a tail call of another address", _hook([(0x56, [(0x56, "movw", "r2, #0x2d89")])]), "not 0x00442d87"),
+    # the dispatcher called, then a return
+    ("the dispatcher called, not tail-called", _hook([(0x5e, [(0x5e, "blx", "r2"), (0x60, "pop", "{r4, r5, r7, pc}")]),
+                                                      (0x62, [])]), "a return"),
+]
 
 if __name__ == "__main__":
     sys.exit(selftest() if sys.argv[1:] == ["--selftest"] else main(sys.argv[1:]))

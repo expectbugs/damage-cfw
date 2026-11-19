@@ -56,7 +56,7 @@ C1 (Damage FIRMWARE.md §5; the build's instruments stage, 2026-11-16). Three ki
              a list of exact edits (each `old` must occur exactly once in the pristine source, or
              the entry fails loudly at `--list` and before any run).
 An EXTRA entry marked `arm` also runs `tools/verify.py` step 8 (the masked section, read in the ARM
-build of the copy's sources): the host has no interrupts and its mask is a no-op (CFW_HOST), so a
+build of the copy's sources; since C2 F2 with WORD_ARGS_READ, and the input hook's exit check of step 6): the host has no interrupts and its mask is a no-op (CFW_HOST), so a
 mutant of the section is visible only there; such an entry counts as caught when either the host
 gates or step 8 react, and both verdicts are printed. Before any mutant the unmutated copy must pass every
 gate the run uses (a red base would make every mutant "caught"); the run stops if it does not.
@@ -69,15 +69,19 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SOURCES = ["damage_draw.c", "damage_ext.c", "texture_cache.c", "zlib_glue.c",
            # C1: the engine, and every other .c the build changed (cfw_context.h, malloc.h, texture_cache.h and
            # patches_main.c hold declarations and includes only)
-           "damage_motion.c", "cfw_context.c", "malloc.c", "settings_ext.c"]
+           "damage_motion.c", "cfw_context.c", "malloc.c", "settings_ext.c",
+           # C2 (Damage FIRMWARE.md §6): the input hook and mode 27; debug.c for the overlay's context (C2 F2)
+           "damage_input.c", "debug.c"]
 # a guard and its refusal on one line: `if (COND) { [call(...); ...] damage_refuse(...); return -1; }  [/* ... */]`
 GUARD = re.compile(r"^(\s*)if\s*\((?P<cond>.+?)\)\s*\{\s*(?:[A-Za-z_]\w*\([^;{}]*\)\s*;\s*)*"
                    r"damage_refuse\([^;]*\)\s*;\s*return\s+-1\s*;\s*\}\s*(?:/\*.*?\*/\s*)?$")
-# a validator's one-line check: `if (COND) return 0;  [/* ... */]`, only inside CHECK_FUNCS
-CHECK = re.compile(r"^(\s*)if\s*\((?P<cond>.+)\)\s*return\s+0\s*;\s*(?:/\*.*?\*/\s*)?$")
+# a validator's one-line check: `if (COND) return 0;  [/* ... */]`, only inside CHECK_FUNCS; C2 F2: or `return DMG_x;`,
+# the input fire's one-line refusals and edge (damage_input.c: §6.2 steps 7-11, its reason the value returned)
+CHECK = re.compile(r"^(\s*)if\s*\((?P<cond>.+)\)\s*return\s+(?:0|DMG_[A-Z0-9_]+)\s*;\s*(?:/\*.*?\*/\s*)?$")
 CHECK_FUNCS = {"damage_motion.c": ("damage_motion_name_record", "damage_motion_walk", "damage_motion_areas",
                                    "damage_motion_backdrops", "damage_motion_values", "damage_motion_captures",
-                                   "damage_motion_shape")}
+                                   "damage_motion_shape", "damage_motion_scale_ok"),
+               "damage_input.c": ("damage_input_decide", "damage_input_params")}
 # a call in a condition: a name followed by `(` (not `sizeof`); a cast's `)(` does not match
 CALL = re.compile(r"\b(?!sizeof\b)[A-Za-z_]\w*\s*\(")
 
@@ -96,8 +100,8 @@ def STALE_KEPT(call):
     """A close whose stale mark is put back: the instance still closes (and notifies), the mark does not move."""
     return "{ uint8_t s_ = ctx->dmg_panel_stale; " + call + " ctx->dmg_panel_stale = s_; }"
 
-M, D, Z, E, TC, CC, SE = ("damage_motion.c", "damage_draw.c", "zlib_glue.c", "damage_ext.c", "texture_cache.c",
-                          "cfw_context.c", "settings_ext.c")
+M, D, Z, E, TC, CC, SE, I = ("damage_motion.c", "damage_draw.c", "zlib_glue.c", "damage_ext.c", "texture_cache.c",
+                             "cfw_context.c", "settings_ext.c", "damage_input.c")
 EXTRA = [
     # -- the busy word (§5.11 row 3; COMMON's bound; C1-R1 C.11) --
     X("claim-exchange", M, [("return __atomic_compare_exchange_n(&ctx->eng_busy, &seen, (uint8_t)DMG_BUSY_ACTIVE, 0,\n"
@@ -146,19 +150,19 @@ EXTRA = [
       "an FB_RELEASE after a lapse already settled ends the instances (with the cache kept)",
       "nothing named: a PLAY after the settled lapse needs a lease, and the new acquire is a release point too"),
     # -- the ui_task's side of mode 26 (§5.5, §5.8) --
-    X("present-under-word", M, [("    damage_motion_apply(ctx, shadow, &m, rl);\n    damage_engine_letdown(ctx);",
-                                 "    damage_motion_apply(ctx, shadow, &m, rl);"),
-                                ("    if (present) present_shadow(state, PANEL_W, PANEL_H, rl);\n    return 0;\n}",
-                                 "    if (present) present_shadow(state, PANEL_W, PANEL_H, rl);\n    damage_engine_letdown(ctx);\n"
-                                 "    return 0;\n}")],
+    X("present-under-word", M, [("    else damage_motion_apply(ctx, shadow, &m, rl);\n    damage_engine_letdown(ctx);",
+                                 "    else damage_motion_apply(ctx, shadow, &m, rl);"),
+                                ("    if (present && show) present_shadow(state, PANEL_W, PANEL_H, rl);\n    return 0;\n}",
+                                 "    if (present && show) present_shadow(state, PANEL_W, PANEL_H, rl);\n    damage_engine_letdown(ctx);\n"
+                                 "    return 0;\n}")],   # C2 F2: follows C2's lines (the answers' branches, SETTLE's `show`)
       "the word let down before the message's present is queued",
       "T 'step 1 is drawn by the PLAY's own present'; v3-play (step 1 on the panel at the PLAY)"),
-    X("ui-sends-before-present", M, [("    if (m.sub != DMG_MOTION_CLOSE) DMG_OS_FLAGS_SET(ctx->eng_flags, DMG_ENG_FLAG_BIT);",
+    X("ui-sends-before-present", M, [("    if (m.sub == DMG_MOTION_PLAY || m.sub == DMG_MOTION_RETARGET) DMG_OS_FLAGS_SET(ctx->eng_flags, DMG_ENG_FLAG_BIT);",
                                       "    damage_motion_send_ui(ctx);\n"
-                                      "    if (m.sub != DMG_MOTION_CLOSE) DMG_OS_FLAGS_SET(ctx->eng_flags, DMG_ENG_FLAG_BIT);")],
+                                      "    if (m.sub == DMG_MOTION_PLAY || m.sub == DMG_MOTION_RETARGET) DMG_OS_FLAGS_SET(ctx->eng_flags, DMG_ENG_FLAG_BIT);")],
       "the ui_task's notify captures sent at the end of image_worker, after the present is queued (A.2, R1.20d)",
       "T 'the order of sends within one message is the host's'; v3-mech 19, v3-rulings 41"),
-    X("worker-sends-nothing", Z, [("    if (ctx && ctx->eng_ui_mask) damage_motion_send_ui(ctx);", "")],
+    X("worker-sends-nothing", Z, [("    if (ctx && (ctx->eng_ui_mask || ctx->eng_commit_mask)) damage_motion_send_ui(ctx);", "")],
       "the captured outcome-1/2 bodies sent at all",
       "every outcome-1/2 body in T and the N of v3 vectors"),
     X("busy-refusal-no-notify", Z, [("            if ((src[0] & 0x7fu) == 26u) {           /* a motion message refused",
@@ -382,11 +386,11 @@ EXTRA = [
       "the claim (14) before DRAW2 (9)", "unknown: needs DRAW2 off AND the word held (T's `eng claim`)"),
     X("order-draw2-engine", M, [("swap", "if (!(flags & DMG_FLAG_DRAW2))", "if (!(flags & DMG_FLAG_ENGINE))")],
       "DRAW2 (9) before ENGINE (15)", "T 'DRAW2 (9) with ENGINE armed alone' / 'ENGINE (15) with DRAW2 armed alone'"),
-    X("order-engine-sub", M, [("swap", "if (!(flags & DMG_FLAG_ENGINE))", "if (m->sub > DMG_MOTION_CLOSE)")],
+    X("order-engine-sub", M, [("swap", "if (!(flags & DMG_FLAG_ENGINE))", "if (m->sub > DMG_MOTION_SETTLE)")],
       "ENGINE (15) before the sub (12)", "unknown: needs an unknown sub with ENGINE off"),
-    X("order-sub-closeslot", M, [("swap", "if (m->sub > DMG_MOTION_CLOSE)", "if (m->sub == DMG_MOTION_CLOSE && m->slot >= DMG_ENG_SLOTS")],
+    X("order-sub-closeslot", M, [("swap", "if (m->sub > DMG_MOTION_SETTLE)", "if (m->sub == DMG_MOTION_CLOSE && m->slot >= DMG_ENG_SLOTS")],
       "the sub (12) before a CLOSE's slot (12)", "expected equivalent: disjoint conditions, one reason"),
-    X("order-closeslot-slot", M, [("move", "if (m->slot >= DMG_ENG_SLOTS) {", "if (m->sub > DMG_MOTION_CLOSE)")],
+    X("order-closeslot-slot", M, [("move", "if (m->slot >= DMG_ENG_SLOTS) {", "if (m->sub > DMG_MOTION_SETTLE)")],
       "a CLOSE's slot (0..3 or 0xFF) before the PLAY/RETARGET slot (0..3): CLOSE 0xFF is accepted",
       "any CLOSE 0xFF (T 'a live keyframe ...'? v3-close)"),
     X("order-slot-period", M, [("swap", "if (m->slot >= DMG_ENG_SLOTS) {", "if (m->sub == DMG_MOTION_PLAY && (src[3] < DMG_PERIOD_MIN")],
@@ -417,6 +421,117 @@ EXTRA = [
     X("order-captures-start", M, [("move", "!damage_motion_captures(ctx, &m->cand)", "if (!damage_engine_start(ctx))")],
       "a PLAY's capture range (5) before the thread at first use (11)",
       "T 'the capture range (5): past the cache (with the thread's flags failing too)'"),
+    # -- C2 (Damage FIRMWARE.md §6; the build spec's section 5; C2 F2): the hook and the fire --
+    X("seq-after-lease", I, [("    a.seq = __atomic_add_fetch(&ctx->bind_seq, (uint16_t)1u, __ATOMIC_SEQ_CST);   /* step 4: S, whatever follows */\n", ""),
+                             ("    } else {\n        damage_bind_entry en = ctx->bind_entry[e];",
+                              "    } else {\n        a.seq = __atomic_add_fetch(&ctx->bind_seq, (uint16_t)1u, __ATOMIC_SEQ_CST);\n"
+                              "        damage_bind_entry en = ctx->bind_entry[e];")],
+      "S taken at the entry match, before the lease and the claim (§6.2 step 4; C2-focus 1(b) 2)",
+      "T 'the lease lapsed at the fire: refused 3 ... carrying S'"),
+    X("fire-letdown-after-send", I, [("        DMG_HOST_DOOR();\n        damage_engine_letdown(ctx);                                             /* step 13 */",
+                                      "        DMG_HOST_DOOR();"),
+                                     ("    damage_applied_send(ctx, &a);                                               /* then the report */",
+                                      "    damage_applied_send(ctx, &a);                                               /* then the report */\n"
+                                      "    if (a.full) damage_engine_letdown(ctx);")],
+      "the fire's let-down before its sends and the stock call (§6.2 step 13)", "T '... the word down at its send' (the send stub's door)"),
+    X("115-before-114", I, [("swap", "/* step 15: the captured 114 bodies, */", "/* then the report */")],
+      "the captured 114 bodies sent before the 115 (§6.2 step 15)", "T 'a fire closing a phone instance sends its 114 before the fire's 115'"),
+    X("field38-not-counted", I, [("        ctx->bind_send_fails++;", "        (void)0;")],
+      "a report whose send returns non-zero counted in field 38 (§6.8)", "T 'field 38 ...' (the shim's send-fail switch)"),
+    X("hook-consumes-bound", I, [("    if (ctx != 0) damage_input_fire(ctx, record, c0);\n    return DMG_INPUT_DISPATCH(record, len);",
+                                  "    if (ctx != 0 && ctx->bind_live) { damage_input_fire(ctx, record, c0); return 0x2A; }\n"
+                                  "    return DMG_INPUT_DISPATCH(record, len);")],
+      "every exit of the hook tail-calls the stock dispatcher (§6.2: it never consumes); here a bound table's gesture is "
+      "kept from it, with the host stub's own answer returned", "K in every v4 vector; T's stock-call counts; verify.py's exit "
+      "check in the ARM build", arm=True),
+    X("hook-get", I, [("    customCfwContext *ctx = peekCustomCfwContext();                             /* step 1: peek, never get */",
+                       "    customCfwContext *ctx = getCustomCfwContext();                              /* step 1: peek, never get */")],
+      "the hook finds the context with peek, never get (§6.2)", "T 'with no context the hook makes none'"),
+    X("page-test-removed", I, [("    if (page == 0 || *page != DMG_APP_EVENHUB) return;", "    (void)page;")],
+      "the EvenHub page in front (§6.2 step 3)", "v4-bind (a stock page: no 115); T '... a stock page in front'"),
+    X("tap-17-removed", I, [("    if (en->step == 0 && damage_input_local_in(ctx, en->slot, c)) return DMG_REF_TAP_LOCAL;\n", "")],
+      "a tap fire whose close set holds a local instance refused 17 (§6.2 step 11)", "v4-tap; T '... refused 17'"),
+    X("done-local-not-counted", I, [("        if (o->state == DMG_INST_EMPTY || !o->local) continue;",
+                                     "        if (o->state != DMG_INST_DRAWING || !o->local) continue;")],
+      "a done local counts for 17 as a drawing one (§6.2 step 11, D1)", "T '... still refused 17' (the stock path's done local)"),
+    X("same-slot-close-sends", I, [("        if (i == slot && o->local) { o->state = DMG_INST_EMPTY; ctx->dmg_panel_stale = 1; }\n        else if",
+                                    "        if")],
+      "a fire's close of its own slot's local sends no 114 (§6.2 step 11)", "v4-local; T '... closes the first local instance silently'"),
+    X("report-only-walks", I, [("    if (en->prog4 == DMG_BIND_NONE) return 0;\n", "")],
+      "the report-only entry computes nothing and opens nothing (§6.2)", "v4-tap; T 'report-only entry: outcome 0 ...'"),
+    # -- HOLD and the engine's local flag (§6.4) --
+    X("hold-owes-114", M, [("                if (k == T && !in->local) {", "                if (k == T) {")],
+      "at step T a local instance owes no 114 and stays drawing (HOLD)", "T '... holds: drawing at d = T'; v4-local"),
+    X("hold-turns-done", M, [("                if (k == T && !in->local) {",
+                              "                if (k == T && in->local) in->state = DMG_INST_DONE;\n                if (k == T && !in->local) {")],
+      "HOLD keeps a local instance drawing at d = T (not done)", "T 'HOLD ... field 30's drawing bit'; v4-settle (SETTLE stops held ones)"),
+    X("stock-path-clears-local", M, [("            if (ctx->eng_inst[i].state == DMG_INST_DRAWING) ctx->eng_inst[i].state = DMG_INST_DONE;",
+                                      "            if (ctx->eng_inst[i].state == DMG_INST_DRAWING) { ctx->eng_inst[i].state = DMG_INST_DONE; "
+                                      "ctx->eng_inst[i].local = 0; }")],
+      "the stock path turns a local done and leaves its flag (§5.3, §6.2 step 11)", "T '... a tap fire is still refused 17 by it'"),
+    # -- COMMIT, DISCARD, SETTLE (§6.5) --
+    X("commit-cursor-always", M, [("    if (L->has_newest && L->newest == (uint16_t)m->seq) L->cursor = (uint16_t)m->cursor;",
+                                   "    L->cursor = (uint16_t)m->cursor;")],
+      "COMMIT's cursor written only when S is the list's newest fire", "v4-commit; T '... older than the newest fire keeps the cursor'"),
+    X("commit-newer-ge", M, [("in->local && (int16_t)(uint16_t)(in->tag - m->seq) > 0)", "in->local && (int16_t)(uint16_t)(in->tag - m->seq) >= 0)")],
+      "COMMIT leaves a local tagged NEWER drawing (> 0)", "expected equivalent: a local tagged S is adopted by the branch before"),
+    X("discard-gt", M, [("(int16_t)(uint16_t)(o->tag - seq) >= 0;", "(int16_t)(uint16_t)(o->tag - seq) > 0;")],
+      "DISCARD and SETTLE stop locals tagged AT or after S", "v4-discard; T 'DISCARD ...'"),
+    X("settle-age-signed", M, [("        if ((uint32_t)(now - (o->t0 + (uint32_t)(o->T - 1u) * o->period)) < m->age) continue;",
+                                "        if ((int32_t)(now - (o->t0 + (uint32_t)(o->T - 1u) * o->period)) < (int32_t)m->age - 65536) continue;")],
+      "SETTLE's held age an unsigned 32-bit difference against `age`", "v4-settle; T 'SETTLE ...'"),
+    X("settle-cursor-while-drawing", M, [("    if (m->list != DMG_MOTION_NO_LIST && !drawing) ctx->bind_list",
+                                          "    if (m->list != DMG_MOTION_NO_LIST) ctx->bind_list")],
+      "SETTLE keeps the cursor while a local tagged at or after S still draws", "v4-settle; T '... cursor is kept while ...'"),
+    X("discard-keeps-lost", M, [("    if (m->list != DMG_MOTION_NO_LIST) ctx->bind_list[m->list].cursor = (uint16_t)m->cursor;",
+                                 "    if (m->list != DMG_MOTION_NO_LIST && ctx->bind_list[m->list].cursor != DMG_BIND_LOST) "
+                                 "ctx->bind_list[m->list].cursor = (uint16_t)m->cursor;")],
+      "DISCARD sets the named list's cursor, clearing lost (§6.3, §6.5)", "v4-list (DISCARD restores a lost cursor)"),
+    X("answer-list-as-stored", M, [("(ctx->bind_live ? ctx->bind_list[m->list].count : 0u)", "ctx->bind_list[m->list].count")],
+      "while the table is not live a COMMIT, DISCARD or SETTLE naming a list reads count 0 (C2-decisions I.1)",
+      "T 'after a release point a COMMIT, DISCARD or SETTLE naming list 0 ... reads count 0'"),
+    # -- mode 27 and the table (§6.3) --
+    X("list-refused-not-lost", I, [("        if (count < 1u || count > DMG_BIND_COUNT_MAX) { damage_refuse(src, DMG_REF_VALUE); return -1; }",
+                                    "        if (count < 1u || count > DMG_BIND_COUNT_MAX) { damage_refuse(src, DMG_REF_VALUE); return -1; }\n"
+                                    "        if (ctx->bind_live && ctx->bind_list[src[2]].cursor != DMG_BIND_LOST && ((int32_t)ctx->bind_list[src[2]].cursor + "
+                                    "(int16_t)rd16(src + 7) < 0 || (int32_t)ctx->bind_list[src[2]].cursor + (int16_t)rd16(src + 7) >= (int32_t)count)) "
+                                    "{ damage_refuse(src, DMG_REF_VALUE); return -1; }")],
+      "LIST always applied, an out-of-range cursor lost (0xFFFF), not refused", "v4-list; T 'LIST: ...'"),
+    X("empty-entries-only", I, [("        L->items = DMG_BIND_NONE; L->count = 0; L->cursor = 0; L->pitch = 0; L->mark = 0;\n        L->newest = 0; L->has_newest = 0;",
+                                 "        (void)L;")],
+      "the first mode 27 after a release point empties every list too", "v4-list; T '... empties every entry and list first'"),
+    X("slot-taken-as-stored", I, [("uint32_t list, uint32_t slot) {\n    if (!ctx->bind_live) return 0;\n", "uint32_t list, uint32_t slot) {\n")],
+      "while the table is not live mode 27's one-slot-per-list check reads no entry (C2-decisions I.1)",
+      "T 'a re-staging after a release point that binds list 0 to another slot ... is taken'"),
+    X("mode27-no-claim", I, [("    if (!damage_engine_claim(ctx)) { damage_refuse(src, DMG_REF_BUSY); return -1; }\n    int r = damage_bind_check(ctx, src);",
+                              "    int r = damage_bind_check(ctx, src);")],
+      "mode 27 claims the engine word (14) and writes under it", "v4-fail (mode 27 refused 14); T 'mode 27's order'"),
+    X("idle-keeps-bind-live", M, [("        ctx->bind_live = 0;                              /* C2",
+                                   "        if (op == DMG_ENG_SETTLE) ctx->bind_live = 0;    /* C2")],
+      "a release point on an IDLE word makes the table not live (§6.3 the empty table)",
+      "T 'a release point makes the table not live ...'"),
+    X("settle-keeps-seq", M, [("        ctx->bind_seq = 0;                               /* and S",
+                               "        if (op != DMG_ENG_SETTLE) ctx->bind_seq = 0;     /* and S")],
+      "the holder's settlement sets S to 0 (§6.8)", "T 'a release point landing while a fire holds the word ... S 0'"),
+    # -- mode 28 and the scaled DRAW (§6.6; C2 F2) --
+    X("vscale-row-2r", D, [("    return ((2u * r + 1u) * h) / (2u * H);", "    return ((2u * r) * h) / (2u * H);")],
+      "the row map (2r + 1)·h / (2H)", "T 'H 3 of a 6x5 record ...' (mode 28's pixels); v4-vscale"),
+    X("vscale-h-after-record", D, [("move", "if (scaled && (H < 1u || H > DMG_IMAGE2_MAX_H))", "if (!damage_image2_at(ctx, off, &img)) { damage_refuse(src, DMG_REF_RECORD)")],
+      "mode 28's H (12) before the record (5)", "T '... H 0 and a record past the cache (12)'; v4-vscale"),
+    X("anchor-centre-no-shift", M, [("    if (anchor == DMG_ANCHOR_CENTRE) return (h - H) >> 1;", "    if (anchor == DMG_ANCHOR_CENTRE) return (h - H);")],
+      "the centre anchor y + ((h - H) >> 1)", "T 'h0 2, h1 3, anchor 1 ...'; v4-vscale-draw"),
+    X("restart-h-from-h0", M, [("            int32_t h0 = from && f->h != 0u ? (int32_t)f->h : (int32_t)g->h0;",
+                                "            int32_t h0 = (int32_t)g->h0;")],
+      "a RETARGET's scaled DRAW moves from the rows this lens last drew", "T 'from 2 rows drawn to h1 10 ...'"),
+    X("restart-h-not-recorded", M, [("tr->last.h = (uint16_t)rows; ", "")],
+      "the rows a DRAW was drawn tall kept as its restart state", "T 'from 2 rows drawn to h1 10 ...'"),
+    X("restart-h-low-clamp", M, [("            if (e->H < 1) e->H = 1;\n", "")],
+      "H clamped to 1 on RETARGET's restart path", "T 'from 2 rows drawn to h1 10 ... clamped to 1 row'"),
+    X("restart-h-high-clamp", M, [("            if (e->H > (int32_t)DMG_IMAGE2_MAX_H) e->H = (int32_t)DMG_IMAGE2_MAX_H;\n", "")],
+      "H clamped to 2048 on RETARGET's restart path", "unknown: no pin (an overshoot past 2048 on a restart; read in the source)"),
+    X("overlay-get", "debug.c", [("    if (ctx == 0) return;\n\n    char line[96];", "    ctx = getCustomCfwContext();\n    if (ctx == 0) return;\n\n    char line[96];")],
+      "the overlay takes the caller's context, never a get (C2 F2)", "verify.py step 8's A6-1 check in the ARM build (the engine's "
+      "preserve path hands its r3 to a get's allocation again)", arm=True),
 ]
 
 
@@ -546,7 +661,12 @@ def run_masked(work):
         if dis.returncode != 0:
             return None, "llvm-objdump failed: " + dis.stderr.strip()[-200:]
         busy = vm.probe_field(pathlib.Path(td), build, vm.BUSY_FIELD, r)
-        vm.masked_check({"dis": dis.stdout, "base": 0, "busy": busy}, r)
+        # C2 F2: with the A6-1 sites read by hand (WORD_ARGS_READ), as verify.py's main passes them; and the input hook's
+        # exit check (§6.2: it never consumes), which also reads only the ARM build
+        vm.masked_check({"dis": dis.stdout, "base": 0, "busy": busy, "word_args": getattr(vm, "WORD_ARGS_READ", None)}, r)
+        if hasattr(vm, "input_hook_exits"):
+            probs, _ = vm.input_hook_exits(vm.parse_dis(dis.stdout))
+            r.check("every exit of the input hook is the stock dispatcher's tail call", not probs, "; ".join(probs))
     if r.fails:
         return True, "step 8 FAILS: " + "; ".join(f[:110] for f in r.fails)
     return False, ""
