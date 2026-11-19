@@ -122,7 +122,8 @@ typedef struct {
     uint8_t  local;               /* C2: opened by a bound fire (FIRMWARE.md §6.4): never written into the shadow, holds
                                    * at step T; cleared by a COMMIT's adoption, or a new instance in the slot. Meaningful
                                    * only while the state is not EMPTY */
-    uint8_t  spare[2];
+    uint8_t  entry_timed;         /* C2: the cycle counter ran at the hook's entry (entry_dwt is a stamp, field 37) */
+    uint8_t  spare;
     uint16_t prog4;               /* the program record (off4) */
     uint16_t tag;
     uint16_t cap4;                /* the PLAY's capture offset (off4) */
@@ -405,7 +406,7 @@ typedef struct {
     volatile uint8_t bind_live;             /* 0 when the context is made and after every release point (one store
                                              * in damage_engine_decide); the first mode 27 accepted while it is 0
                                              * empties every entry and list, then sets it (§6.3) */
-    uint8_t  bind_fire_us_seen;             /* field 37 is sent once a fire drew this boot */
+    uint8_t  bind_fire_us_seen;             /* field 37 is sent once a fire drew this boot, timed (0: the last one was not) */
     uint8_t  eng_commit_mask;               /* bit n (0..3): eng_commit[n] holds a COMMIT's outcome-3 body */
     uint8_t  bind_spare;
     volatile uint16_t bind_seq;             /* S: one atomic add per matched event; 0 after every release point */

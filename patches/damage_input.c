@@ -176,14 +176,15 @@ static void damage_bind_apply(customCfwContext *ctx, const uint8_t *src) {
 }
 
 /* Mode 27, from image_dispatch: no shadow needed, nothing presented (in a batch the batch presents). Order:
- * length (1) -> a self-test step (8, the re-check on the byte that dispatches, as mode 26's) -> the lease (3)
- * -> the word (14) -> the checks above. Every exit after the claim lets the word down. */
+ * length (1) -> the lease (3) -> the word (14) -> the checks above. A self-test step refuses mode 27 (8) before it gets
+ * here: the step's own list for its top level (damage_ext.c), image_dispatch's re-check of the dispatching byte for a
+ * batch inside it (zlib_glue.c); the copy of that re-check this function held could not be reached and was removed (the
+ * fork's first review pass, F8). Every exit after the claim lets the word down. */
 static int damage_op_bind(uint8_t *state, const uint8_t *src, uint32_t srclen, int present, void *rl) {
     (void)state; (void)present; (void)rl;
     customCfwContext *ctx = getCustomCfwContext();
     if (ctx == 0 || src == 0 || srclen < 1u) return -1;
     if (srclen != damage_bind_need(src, srclen)) { damage_refuse(src, DMG_REF_LENGTH); return -1; }
-    if (ctx->dmg_st_active) { damage_refuse(src, DMG_REF_MODE); return -1; }
     if (!cfw_fb_lease_active()) { damage_refuse(src, DMG_REF_NO_LEASE); return -1; }
     if (!damage_engine_claim(ctx)) { damage_refuse(src, DMG_REF_BUSY); return -1; }
     int r = damage_bind_check(ctx, src);
@@ -228,7 +229,7 @@ typedef struct {
     uint32_t event_id, uptime, us;
     uint16_t seq, dev, cursor, prog4;
     int16_t  P[4];
-    uint8_t  entry, outcome, reason, list, slot, mark, full, params;
+    uint8_t  entry, outcome, reason, list, slot, mark, full, params, timed;   /* timed: field 16 measured (F7) */
 } damage_applied;
 
 static unsigned damage_applied_encode(const damage_applied *a, unsigned char *b) {
@@ -248,10 +249,8 @@ static unsigned damage_applied_encode(const damage_applied *a, unsigned char *b)
         }
     }
     k += damage_put_varint_field(b + k, 15, a->uptime);
-    if (a->full) {
-        k += damage_put_varint_field(b + k, 16, a->us);
-        k += damage_put_varint_field(b + k, 17, a->mark);
-    }
+    if (a->full && a->timed) k += damage_put_varint_field(b + k, 16, a->us);   /* omitted when the counter did not run */
+    if (a->full) k += damage_put_varint_field(b + k, 17, a->mark);
     return k;
 }
 
@@ -351,12 +350,13 @@ static uint32_t damage_input_decide(customCfwContext *ctx, const damage_bind_ent
 
 /* Step 12: the local instance (§6.4) — tag S, t0 now, d 0, the entry's period, the program's T, its first read
  * range from the walk, no capture range, the hook's entry stamp; END is not written, the shadow is not touched. */
-static void damage_input_open(customCfwContext *ctx, uint32_t slot, damage_instance *c, uint32_t seq, uint32_t c0) {
+static void damage_input_open(customCfwContext *ctx, uint32_t slot, damage_instance *c, uint32_t seq, uint32_t c0,
+                              uint32_t timed) {
     damage_instance *in = &ctx->eng_inst[slot];
     for (uint32_t t = 0; t < c->tracks; t++) { c->track[t].cap4 = DMG_NO_CAPTURE; c->track[t].last.set = 0; }
     c->cap_lo = 0; c->cap_hi = 0;
     c->tag = (uint16_t)seq; c->ordinal = 0; c->end_crc = 0; c->d = 0; c->drawn = 0; c->folded = 0; c->step_us_max = 0;
-    c->local = 1; c->entry_dwt = c0;
+    c->local = 1; c->entry_dwt = c0; c->entry_timed = (uint8_t)timed;
     c->state = DMG_INST_EMPTY;
     c->t0 = FW_MS_TICK;
     in->state = DMG_INST_EMPTY;
@@ -366,7 +366,8 @@ static void damage_input_open(customCfwContext *ctx, uint32_t slot, damage_insta
 
 /* The fire (§6.2 steps 2-15) on this lens's ui_task, inside the hook. Every exit after the claim lets the word
  * down before any send and before the stock call; no send, allocation or free while the word is held. */
-static __attribute__((noinline)) void damage_input_fire(customCfwContext *ctx, const uint8_t *record, uint32_t c0) {
+static __attribute__((noinline)) void damage_input_fire(customCfwContext *ctx, const uint8_t *record, uint32_t c0,
+                                                        uint32_t timed) {
     uint8_t rec[DMG_RECORD_BYTES];
     damage_motion_copy(rec, record, DMG_RECORD_BYTES);
     uint32_t dev = (uint32_t)rec[0] | (uint32_t)rec[1] << 8;
@@ -394,7 +395,7 @@ static __attribute__((noinline)) void damage_input_fire(customCfwContext *ctx, c
         uint32_t r = damage_input_decide(ctx, &en, L, &c, &a);
         if (r == 0 && en.prog4 != DMG_BIND_NONE) {                              /* steps 11-12: close, open */
             damage_input_close_set(ctx, en.slot, &c);
-            damage_input_open(ctx, en.slot, &c, a.seq, c0);
+            damage_input_open(ctx, en.slot, &c, a.seq, c0, timed);
             L->newest = a.seq; L->has_newest = 1;
             L->cursor = (uint16_t)((int32_t)L->cursor + en.step);
             opened = 1;
@@ -406,6 +407,7 @@ static __attribute__((noinline)) void damage_input_fire(customCfwContext *ctx, c
         a.list = en.list; a.slot = en.slot; a.cursor = L->cursor; a.mark = L->mark; a.prog4 = en.prog4;
         DMG_HOST_DOOR();
         damage_engine_letdown(ctx);                                             /* step 13 */
+        a.timed = (uint8_t)(timed && damage_dwt_running());                     /* field 16 only when the counter ran */
         a.us = damage_engine_us(ctx, c0);                                       /* field 16: entry to the let-down */
     }
     if (opened) DMG_OS_FLAGS_SET(ctx->eng_flags, DMG_ENG_FLAG_BIT);             /* step 14: the thread draws step 1 */
@@ -413,10 +415,14 @@ static __attribute__((noinline)) void damage_input_fire(customCfwContext *ctx, c
     damage_applied_send(ctx, &a);                                               /* then the report */
 }
 
-/* The hook (§6.2), from the patched site. One return: the stock dispatcher with the unchanged record and length. */
+/* The hook (§6.2), from the patched site. One return: the stock dispatcher with the unchanged record and length. With
+ * no context it is the peek and the stock call, nothing before them; the entry stamp (fields 16, 37) is taken once a
+ * context is found, with whether the cycle counter runs (the fork's first review pass, F7). */
 int damage_input_hook(const uint8_t *record, uint32_t len) {
-    uint32_t c0 = DMG_DWT_CYCCNT;                                               /* the hook's entry (fields 16, 37) */
     customCfwContext *ctx = peekCustomCfwContext();                             /* step 1: peek, never get */
-    if (ctx != 0) damage_input_fire(ctx, record, c0);
+    if (ctx != 0) {
+        uint32_t timed = damage_dwt_running();
+        damage_input_fire(ctx, record, DMG_DWT_CYCCNT, timed);
+    }
     return DMG_INPUT_DISPATCH(record, len);                                     /* step 16 */
 }

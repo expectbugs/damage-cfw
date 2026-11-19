@@ -1048,10 +1048,19 @@ def bind_checks(check, kf):
           (g[1][0] - g[0][0], g[1][2] - g[0][2], g[2][0] - g[1][0], g[2][2] - g[1][2], rcs(lines)[-6:], refs,
            bentries(lines)[0][0], bentries(lines)[1][0]),
           (0, 0, 1, 1, [0, 0, 0, -1, -1, 0], [(27, 8), (27, 8)], 1, 0))
+    # C2 F2's fix round (the first review pass, F6): an unknown sub is 3 bytes, so without its guard the SET checks would
+    # read the 20 bytes after it — here a batch's trailing bytes laid out as a valid scroll entry's tail
+    tail = bytes([ANY, 4, 0, 1, 0, 34]) + struct.pack("<H", 16) + b"".join(struct.pack("<Bh", 0, 0) for _ in range(4))
+    unk = bytes([27, 3, 0])
+    lines = run(arm + ["msg " + (bytes([8, 1]) + len(unk).to_bytes(2, "little") + unk + tail).hex(), "dmg", "bentry 0", "bind"])
+    check("C2 F2 fix round: mode 27's unknown sub (3 B) followed by bytes that would complete a valid SET: refused 12 by its"
+          " own guard, no entry written, the table not live",
+          (rcs(lines)[-1], (dmg(lines)["refMode"], dmg(lines)["refReason"]), bentries(lines)[0][0], binds(lines)[0][0]),
+          (-1, (27, 12), 0, 0))
 
 
 def applied(S, dev, eid, uptime, entry=0, outcome=0, reason=0, lst=0, cursor=0, slot=0, P=None, prog=16, us=0, mark=1,
-            short=False):
+            short=False, timed=True):
     """A notify-115 package (FIRMWARE.md §6.5): refused 3 or 14 carry 1, 2, 3, 5, 6, 15 only; every other report 1-9 and
     15-17, with 10-14 when P is given (outcome drew, or reason 17, of an entry with a program)."""
     b = field(1, S) + field(2, dev) + field(3, eid)
@@ -1060,7 +1069,7 @@ def applied(S, dev, eid, uptime, entry=0, outcome=0, reason=0, lst=0, cursor=0, 
     else:
         b += field(4, entry) + field(5, outcome) + field(6, reason) + field(7, lst) + field(8, cursor) + field(9, slot)
         if P is not None: b += b"".join(field(10 + i, v & 0xFFFF) for i, v in enumerate(P)) + field(14, prog)
-        b += field(15, uptime) + field(16, us) + field(17, mark)
+        b += field(15, uptime) + (field(16, us) if timed else b"") + field(17, mark)   # 16 omitted untimed (F2 fix round)
     return f"send 1 9 {(bytes([0x08, 3, 0x10, 0]) + ldelim(115, b)).hex()}"
 def asends(lines): return [l for l in lines if l.split()[0] in ("send", "unsent") and l.split()[3][8:12] in ("9207", "9a07")]
 def kcounts(lines): return [[int(v) for v in l.split()[1:]] for l in lines if l.startswith("kcount ")]
@@ -1305,6 +1314,16 @@ def hold_checks(check, kf):
     check("field 37 is the fire's hook entry to its step 1 drawn (a 1,234-µs panel transfer fell between them here); a"
           " report-only fire draws nothing and leaves it",
           [telf(lines[:i + 1], [37]) for i, l in enumerate(lines) if l.startswith("send ") and "fa06" in l][-2:], [[1234], [1234]])
+    # C2 F2's fix round (the first review pass, F7): with the cycle counter stopped (stock's power path clears TRCENA)
+    # the fire's field 16 and field 37 are omitted; with it running again both are back
+    lines = run(bound + ["trcena 0", "tick 2000", inp(RING, UP), "tick 2001", "wake", "settings " + control(OP_TELEMETRY, 1).hex(),
+                         "trcena 1", "tick 2100", inp(RING, UP), "tick 2101", "wake", "settings " + control(OP_TELEMETRY, 2).hex()])
+    check("C2 F2 fix round: the counter stopped at a fire: its 115 carries no field 16 and field 37 is omitted after its step 1"
+          " is drawn; the counter running again: the next fire carries 16 and 37 is back",
+          ([l.split()[3] for l in asends(lines)],
+           [telf(lines[:i + 1], [37]) for i, l in enumerate(lines) if l.startswith("send ") and "fa06" in l][-2:]),
+          ([applied(1, RING, UP, 2000, cursor=1, P=(0, 0, 0, 0), timed=False).split()[3],
+            applied(2, RING, UP, 2100, cursor=2, P=(0, 0, 0, 0)).split()[3]], [[None], [0]]))
 
 def commit_msg(slot, S, lst, cursor, prog4=16, P=(0, 0, 0, 0)):
     return bytes([26, 3, slot]) + struct.pack("<HBHH4h", S & 0xFFFF, lst, cursor, prog4, *P)
@@ -1642,12 +1661,16 @@ def vscale_checks(check, kf):
     CAP = (400, 100, 8, 6)
     fills = batch_hex(*[bytes([21]) + rect(CAP[0], CAP[1] + r, CAP[2], 1) + bytes([r + 3]) for r in range(CAP[3])])
     ps = prog(track([seg(DRAW, 2, kind=2, xL=CAP[0], y=CAP[1], lvl0=15, lvl1=15, h0=3, h1=3, anchor=1)], 2, CAP))
-    lines = run(arm + ["msg " + fills, m19(16, ps), "tick 2000", play(0, prog4=16, cap4=200), "px %d %d %d %d" % CAP])
+    pu = prog(track([seg(DRAW, 2, kind=2, xL=CAP[0], y=CAP[1], lvl0=15, lvl1=15)], 2, CAP))
+    lines = run(arm + ["msg " + fills, m19(16, ps), "tick 2000", play(0, prog4=16, cap4=200), "dmg", m19(16, pu),
+                       play(0, prog4=16, cap4=200), "dmg", "px %d %d %d %d" % CAP])
+    d = [dmg([l]) for l in lines if l.startswith("dmg ")]
     g = [["2"] * CAP[2] for _ in range(CAP[3])]
     cap = [r + 3 for r in range(CAP[3]) for _ in range(CAP[2])]
-    vpaint(CAP, g, CAP[0], CAP[1] + anchor_off(1, CAP[3], 3), 3, 0x0F, (400, 100, 408, 106), w=CAP[2], h=CAP[3], pix=cap)
-    check("a `self` DRAW scaled: the capture's rows 1, 3, 5 drawn 3 rows tall, centred (offset 1)",
-          (rcs(lines)[-1], pxs(lines)[0]), (0, vflat(g)))
+    vpaint(CAP, g, CAP[0], CAP[1], CAP[3], 0x0F, (400, 100, 408, 106), w=CAP[2], h=CAP[3], pix=cap)
+    check("a `self` DRAW with h0/h1 not 0 is refused 12 (a scaled DRAW's source is a record: §6.6, the first review pass);"
+          " unscaled it is taken and END draws the capture as stored",
+          (rcs(lines)[-3:], d[0]["refReason"], pxs(lines)[0]), ([-1, 0, 0], 12, vflat(g)))
 
     def prefs(setup, msgs):
         cmds = list(setup)

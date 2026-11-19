@@ -321,6 +321,16 @@ commit.
     its incoming stack slot — not the word's address (the sources name `eng_busy` only in the claim, the let-down and
     the decision). F1's: `damage_op_motion`'s calls of `damage_motion_apply` and `damage_motion_commit`, r3 = the
     stacked `rl`.
+- **Build C2, the fix round after the fork's first review pass (2026-11-18), not flashed — on `c2`:** a DRAW whose
+  source is `self` with h0/h1 not 0 is refused 12 (a scaled DRAW's source is a record; the scaled capture's drawing
+  is gone); the input hook takes its entry stamp only once a context is found (with no context it is the peek and the
+  stock call), and a fire's field 16 and field 37 are omitted when the cycle counter was not running (DEMCR's TRCENA,
+  which a stock power path clears, and DWT_CTRL's CYCCNTENA, read, never written); mode 27's unreachable self-test
+  re-check is removed (its mode-26 twin in `damage_motion_gate` stays: C2 does not touch that function). `verify.py`'s
+  hook-exit check reads a tail call made before any push as made with no frame (clang now shrink-wraps the hook);
+  the copy hook's check is unchanged. Host pins: the scaled `self` refusal, mode 27's unknown-sub guard, fields 16
+  and 37 untimed; the shim's `trcena 0|1`. The A6-1 record and the 30 unread call arguments are the same sites,
+  read again on the new object. Candidate pin **`37ba4955…`**.
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).

@@ -438,9 +438,9 @@ EXTRA = [
       "the captured 114 bodies sent before the 115 (§6.2 step 15)", "T 'a fire closing a phone instance sends its 114 before the fire's 115'"),
     X("field38-not-counted", I, [("        ctx->bind_send_fails++;", "        (void)0;")],
       "a report whose send returns non-zero counted in field 38 (§6.8)", "T 'field 38 ...' (the shim's send-fail switch)"),
-    X("hook-consumes-bound", I, [("    if (ctx != 0) damage_input_fire(ctx, record, c0);\n    return DMG_INPUT_DISPATCH(record, len);",
-                                  "    if (ctx != 0 && ctx->bind_live) { damage_input_fire(ctx, record, c0); return 0x2A; }\n"
-                                  "    return DMG_INPUT_DISPATCH(record, len);")],
+    X("hook-consumes-bound", I, [("        damage_input_fire(ctx, record, DMG_DWT_CYCCNT, timed);\n    }\n    return DMG_INPUT_DISPATCH(record, len);",
+                                  "        damage_input_fire(ctx, record, DMG_DWT_CYCCNT, timed);\n        if (ctx->bind_live) return 0x2A;\n    }\n"
+                                  "    return DMG_INPUT_DISPATCH(record, len);")],   # follows the fix round's hook (F7)
       "every exit of the hook tail-calls the stock dispatcher (§6.2: it never consumes); here a bound table's gesture is "
       "kept from it, with the host stub's own answer returned", "K in every v4 vector; T's stock-call counts; verify.py's exit "
       "check in the ARM build", arm=True),
@@ -529,6 +529,12 @@ EXTRA = [
       "H clamped to 1 on RETARGET's restart path", "T 'from 2 rows drawn to h1 10 ... clamped to 1 row'"),
     X("restart-h-high-clamp", M, [("            if (e->H > (int32_t)DMG_IMAGE2_MAX_H) e->H = (int32_t)DMG_IMAGE2_MAX_H;\n", "")],
       "H clamped to 2048 on RETARGET's restart path", "v4-vscale-draw (a RETARGET to h0 = h1 = 2040, step 34)"),
+    # -- the fix round after the first review pass (F7): fields 16 and 37 omitted while the cycle counter does not run --
+    X("field16-untimed", I, [("    if (a->full && a->timed) k += damage_put_varint_field(b + k, 16, a->us);",
+                              "    if (a->full) k += damage_put_varint_field(b + k, 16, a->us);")],
+      "a fire's field 16 omitted when the cycle counter did not run", "T 'C2 F2 fix round: the counter stopped at a fire ...'"),
+    X("field37-untimed", M, [("if (in->local && d == 0u && in->entry_timed && damage_dwt_running()) {", "if (in->local && d == 0u) {")],
+      "field 37 omitted when the counter did not run at the fire or at its step 1", "T 'C2 F2 fix round: the counter stopped at a fire ...'"),
     X("overlay-get", "debug.c", [("    if (ctx == 0) return;\n\n    char line[96];", "    ctx = getCustomCfwContext();\n    if (ctx == 0) return;\n\n    char line[96];")],
       "the overlay takes the caller's context, never a get (C2 F2)", "verify.py step 8's A6-1 check in the ARM build (the engine's "
       "preserve path hands its r3 to a get's allocation again)", arm=True),

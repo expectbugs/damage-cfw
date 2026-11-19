@@ -609,13 +609,16 @@ static void damage_motion_source_size(customCfwContext *ctx, const damage_track 
 }
 
 /* C2 (FIRMWARE.md §6.6, a bit-10 build's form of §5.5's "h0/h1 = 0"): h0 and h1 both 0 (unscaled), or both inside
- * 1..2048 with the eased H inside 1..2048 at every j = 0..n (h0 = 0 with h1 not, or the reverse: 12, ruled 2026-11-18).
+ * 1..2048 with the eased H inside 1..2048 at every j = 0..n (h0 = 0 with h1 not, or the reverse: 12, ruled 2026-11-18);
+ * a scaled DRAW's source is a record — `self` with h0/h1 not 0 is 12 (ruled on the fork's first review pass: no use asks
+ * for a scaled capture, and no vector compared one; at a COMMIT and a fire `self` is refused 5 before this).
  * The loop covers "both inside": H at j = 0 is h0 and at j = n is h1 exactly (E[0] = 0, E[n] = 4096, §5.4; steps >= 1
  * was checked first), so a separate test of the two was a mutant no input tells apart (C2 F2's sweep).
  * Only a DRAW: on any other verb h0 and h1 stay C1's zeros (C2-decisions I.7). */
 static int damage_motion_scale_ok(const uint8_t *cache, const damage_seg *g) {
     if (g->h0 == 0u && g->h1 == 0u) return 1;
     if (g->verb != DMG_VERB_DRAW) return 0;
+    if (g->kind == DMG_SRC_SELF) return 0;
     for (uint32_t j = 0; j <= g->steps; j++) {
         int32_t H = damage_motion_ease(g->h0, (int32_t)g->h1 - (int32_t)g->h0, damage_motion_E(cache, g, j));
         if (H < 1 || H > (int32_t)DMG_IMAGE2_MAX_H) return 0;
@@ -788,15 +791,14 @@ static void damage_motion_fill(uint8_t *buf, const damage_clip *c, int32_t l, in
 }
 
 /* Tight packed rows (w+1)/2 bytes, high nibble first, drawn at (x0, y0) inside `c`: through `lut`
- * (0 = as stored), the transparency tested on the source nibble; H rows tall by §6.6's row map (C2), or as
- * stored with H 0. The `self` source and backdrop. */
+ * (0 = as stored), the transparency tested on the source nibble. The `self` source and backdrop. */
 static void damage_motion_blit(uint8_t *buf, const damage_clip *c, int32_t x0, int32_t y0, const uint8_t *rows,
-                               uint32_t w, uint32_t h, uint32_t H, const uint8_t *lut, int transparent) {
+                               uint32_t w, uint32_t h, const uint8_t *lut, int transparent) {
     uint32_t rb = (w + 1u) >> 1;
-    for (uint32_t r = 0; r < (H ? H : h); r++) {
+    for (uint32_t r = 0; r < h; r++) {
         int32_t py = y0 + (int32_t)r;
         if (py < c->t || py >= c->b) continue;
-        const uint8_t *row = rows + (H ? damage_scale_row(r, h, H) : r) * rb;
+        const uint8_t *row = rows + r * rb;
         for (uint32_t q = 0; q < w; q++) {
             int32_t px = x0 + (int32_t)q;
             if (px < c->l || px >= c->r) continue;
@@ -815,8 +817,8 @@ static int32_t damage_motion_anchor(uint32_t anchor, int32_t h, int32_t H) {
     return 0;
 }
 
-/* One source (a record, the capture, a level) at (x, y) inside `c`; a scaled DRAW's (e->H, C2) H rows tall at its
- * anchor. Returns the rows it is drawn tall (a DRAW's restart state, §5.5). */
+/* One source (a record, the capture, a level) at (x, y) inside `c`; a scaled DRAW's (e->H, C2; its source is always a
+ * record, §6.6) H rows tall at its anchor. Returns the rows it is drawn tall (a DRAW's restart state, §5.5). */
 static int32_t damage_motion_source(customCfwContext *ctx, const damage_track *tr, const damage_eval *e, uint8_t *buf,
                                     const damage_clip *c, int32_t x, int32_t y, const uint8_t *lut, int transparent) {
     const damage_seg *g = &e->g;
@@ -831,11 +833,9 @@ static int32_t damage_motion_source(customCfwContext *ctx, const damage_track *t
                              img.rle, img.rle_len, img.width, img.height, (uint32_t)e->H, lut, transparent);
         return e->H;
     } else if (g->kind == DMG_SRC_SELF) {
-        int32_t h = tr->area[0][3];
-        damage_motion_blit(buf, c, x, y + (e->H ? damage_motion_anchor(g->anchor, h, e->H) : 0),
-                           ctx->texture_cache + (uint32_t)tr->cap4 * 4u, tr->area[0][2], (uint32_t)h, (uint32_t)e->H,
+        damage_motion_blit(buf, c, x, y, ctx->texture_cache + (uint32_t)tr->cap4 * 4u, tr->area[0][2], tr->area[0][3],
                            lut, transparent);
-        return e->H ? e->H : h;
+        return tr->area[0][3];
     }
     damage_motion_fill(buf, c, x, y, x + e->sw, y + e->sh, (uint8_t)g->src);
     return e->sh;
@@ -853,7 +853,7 @@ static void damage_motion_paint(customCfwContext *ctx, damage_instance *in, uint
         c.l = a[0]; c.t = a[1]; c.r = (int32_t)a[0] + a[2]; c.b = (int32_t)a[1] + a[3];
         if (tr->backdrop <= 15u) damage_motion_fill(buf, &c, c.l, c.t, c.r, c.b, tr->backdrop);
         else if (tr->backdrop == DMG_BACK_SELF)
-            damage_motion_blit(buf, &c, c.l, c.t, ctx->texture_cache + (uint32_t)tr->cap4 * 4u, a[2], a[3], 0, 0, 0);
+            damage_motion_blit(buf, &c, c.l, c.t, ctx->texture_cache + (uint32_t)tr->cap4 * 4u, a[2], a[3], 0, 0);
         damage_eval e;
         if (!damage_motion_eval(ctx, in, t, k, &e)) continue;
         const damage_seg *g = &e.g;
@@ -1266,6 +1266,16 @@ static int damage_op_motion(uint8_t *state, const uint8_t *src, uint32_t srclen,
 typedef uint32_t (*dmg_gate_try_fn)(uint32_t handle, uint32_t ticks);
 #define DMG_GATE_TRY ((dmg_gate_try_fn)0x00441C45u)  /* FUN_00441C44 xQueueSemaphoreTake: 1 taken, 0 not (above) */
 #define DMG_DWT_CYCCNT (*(volatile uint32_t *)0xE0001004u)   /* DWT->CYCCNT, the counter debug.c times with */
+#define DMG_DEMCR      (*(volatile uint32_t *)0xE000EDFCu)   /* CoreDebug->DEMCR: bit 24 TRCENA (debug.c's DWT_DEMCR) */
+#define DMG_DWT_CTRL   (*(volatile uint32_t *)0xE0001000u)   /* DWT->CTRL: bit 0 CYCCNTENA (debug.c's DWT_CTRL) */
+
+/* C2 (the fork's first review pass, F7): whether the cycle counter runs — TRCENA and CYCCNTENA both set. Stock clears
+ * TRCENA in a power path (FUN_004D403E, `bics r1, r1, #0x1000000; str` at 0x004D4064-0x004D4068, the DEMCR literal at
+ * 0x004D409C); debug.c's cfw_time_start sets both again for the worker's and the present's figures. Read only: nothing
+ * here writes the counter's control registers. Fields 16 and 37 are omitted when it did not run. */
+static uint32_t damage_dwt_running(void) {
+    return (DMG_DEMCR & (1u << 24)) != 0u && (DMG_DWT_CTRL & 1u) != 0u;
+}
 
 static uint32_t damage_gate_handle(void) {
     return *(volatile uint32_t *)(uintptr_t)(*(const volatile uint32_t *)(uintptr_t)DMG_GATE_LITERAL);
@@ -1462,7 +1472,9 @@ static __attribute__((noinline)) uint32_t damage_engine_present(customCfwContext
                 if (passed) __atomic_add_fetch(&ctx->eng_folds, passed, __ATOMIC_SEQ_CST);
                 /* C2 (FIRMWARE.md §6.8): field 37, the last fire that drew — its hook entry to the end of this
                  * drawing of its first step (step 1, or the first one drawn when step 1 was passed over) */
-                if (in->local && d == 0u) { ctx->bind_fire_us = damage_engine_us(ctx, in->entry_dwt); ctx->bind_fire_us_seen = 1; }
+                if (in->local && d == 0u && in->entry_timed && damage_dwt_running()) {
+                    ctx->bind_fire_us = damage_engine_us(ctx, in->entry_dwt); ctx->bind_fire_us_seen = 1;
+                } else if (in->local && d == 0u) ctx->bind_fire_us_seen = 0;   /* not timed: 37 omitted (F7) */
                 /* HOLD (C2, §6.4): at step T a local instance stays drawing at d = T and owes no 114 — the plan skips it
                  * (d >= T), the preserve path leaves it (k <= d), the direct path redraws it at every phone present */
                 if (k == T && !in->local) {

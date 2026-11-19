@@ -467,14 +467,14 @@ NAMED_BYTE_CHANGES = {}
 # damage_motion_apply and damage_motion_commit, r3 the stacked fifth argument `rl`) and F2's two (damage_motion_source's
 # call of damage_render_scaled, r1 its own stacked fifth argument `c`, the paint's clip, and r2 its sixth, `x`); each
 # read by hand, named in DAMAGE.md.
-UNREAD_ARGS = (30, "d0694877de194401ac8433a3339d0835a188118b06202167503e96dbebe51c4d")
+UNREAD_ARGS = (30, "37ba49554de80ad8b74b0be1f4eb22e9f24778f383dce6f11f11b4f3ec19a31e")
 
 # C2 F2 (C2-decisions H.2): the calls step 8's A6-1 check FAILS — the busy word's address in an argument register its
 # callee may read — whose callee was read at INSTRUCTION level, the register followed until it is overwritten through
 # every call it is handed on to, and found never to be stored through. Each is "function, the call (its target: a symbol,
 # or a call register's constant), [the register]"; the reading is in DAMAGE.md. Step 8 FAILS when the build's set differs
 # (a new site is read by hand, or made a source change, before this moves; one that no longer occurs is taken out).
-WORD_ARGS_READ = (1, "d0694877de194401ac8433a3339d0835a188118b06202167503e96dbebe51c4d",
+WORD_ARGS_READ = (1, "37ba49554de80ad8b74b0be1f4eb22e9f24778f383dce6f11f11b4f3ec19a31e",
                   ("damage_engine_present blx 0x0047510f [r3]",))
 
 # C2 F2 (C2-decisions B.8; FORK.md §3.1): the code sites the installed build lacks that a person has reviewed and
@@ -512,6 +512,26 @@ def entry_copies(fl, i, loc):
             else: out.add(p)
     return out
 
+def frame_gone(fl, i):
+    """C2 F2's fix round: on every path back from instruction i, either a pop of lr (not of pc) comes before any push,
+    sp decrease or call (the frame released, lr restored), or the function's entry is reached with none of them (no frame
+    was made: clang shrink-wraps the hook's no-context path, so its tail call runs before the push). The copy hook's
+    check (Flow.released) is not changed."""
+    seen, work = set(), [i]
+    while work:
+        j = work.pop()
+        if j == 0: continue                                     # the entry, nothing pushed on this path
+        for p in fl.pred[j]:
+            if p in seen: continue
+            seen.add(p)
+            c, ops = fl.core[p], fl.insns[p][2]
+            if c.startswith("pop") and re.search(r"\blr\b", ops) and not re.search(r"\bpc\b", ops) and not fl.cond[p]:
+                continue                                        # released on this path
+            d = fl.sp_delta(p)
+            if d is None or d < 0 or CALL_OR_SVC.match(c): return False
+            work.append(p)
+    return True
+
 def input_hook_exits(dis, name=INPUT_HOOK, target=INPUT_DISPATCH):
     """C2 F2 (§6.2: the hook never consumes): (problems, tail calls) of function `name` in parse_dis's output. Every exit
     must be a tail call — a `bx` through a register holding `target` on every path, or a branch to it — made with the
@@ -536,7 +556,7 @@ def input_hook_exits(dis, name=INPUT_HOOK, target=INPUT_DISPATCH):
         if k != target: probs.append(f"{where}: a tail call of " + (f"0x{k:08x}" if k is not None else str(ck[1])) +
                                      f", not 0x{target:08x} on every path"); continue
         if fl.cond[i]: probs.append(f"{where}: a conditional tail call"); continue
-        if not fl.released(i): probs.append(f"{where}: the frame is not released on every path")
+        if not frame_gone(fl, i): probs.append(f"{where}: the frame is not released on every path")
         for q in ("r0", "r1"):
             got = entry_copies(fl, i, q)
             if got != {("entry", q)}:
@@ -2122,8 +2142,35 @@ def _hook(edit):
         k = next(j for j, x in enumerate(rows) if x[0] == at)
         rows[k:k + 1] = new
     return rows
+# C2 F2's fix round: the hook with the counter read inside the context test, as clang 22 shrink-wraps it (the push only on
+# the context path; the no-context path tail-calls with no frame)
+HOOK_SHRINK = [
+    (0x0, "movw", "r2, #0x6270"), (0x4, "movt", "r2, #0x202a"), (0x8, "ldr.w", "r12, [r2]"), (0xc, "mov", "r2, r12"),
+    (0xe, "bfc", "r2, #2, #21"), (0x12, "cmp.w", "r2, #0x20000000"), (0x16, "bne", "0x76 <damage_input_hook+0x76>"),
+    (0x18, "ldr.w", "r2, [r12]"), (0x1c, "movw", "r3, #0xee6e"), (0x20, "movt", "r3, #0xc0ff"), (0x24, "cmp", "r2, r3"),
+    (0x26, "bne", "0x76 <damage_input_hook+0x76>"), (0x28, "movw", "r3, #0x4a34"), (0x2c, "movw", "r2, #0x1830"),
+    (0x30, "movt", "r3, #0x2007"), (0x34, "ldr.w", "r2, [r12, r2]"), (0x38, "ldr", "r3, [r3]"), (0x3a, "subs", "r2, r2, r3"),
+    (0x3c, "cmp", "r2, #0x0"), (0x3e, "bgt", "0x76 <damage_input_hook+0x76>"), (0x40, "push", "{r4, r5, r7, lr}"),
+    (0x42, "movw", "r2, #0xedfc"), (0x46, "movt", "r2, #0xe000"), (0x4a, "ldr", "r2, [r2]"), (0x4c, "mov", "r4, r0"),
+    (0x4e, "lsls", "r2, r2, #0x7"), (0x50, "movw", "r2, #0x1000"), (0x54, "movt", "r2, #0xe000"), (0x58, "itte", "mi"),
+    (0x5a, "ldrmi", "r0, [r2]"), (0x5c, "andmi", "r3, r0, #0x1"), (0x60, "movpl", "r3, #0x0"), (0x62, "ldr", "r2, [r2, #0x4]"),
+    (0x64, "mov", "r5, r1"), (0x66, "mov", "r0, r12"), (0x68, "mov", "r1, r4"), (0x6a, "bl", "0x80 <damage_input_fire>"),
+    (0x6e, "mov", "r0, r4"), (0x70, "mov", "r1, r5"), (0x72, "pop.w", "{r4, r5, r7, lr}"), (0x76, "movw", "r2, #0x2d87"),
+    (0x7a, "movt", "r2, #0x44"), (0x7e, "bx", "r2")]
+def _shrink(edit):
+    rows = list(HOOK_SHRINK)
+    for at, new in edit:
+        k = next(j for j, x in enumerate(rows) if x[0] == at)
+        rows[k:k + 1] = new
+    return rows
 HOOK_PLANTS = [
     ("the hook as built", HOOK_BASE, None),
+    ("the hook shrink-wrapped (the fix round's form)", HOOK_SHRINK, None),
+    # its frameless path made to call before the tail call: lr no longer the caller's
+    ("a call on the frameless path", _shrink([(0x76, [(0x76, "bl", "0x80 <damage_input_fire>"), (0x78, "movw", "r2, #0x2d87")])]),
+     "the frame is not released"),
+    # the push kept on one path only past the pop: the context path's pop dropped
+    ("the context path's pop dropped", _shrink([(0x72, [(0x72, "nop", "")])]), "the frame is not released"),
     # an early `return 0` when the length is 0, ahead of the stock call (the spec's plant)
     ("a planted early return", _hook([(0x2, [(0x2, "cbnz", "r1, 0x5 <damage_input_hook+0x5>"), (0x3, "pop", "{r4, r5, r7, pc}"),
                                             (0x5, "movw", "r2, #0x1004")])]), "a return"),

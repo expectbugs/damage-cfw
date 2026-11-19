@@ -51,6 +51,7 @@
  *                    what the left lens holds but cannot report. PARTIALS counts the refreshes
  *                    that went through the modeled JBD4010 partial entry (mode 24).
  *   ops jbd|a6ng|none
+ *   trcena 0|1       DEMCR bit 24 (the cycle counter's trace enable) cleared or set (C2 F2's fix round)
  *                    the active panel operations record (RAM 0x20074530): the modeled JBD4010
  *                    record at 0x0070b024 (its +0x28 the full refresh, +0x2c the partial entry —
  *                    the default), the A6N-G record at 0x0070afe4 (the partial entry must not be
@@ -819,6 +820,11 @@ int main(void) {
         } else if (!strncmp(line, "ops ", 4)) {
             *(uint32_t *)(uintptr_t)PANEL_OPS_WORD = !strncmp(line + 4, "jbd", 3) ? OPS_JBD4010
                                                    : !strncmp(line + 4, "a6ng", 4) ? OPS_A6NG : 0u;
+        } else if (!strncmp(line, "trcena ", 7)) {
+            /* C2 F2's fix round: DEMCR's TRCENA (bit 24) cleared (0) or set (1), as stock's power path clears it
+             * (FUN_004D403E); the next image message's cfw_time_start sets it again, as on the glasses */
+            volatile uint32_t *demcr = (volatile uint32_t *)(uintptr_t)0xE000EDFCu;
+            *demcr = line[7] != '0' ? (*demcr | (1u << 24)) : (*demcr & ~(1u << 24));
         } else if (line[0] != '\n' && line[0] != '#') {
             printf("error unknown command\n");
         }
