@@ -52,6 +52,7 @@
  *                    that went through the modeled JBD4010 partial entry (mode 24).
  *   ops jbd|a6ng|none
  *   trcena 0|1       DEMCR bit 24 (the cycle counter's trace enable) cleared or set (C2 F2's fix round)
+ *   doortrc          the next held-word door clears TRCENA inside a fire's timed interval (C2 F2's last fix round)
  *                    the active panel operations record (RAM 0x20074530): the modeled JBD4010
  *                    record at 0x0070b024 (its +0x28 the full refresh, +0x2c the partial entry —
  *                    the default), the A6N-G record at 0x0070afe4 (the partial entry must not be
@@ -462,6 +463,14 @@ static void h_door(void) {
     settings_decode_wrapper(stream, 0, 0);
 }
 
+/* C2 F2's last fix round: the door clears DEMCR's TRCENA, as stock's power path does (FUN_004D403E), inside a fire's
+ * timed interval (the door runs while the fire holds the word, before its let-down) */
+static void h_door_trc(void) {
+    host_word_door = 0;
+    door_runs++;
+    *(volatile uint32_t *)(uintptr_t)0xE000EDFCu &= ~(1u << 24);
+}
+
 struct jump { uint32_t addr; void *to; };
 static const struct jump jumps[] = {
     {0x005beac3u, h_inflate_init2}, {0x005beb91u, h_inflate}, {0x005bea87u, h_inflate_end},
@@ -815,6 +824,8 @@ int main(void) {
         } else if (!strncmp(line, "door ", 5)) {
             if (!unhex(line + 5, door_msg, sizeof door_msg, &door_len)) { printf("error door hex\n"); continue; }
             host_word_door = h_door;
+        } else if (!strncmp(line, "doortrc", 7)) {
+            host_word_door = h_door_trc;                 /* C2 F2's last fix round: stock's TRCENA clear inside a fire */
         } else if (!strncmp(line, "doorword", 8)) {
             printf("doorword %u %u\n", door_runs, door_word);
         } else if (!strncmp(line, "ops ", 4)) {

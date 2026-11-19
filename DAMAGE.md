@@ -331,6 +331,13 @@ commit.
   the copy hook's check is unchanged. Host pins: the scaled `self` refusal, mode 27's unknown-sub guard, fields 16
   and 37 untimed; the shim's `trcena 0|1`. The A6-1 record and the 30 unread call arguments are the same sites,
   read again on the new object. Candidate pin **`37ba4955…`**.
+- **Build C2, the last fix round after the second review pass (2026-11-18), not flashed — on `c2`:** a matched input entry
+  turns the cycle counter on (the DWT unlock and enable, now `debug.c`'s `cfw_dwt_enable`, the same writes
+  `cfw_time_start` makes at every timed present) before it takes the fire's stamp, so the first notch after stock stopped
+  the counter is timed; a counter found stopped at the interval's end still leaves field 16 out and field 37 unrecorded.
+  Nothing is written on a touch that matches no entry or before the peek. `verify.py`: `UNREAD_ARGS` holds its 30 sites
+  (function, call target, register) and FAILS on any difference, as `WORD_ARGS_READ` does. Host: the cold first fire,
+  a stop inside the interval (the shim's `doortrc`), a stop before step 1. Candidate pin **`b3f04453…`**.
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).

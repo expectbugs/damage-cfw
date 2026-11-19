@@ -22,6 +22,7 @@ typedef struct {
 
 static void rl_init(cfw_rectlist *rl);
 
+static void cfw_dwt_enable(void);                 /* debug.c: the DWT unlock and enable (C2: also the input hook's) */
 static void cfw_time_start(uint32_t *t);
 static uint32_t cfw_time_end(const uint32_t *t);
 static void rl_add(cfw_rectlist *rl, uint32_t l, uint32_t t, uint32_t w, uint32_t h);

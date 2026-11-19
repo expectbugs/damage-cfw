@@ -1314,16 +1314,23 @@ def hold_checks(check, kf):
     check("field 37 is the fire's hook entry to its step 1 drawn (a 1,234-µs panel transfer fell between them here); a"
           " report-only fire draws nothing and leaves it",
           [telf(lines[:i + 1], [37]) for i, l in enumerate(lines) if l.startswith("send ") and "fa06" in l][-2:], [[1234], [1234]])
-    # C2 F2's fix round (the first review pass, F7): with the cycle counter stopped (stock's power path clears TRCENA)
-    # the fire's field 16 and field 37 are omitted; with it running again both are back
-    lines = run(bound + ["trcena 0", "tick 2000", inp(RING, UP), "tick 2001", "wake", "settings " + control(OP_TELEMETRY, 1).hex(),
-                         "trcena 1", "tick 2100", inp(RING, UP), "tick 2101", "wake", "settings " + control(OP_TELEMETRY, 2).hex()])
-    check("C2 F2 fix round: the counter stopped at a fire: its 115 carries no field 16 and field 37 is omitted after its step 1"
-          " is drawn; the counter running again: the next fire carries 16 and 37 is back",
-          ([l.split()[3] for l in asends(lines)],
-           [telf(lines[:i + 1], [37]) for i, l in enumerate(lines) if l.startswith("send ") and "fa06" in l][-2:]),
-          ([applied(1, RING, UP, 2000, cursor=1, P=(0, 0, 0, 0), timed=False).split()[3],
-            applied(2, RING, UP, 2100, cursor=2, P=(0, 0, 0, 0)).split()[3]], [[None], [0]]))
+    # C2 F2's last fix round (C2-decisions R.1): a matched entry turns the cycle counter on before its stamp, so the cold
+    # first fire after stock stopped it is timed; a counter found stopped at the interval's end still leaves the figure out
+    tels = lambda lines: [telf(lines[:i + 1], [37]) for i, l in enumerate(lines) if l.startswith("send ") and "fa06" in l][-1:]
+    lines = run(bound + ["trcena 0", "tick 2000", inp(RING, UP), "tick 2001", "wake", "settings " + control(OP_TELEMETRY, 1).hex()])
+    check("C2 F2 last fix round: the counter stopped before a matched fire: the fire turns it on, its 115 carries field 16"
+          " and field 37 is recorded at its step 1",
+          ([l.split()[3] for l in asends(lines)], tels(lines)),
+          ([applied(1, RING, UP, 2000, cursor=1, P=(0, 0, 0, 0)).split()[3]], [[0]]))
+    lines = run(bound + ["doortrc", "tick 2000", inp(RING, UP), "tick 2001", "wake", "settings " + control(OP_TELEMETRY, 1).hex()])
+    check("C2 F2 last fix round: the counter stopped inside the fire's interval (stock's clear at the held-word door): field"
+          " 16 is left out, and field 37 is not recorded at its step 1 (the counter still stopped there)",
+          ([l.split()[3] for l in asends(lines)], tels(lines)),
+          ([applied(1, RING, UP, 2000, cursor=1, P=(0, 0, 0, 0), timed=False).split()[3]], [[None]]))
+    lines = run(bound + ["tick 2000", inp(RING, UP), "trcena 0", "tick 2001", "wake", "settings " + control(OP_TELEMETRY, 1).hex()])
+    check("C2 F2 last fix round: the counter stopped between the fire and its step 1: field 16 present, field 37 left out",
+          ([l.split()[3] for l in asends(lines)], tels(lines)),
+          ([applied(1, RING, UP, 2000, cursor=1, P=(0, 0, 0, 0)).split()[3]], [[None]]))
 
 def commit_msg(slot, S, lst, cursor, prog4=16, P=(0, 0, 0, 0)):
     return bytes([26, 3, slot]) + struct.pack("<HBHH4h", S & 0xFFFF, lst, cursor, prog4, *P)

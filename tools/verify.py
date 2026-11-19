@@ -466,15 +466,47 @@ NAMED_BYTE_CHANGES = {}
 # C2 F2: 30 — c1's 29, less three gone from damage_op_motion's tail, plus F1's two (damage_op_motion's calls of
 # damage_motion_apply and damage_motion_commit, r3 the stacked fifth argument `rl`) and F2's two (damage_motion_source's
 # call of damage_render_scaled, r1 its own stacked fifth argument `c`, the paint's clip, and r2 its sixth, `x`); each
-# read by hand, named in DAMAGE.md.
-UNREAD_ARGS = (30, "37ba49554de80ad8b74b0be1f4eb22e9f24778f383dce6f11f11b4f3ec19a31e")
+# read by hand, named in DAMAGE.md. C2 F2's last fix round (C2-decisions R.2): held site for site — function, call target (a
+# symbol, or a call register's constant), register — as WORD_ARGS_READ is, so one site swapped for another FAILS.
+UNREAD_ARGS = (30, "b3f044539d62a97b37a92686ecf754359ed883b67da87f1d1aac982d61bf611d", (
+    'cfw_builtin_draw_string bl cfw_builtin_glyph [r0]',
+    'cfw_builtin_draw_string bl cfw_builtin_glyph [r1]',
+    'cfw_builtin_draw_string bl cfw_builtin_glyph [r1]',
+    'cfw_builtin_draw_string bl cfw_builtin_glyph [r2]',
+    'cfw_builtin_draw_string bl cfw_builtin_glyph [r2]',
+    'cfw_builtin_draw_string blx 0x004d5665 [r3]',
+    'damage_dispatch_v2 bl damage_cache_write_list [r3]',
+    'damage_dispatch_v2 bl damage_refuse [r1]',
+    'damage_dispatch_v2 bl present_shadow [r1]',
+    'damage_engine_thread blx 0x0044969d [r3]',
+    'damage_motion_source bl damage_render_runs [r1]',
+    'damage_motion_source bl damage_render_runs [r2]',
+    'damage_motion_source bl damage_render_runs [r3]',
+    'damage_motion_source bl damage_render_scaled [r1]',
+    'damage_motion_source bl damage_render_scaled [r2]',
+    'damage_motion_value bl damage_motion_seg [r3]',
+    'damage_op_fill bl damage_read_lens_rect [r1]',
+    'damage_op_lut bl damage_read_lens_rect [r1]',
+    'damage_op_motion bl damage_engine_start [r1]',
+    'damage_op_motion bl damage_engine_start [r2]',
+    'damage_op_motion bl damage_engine_start [r3]',
+    'damage_op_motion bl damage_motion_apply [r3]',
+    'damage_op_motion bl damage_motion_commit [r3]',
+    'damage_op_motion bl present_shadow [r1]',
+    'damage_op_save bl damage_read_lens_rect [r1]',
+    'damage_zwrite_inflate blx 0x005bea87 [r1]',
+    'image_dispatch bl cfw_builtin_draw_string [r3]',
+    'image_dispatch bl cfw_texture_draw_image [r3]',
+    'image_dispatch bl cfw_texture_draw_string [r3]',
+    'image_dispatch bl present_shadow [r1]',
+))
 
 # C2 F2 (C2-decisions H.2): the calls step 8's A6-1 check FAILS — the busy word's address in an argument register its
 # callee may read — whose callee was read at INSTRUCTION level, the register followed until it is overwritten through
 # every call it is handed on to, and found never to be stored through. Each is "function, the call (its target: a symbol,
 # or a call register's constant), [the register]"; the reading is in DAMAGE.md. Step 8 FAILS when the build's set differs
 # (a new site is read by hand, or made a source change, before this moves; one that no longer occurs is taken out).
-WORD_ARGS_READ = (1, "37ba49554de80ad8b74b0be1f4eb22e9f24778f383dce6f11f11b4f3ec19a31e",
+WORD_ARGS_READ = (1, "b3f044539d62a97b37a92686ecf754359ed883b67da87f1d1aac982d61bf611d",
                   ("damage_engine_present blx 0x0047510f [r3]",))
 
 # C2 F2 (C2-decisions B.8; FORK.md §3.1): the code sites the installed build lacks that a person has reviewed and
@@ -1724,7 +1756,7 @@ def masked_check(b, r):
     idle, active = (int(lv[k].group(1)) for k in ("IDLE", "ACTIVE"))
     want = {idle: active, active: idle}
     print(f"    stores to {BUSY_FIELD} (offset 0x{busy[0]:x}) in the build:")
-    outside_plain, unresolved, shapes, n, nx, passed, ncalls, dead, unread, keys = [], [], [], 0, 0, [], 0, [], [], []
+    outside_plain, unresolved, shapes, n, nx, passed, ncalls, dead, unread, keys, ukeys = [], [], [], 0, 0, [], 0, [], [], [], []
     for f, insns in dis.items():
         fl = flows[f]
         for i, (a, mn, ops) in enumerate(insns):
@@ -1747,9 +1779,16 @@ def masked_check(b, r):
                 elif held: dead.append(f"{f} 0x{base + a:08x} -> {ck[1]}: {', '.join(held)}")
                 # C2 F0b (the read's answer 3): an argument the stack reading leaves unread passes the check above
                 # (the source rule is the backstop); counted, listed, and held to the number read by hand
-                unread += [f"{f} 0x{base + a:08x} {mn} {ops} [{q}]" for q in ("r0", "r1", "r2", "r3")
-                           if any(v[0] == "unknown" and v[2:] == ("stack",) for v in fl.values(i, q))
-                           and (ck[0] != "direct" or arg_live(flows, ck[1], q))]
+                uq = [q for q in ("r0", "r1", "r2", "r3")
+                      if any(v[0] == "unknown" and v[2:] == ("stack",) for v in fl.values(i, q))
+                      and (ck[0] != "direct" or arg_live(flows, ck[1], q))]
+                unread += [f"{f} 0x{base + a:08x} {mn} {ops} [{q}]" for q in uq]
+                # C2 F2's last fix round (C2-decisions R.2): each by its function, its call's target and its register, as
+                # WORD_ARGS_READ holds its sites, so that one site swapped for another at the same count FAILS
+                if uq:
+                    k = call_constant(fl, i, ck[1]) if ck[0] == "reg" and ck[1] != "svc" else None
+                    tgt = ck[1] if ck[0] == "direct" else "svc" if ck[1] == "svc" else f"0x{k:08x}" if k is not None else ck[1]
+                    ukeys += [f"{f} {re.sub(r'[.](w|n)$', '', mn)} {tgt} [{q}]" for q in uq]
             if store_at(fl, i) is None: continue
             x = word_access(fl, i, *busy)
             if not x: continue
@@ -1793,12 +1832,19 @@ def masked_check(b, r):
              "change the source" if set(keys) - set(want) else "") +
             ("; the record names what the build does not have: " + "; ".join(sorted(set(want) - set(keys))) if set(want) - set(keys) else "") +
             ("" if len(keys) == len(set(keys)) else "; a site appears more than once: " + "; ".join(keys)))
+    b["unread_found"] = sorted(ukeys)                     # the sites as UNREAD_ARGS holds them (for reading them by hand)
     rec = b.get("unread_args")
     if rec is None: r.note(f"{len(unread)} call argument(s) the stack reading leaves unread: " + "; ".join(unread))
     else:
+        held = sorted(rec[2])
         r.check(f"the call arguments the stack reading leaves unread, which the check above passes, are the {rec[0]} read "
-                f"by hand at pin {rec[1][:8]}… ({len(unread)}: " + "; ".join(unread) + "; C2 F0b)", len(unread) == rec[0],
-                "a new one is read by hand (could it hold the word's address?) before UNREAD_ARGS moves")
+                f"by hand at pin {rec[1][:8]}…, site for site ({len(unread)}: " + "; ".join(unread) + "; C2 F0b, F2's last fix "
+                f"round)", sorted(ukeys) == held and rec[0] == len(held),
+                "a new one is read by hand (could it hold the word's address?) before UNREAD_ARGS moves"
+                + ("; not in the record: " + "; ".join(sorted(set(ukeys) - set(held))) if set(ukeys) - set(held) else "")
+                + ("; in the record, not in the build: " + "; ".join(sorted(set(held) - set(ukeys))) if set(held) - set(ukeys) else "")
+                + ("" if set(ukeys) - set(held) or set(held) - set(ukeys) else
+                   f"; the same sites, other counts (build {len(ukeys)}, record {len(held)} listing {rec[0]})"))
 
 # C1-R5 A-S2 (a): the busy word in the sources. Every mention of it under patches/ (comments aside) lies in the claim
 # or the let-down, as the word of an __atomic_compare_exchange_n, or in damage_engine_decide (the masked section), or
@@ -2070,9 +2116,15 @@ def selftest():
     # which damage_engine_claim reads) is held to the number recorded
     rows = [(0x40, "push", "{r4, lr}"), (0x42, "sub", "sp, #0x8"), (0x44, "ldr", "r0, [sp, #0x4]"),
             (0x46, "bl", "0x0 <damage_engine_claim>"), (0x4a, "add", "sp, #0x8"), (0x4c, "pop", "{r4, pc}")]
-    t("C2 F0b: plant_unread against a record of 0: step 8 FAILS `the call arguments the stack reading…`",
-      any(f.startswith("the call arguments the stack reading") for f in step8_fails(me, rows, "plant_unread", (0, "-"))), True)
-    t("C2 F0b: plant_unread against a record of 1: step 8 passes", step8_fails(me, rows, "plant_unread", (1, "-")), [])
+    site = "plant_unread bl damage_engine_claim [r0]"
+    t("C2 F0b: plant_unread against an empty record: step 8 FAILS `the call arguments the stack reading…`",
+      any(f.startswith("the call arguments the stack reading") for f in step8_fails(me, rows, "plant_unread", (0, "-", ()))), True)
+    t("C2 F0b: plant_unread against a record holding its site: step 8 passes",
+      step8_fails(me, rows, "plant_unread", (1, "-", (site,))), [])
+    # C2 F2's last fix round (C2-decisions R.2): the record is a list, so one site swapped for another at the same count FAILS
+    t("C2 F2: plant_unread against a record of 1 naming another site (the count alone would pass): step 8 FAILS",
+      any(f.startswith("the call arguments the stack reading")
+          for f in step8_fails(me, rows, "plant_unread", (1, "-", ("plant_unread bl damage_engine_claim [r1]",)))), True)
     # C2 F0, limit 3: the stack's other routes, read on the slot's walk (C1 read the context, offset 0, in each)
     pre = [(0x0, "push", "{r4, lr}"), (0x2, "sub", "sp, #0x10"), (0x4, "str", "r0, [sp, #0x8]")]
     fl = F(pre + [(0x6, "add", "r0, sp, #0x8"), (0x8, "bl", "0x40 <g>"), (0xc, "ldr", "r2, [sp, #0x8]"), (0xe, "bx", "lr")])

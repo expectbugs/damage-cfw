@@ -438,9 +438,9 @@ EXTRA = [
       "the captured 114 bodies sent before the 115 (§6.2 step 15)", "T 'a fire closing a phone instance sends its 114 before the fire's 115'"),
     X("field38-not-counted", I, [("        ctx->bind_send_fails++;", "        (void)0;")],
       "a report whose send returns non-zero counted in field 38 (§6.8)", "T 'field 38 ...' (the shim's send-fail switch)"),
-    X("hook-consumes-bound", I, [("        damage_input_fire(ctx, record, DMG_DWT_CYCCNT, timed);\n    }\n    return DMG_INPUT_DISPATCH(record, len);",
-                                  "        damage_input_fire(ctx, record, DMG_DWT_CYCCNT, timed);\n        if (ctx->bind_live) return 0x2A;\n    }\n"
-                                  "    return DMG_INPUT_DISPATCH(record, len);")],   # follows the fix round's hook (F7)
+    X("hook-consumes-bound", I, [("    if (ctx != 0) damage_input_fire(ctx, record);\n    return DMG_INPUT_DISPATCH(record, len);",
+                                  "    if (ctx != 0) { damage_input_fire(ctx, record); if (ctx->bind_live) return 0x2A; }\n"
+                                  "    return DMG_INPUT_DISPATCH(record, len);")],   # follows the last fix round's hook (R.1)
       "every exit of the hook tail-calls the stock dispatcher (§6.2: it never consumes); here a bound table's gesture is "
       "kept from it, with the host stub's own answer returned", "K in every v4 vector; T's stock-call counts; verify.py's exit "
       "check in the ARM build", arm=True),
@@ -532,9 +532,14 @@ EXTRA = [
     # -- the fix round after the first review pass (F7): fields 16 and 37 omitted while the cycle counter does not run --
     X("field16-untimed", I, [("    if (a->full && a->timed) k += damage_put_varint_field(b + k, 16, a->us);",
                               "    if (a->full) k += damage_put_varint_field(b + k, 16, a->us);")],
-      "a fire's field 16 omitted when the cycle counter did not run", "T 'C2 F2 fix round: the counter stopped at a fire ...'"),
+      "a fire's field 16 omitted when the cycle counter did not run", "T 'C2 F2 last fix round: the counter stopped inside ...'"),
     X("field37-untimed", M, [("if (in->local && d == 0u && in->entry_timed && damage_dwt_running()) {", "if (in->local && d == 0u) {")],
-      "field 37 omitted when the counter did not run at the fire or at its step 1", "T 'C2 F2 fix round: the counter stopped at a fire ...'"),
+      "field 37 omitted when the counter did not run at the fire or at its step 1", "T 'C2 F2 last fix round: the counter stopped ...'"),
+    # -- the last fix round after the second review pass (C2-decisions R.1): the counter turned on at a matched entry --
+    X("fire-no-enable", I, [("    cfw_dwt_enable();\n    uint32_t c0 = DMG_DWT_CYCCNT", "    uint32_t c0 = DMG_DWT_CYCCNT")],
+      "a matched entry turns the cycle counter on before its stamp", "T 'C2 F2 last fix round: the counter stopped before a matched fire ...'"),
+    X("fire-end-test-16", I, [("        a.timed = (uint8_t)(timed && damage_dwt_running());", "        a.timed = (uint8_t)timed;")],
+      "a counter found stopped at the fire's let-down leaves field 16 out", "T 'C2 F2 last fix round: the counter stopped inside the fire's interval ...'"),
     X("overlay-get", "debug.c", [("    if (ctx == 0) return;\n\n    char line[96];", "    ctx = getCustomCfwContext();\n    if (ctx == 0) return;\n\n    char line[96];")],
       "the overlay takes the caller's context, never a get (C2 F2)", "verify.py step 8's A6-1 check in the ARM build (the engine's "
       "preserve path hands its r3 to a get's allocation again)", arm=True),

@@ -57,10 +57,16 @@ static uint32_t cfw_cyc_per_ms(customCfwContext *ctx) {
  * region being measured. Regions may nest: by the time an inner start runs, the outer
  * one has already primed the calibration. end converts to microseconds; the subtraction
  * is unsigned, so it tolerates one CYCCNT wrap (~17 s at 250 MHz). */
-static void cfw_time_start(uint32_t *t) {
+/* The DWT unlock and enable, cfw_time_start's first three writes; also Damage C2's input hook at a matched entry, before its
+ * stamp (stock clears TRCENA in a power path, FUN_004D403E; C2-decisions R.1). One implementation for both. */
+static void cfw_dwt_enable(void) {
     DWT_LAR   = DWT_UNLOCK_KEY;                     /* unlock the DWT (CoreSight lock) */
     DWT_DEMCR |= (1u << 24);                        /* TRCENA */
     DWT_CTRL  |= 1u;                                /* CYCCNTENA */
+}
+
+static void cfw_time_start(uint32_t *t) {
+    cfw_dwt_enable();
     customCfwContext *ctx = getCustomCfwContext();
     if (ctx) cfw_cyc_per_ms(ctx);                   /* calibrate once, outside the window */
     *t = DWT_CYCCNT;

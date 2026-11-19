@@ -366,8 +366,7 @@ static void damage_input_open(customCfwContext *ctx, uint32_t slot, damage_insta
 
 /* The fire (§6.2 steps 2-15) on this lens's ui_task, inside the hook. Every exit after the claim lets the word
  * down before any send and before the stock call; no send, allocation or free while the word is held. */
-static __attribute__((noinline)) void damage_input_fire(customCfwContext *ctx, const uint8_t *record, uint32_t c0,
-                                                        uint32_t timed) {
+static __attribute__((noinline)) void damage_input_fire(customCfwContext *ctx, const uint8_t *record) {
     uint8_t rec[DMG_RECORD_BYTES];
     damage_motion_copy(rec, record, DMG_RECORD_BYTES);
     uint32_t dev = (uint32_t)rec[0] | (uint32_t)rec[1] << 8;
@@ -375,6 +374,11 @@ static __attribute__((noinline)) void damage_input_fire(customCfwContext *ctx, c
     if (!(ctx->dmg_flags & DMG_FLAG_BIND) || !ctx->bind_live) return;          /* step 2: the hint, without the word */
     int e = damage_input_match(ctx, dev, id);
     if (e < 0) return;
+    /* a matched entry: the cycle counter turned on as upstream's cfw_time_start turns it on at every timed present (stock
+     * clears TRCENA in a power path), then the fire's entry stamp for fields 16 and 37; nothing is written on a touch
+     * that matches no entry (C2-decisions R.1). A counter found stopped at the interval's end still leaves the figure out. */
+    cfw_dwt_enable();
+    uint32_t c0 = DMG_DWT_CYCCNT, timed = damage_dwt_running();
     int *page = DMG_UI_MODE(DMG_UI_CTX);                                        /* step 3: the EvenHub page in front */
     if (page == 0 || *page != DMG_APP_EVENHUB) return;
     damage_applied a;
@@ -416,13 +420,10 @@ static __attribute__((noinline)) void damage_input_fire(customCfwContext *ctx, c
 }
 
 /* The hook (§6.2), from the patched site. One return: the stock dispatcher with the unchanged record and length. With
- * no context it is the peek and the stock call, nothing before them; the entry stamp (fields 16, 37) is taken once a
- * context is found, with whether the cycle counter runs (the fork's first review pass, F7). */
+ * no context it is the peek and the stock call, nothing before them; the fire's entry stamp (fields 16, 37) is taken at
+ * a matched entry, after the counter is turned on (C2-decisions R.1). */
 int damage_input_hook(const uint8_t *record, uint32_t len) {
     customCfwContext *ctx = peekCustomCfwContext();                             /* step 1: peek, never get */
-    if (ctx != 0) {
-        uint32_t timed = damage_dwt_running();
-        damage_input_fire(ctx, record, DMG_DWT_CYCCNT, timed);
-    }
+    if (ctx != 0) damage_input_fire(ctx, record);
     return DMG_INPUT_DISPATCH(record, len);                                     /* step 16 */
 }
