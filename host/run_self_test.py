@@ -136,6 +136,11 @@ def main(argv):
         if why:
             skips["engine (C1) or input (C2)"].append(vec["name"])
             print(f"  skip  {vec['name']} (no self-test form: {why})"); continue
+        # C2 F2: a vector whose expectations are not filled yet (a frozen copy before run_vectors.py --write) has nothing
+        # to compare with: it fails the run by name, and the run goes on (it ended in a KeyError)
+        empty = [i for i, st in enumerate(vec["steps"]) if not all(k in st.get("expect", {}) for k in ("L", "R", "rc"))]
+        if empty:
+            bad += 1; print(f"  FAIL  {vec['name']}: steps {empty[:5]}{'…' if len(empty) > 5 else ''} have no expectation (not filled)"); continue
         bad_before = bad
         skipped = False
         for lens in ("L", "R"):
