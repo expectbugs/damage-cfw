@@ -528,7 +528,7 @@ EXTRA = [
     X("restart-h-low-clamp", M, [("            if (e->H < 1) e->H = 1;\n", "")],
       "H clamped to 1 on RETARGET's restart path", "T 'from 2 rows drawn to h1 10 ... clamped to 1 row'"),
     X("restart-h-high-clamp", M, [("            if (e->H > (int32_t)DMG_IMAGE2_MAX_H) e->H = (int32_t)DMG_IMAGE2_MAX_H;\n", "")],
-      "H clamped to 2048 on RETARGET's restart path", "unknown: no pin (an overshoot past 2048 on a restart; read in the source)"),
+      "H clamped to 2048 on RETARGET's restart path", "v4-vscale-draw (a RETARGET to h0 = h1 = 2040, step 34)"),
     X("overlay-get", "debug.c", [("    if (ctx == 0) return;\n\n    char line[96];", "    ctx = getCustomCfwContext();\n    if (ctx == 0) return;\n\n    char line[96];")],
       "the overlay takes the caller's context, never a get (C2 F2)", "verify.py step 8's A6-1 check in the ARM build (the engine's "
       "preserve path hands its r3 to a get's allocation again)", arm=True),
