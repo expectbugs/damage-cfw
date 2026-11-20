@@ -384,6 +384,7 @@ static void damage_motion_close(customCfwContext *ctx, uint32_t slot) {
     if (st == DMG_INST_EMPTY) return;
     if (st == DMG_INST_DRAWING) damage_motion_note_close(ctx, slot, in);
     in->state = DMG_INST_EMPTY;
+    in->owns = 0;                                        /* C3 (§7.3): every close ends the mark (EMPTY already does) */
     ctx->dmg_panel_stale = 1;
 }
 
@@ -943,7 +944,9 @@ static int32_t damage_motion_source(customCfwContext *ctx, const damage_track *t
  * copied shadow), this lens's areas. Each track paints its whole area: its backdrop (a level · the
  * capture · nothing), then its state clipped to the area. With `record`, each track's drawn state is
  * kept (`last`, the copy hook's; a RETARGET restarts from it). */
-static void damage_motion_paint(customCfwContext *ctx, damage_instance *in, uint8_t *buf, uint32_t k, uint32_t lens, int record) {
+static void damage_motion_paint(customCfwContext *ctx, damage_instance *in, uint8_t *buf, const uint8_t *shadow, uint32_t k,
+                                uint32_t lens, int record) {
+    (void)shadow;   /* C3: the source and the backdrop `new` read it (build 4) */
     for (uint32_t t = 0; t < in->tracks; t++) {
         damage_track *tr = &in->track[t];
         const uint16_t *a = tr->area[lens];
@@ -1025,8 +1028,43 @@ static uint32_t damage_motion_end_crc(const uint8_t *shadow, const damage_instan
     return ~crc;
 }
 
-/* "Meets" (§5.5): the bounding boxes of two tracks' pairs intersect — one decision on both lenses. */
+/* C3 (§7.3): a track's box over both lenses (l, t, r, b) — its pair's x range on either lens, its one row range — and an
+ * instance's owned rect: on one lens the bounding box of its tracks' rects there; over both lenses (`lens` 2) the bounding
+ * box of its tracks' boxes, so the closes that meet by it decide alike on both lenses as §5.5's "meets" does. */
+static void damage_track_box(const damage_track *p, uint32_t lens, int32_t *b) {
+    int32_t l0 = p->area[0][0], l1 = p->area[1][0];
+    b[0] = lens == 2u ? (l0 < l1 ? l0 : l1) : p->area[lens][0];
+    b[2] = (lens == 2u ? (l0 > l1 ? l0 : l1) : p->area[lens][0]) + p->area[0][2];
+    b[1] = p->area[0][1]; b[3] = b[1] + p->area[0][3];
+}
+static void damage_own_box(const damage_instance *in, uint32_t lens, int32_t *b) {
+    b[0] = (int32_t)PANEL_W; b[1] = (int32_t)PANEL_H; b[2] = 0; b[3] = 0;
+    for (uint32_t t = 0; t < in->tracks; t++) {
+        int32_t q[4];
+        damage_track_box(&in->track[t], lens, q);
+        if (q[0] < b[0]) b[0] = q[0];
+        if (q[1] < b[1]) b[1] = q[1];
+        if (q[2] > b[2]) b[2] = q[2];
+        if (q[3] > b[3]) b[3] = q[3];
+    }
+}
+static int damage_boxes_meet(const int32_t *p, const int32_t *q) { return p[0] < q[2] && q[0] < p[2] && p[1] < q[3] && q[1] < p[3]; }
+
+/* "Meets" (§5.5): the bounding boxes of two tracks' pairs intersect — one decision on both lenses. C3 (§7.3): an owning
+ * instance meets another when the other's areas meet its owned rect; two owning instances meet when their owned rects
+ * intersect (`owns` is read only on open instances and on a PLAY's candidate, which carries it from its walk). */
 static int damage_motion_areas_meet(const damage_instance *a, const damage_instance *b) {
+    if (a->owns || b->owns) {
+        int32_t oa[4], ob[4];
+        if (a->owns && b->owns) { damage_own_box(a, 2u, oa); damage_own_box(b, 2u, ob); return damage_boxes_meet(oa, ob); }
+        const damage_instance *o = a->owns ? a : b, *x = a->owns ? b : a;
+        damage_own_box(o, 2u, oa);
+        for (uint32_t j = 0; j < x->tracks; j++) {
+            damage_track_box(&x->track[j], 2u, ob);
+            if (damage_boxes_meet(oa, ob)) return 1;
+        }
+        return 0;
+    }
     for (uint32_t i = 0; i < a->tracks; i++)
         for (uint32_t j = 0; j < b->tracks; j++) {
             const damage_track *p = &a->track[i], *q = &b->track[j];
@@ -1204,6 +1242,7 @@ static void damage_motion_apply(customCfwContext *ctx, uint8_t *shadow, damage_m
     }
     damage_instance *c = &m->cand, *in = &ctx->eng_inst[m->slot];
     if (m->sub == DMG_MOTION_PLAY) {
+        c->owns = (c->pflags & DMG_PROG_OWN) ? 1u : 0u;  /* C3 (§7.3): it meets by its owned rect from its close pass on */
         for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
             damage_instance *o = &ctx->eng_inst[i];
             if (o->state == DMG_INST_EMPTY) continue;
@@ -1225,7 +1264,9 @@ static void damage_motion_apply(customCfwContext *ctx, uint8_t *shadow, damage_m
     for (uint32_t t = 0; t < c->tracks; t++) c->track[t].last.set = 0;
     c->d = 0; c->drawn = 0; c->folded = 0; c->step_us_max = 0;
     c->state = DMG_INST_EMPTY;
-    damage_motion_paint(ctx, c, shadow, c->T, lens, 0);          /* END, into the shadow */
+    /* END, into the shadow — C3 (§7.3): an OWN program writes nothing there; its CRC is the shadow's over its areas right
+     * after the message's closes */
+    if (!c->owns) damage_motion_paint(ctx, c, shadow, 0, c->T, lens, 0);
     c->end_crc = damage_motion_end_crc(shadow, c, lens);
     c->t0 = FW_MS_TICK;
     in->state = DMG_INST_EMPTY;
@@ -1256,7 +1297,7 @@ static void damage_motion_commit(customCfwContext *ctx, uint8_t *shadow, damage_
     for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++)
         if (i != slot && ctx->eng_inst[i].state != DMG_INST_EMPTY && damage_motion_areas_meet(&ctx->eng_inst[i], c))
             damage_motion_close(ctx, i);
-    damage_motion_paint(ctx, c, shadow, c->T, lens, 0);          /* END, into the shadow */
+    damage_motion_paint(ctx, c, shadow, 0, c->T, lens, 0);       /* END, into the shadow */
     uint32_t crc = damage_motion_end_crc(shadow, c, lens);
     damage_motion_note *n = &ctx->eng_commit[slot];
     n->drawn = 0; n->folded = 0; n->us = 0;
@@ -1482,6 +1523,42 @@ static uint32_t damage_engine_wake(customCfwContext *ctx) {
     return out.wait;
 }
 
+/* ---- C3 (§7.3): the held present — the job's owned rects --------------------------------------------------------
+ * present_shadow (the image worker, holding the display gate) runs this before it publishes the job: with the engine word
+ * claimed it reads each slot's state and owns mark once and records, in the context's queued set, the owned rect on this
+ * lens of every slot that owns — drawing, waiting or done — then lets the word down; the copy hook's direct path reads the
+ * set once and copies the shadow everywhere but inside it. A claim that fails records no rect (the copy is whole) and is
+ * counted in field 33 (§5.11: the ui_task's claim does not fail on the glasses; a host door makes it fail). Before the
+ * claim, the marks are read once without the word: only this task (the ui_task: a PLAY, a PLAY-AFTER) makes an instance
+ * owning, so a read that finds none open is exact, and a job with no owner then takes C2's path whole, with no claim
+ * (the brief's first risk: with no owner open the copy stays C2's byte for byte). A release point that lands between the
+ * snapshot and the copy (after the let-down) leaves the rect out of that one copy; its stale mark and the stock repaint
+ * follow (§7.14). */
+#ifdef CFW_HOST
+#define DMG_PRESENT_CLAIM(ctx) (host_present_claim_fail ? (host_present_claim_fail = 0u, 0) : damage_engine_claim(ctx))
+#else
+#define DMG_PRESENT_CLAIM(ctx) damage_engine_claim(ctx)
+#endif
+static void damage_present_owners(customCfwContext *ctx) {
+    ctx->own_q_n = 0;
+    uint32_t any = 0;
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) any |= ctx->eng_inst[i].state != DMG_INST_EMPTY && ctx->eng_inst[i].owns;
+    if (!any) return;
+    if (!DMG_PRESENT_CLAIM(ctx)) { __atomic_add_fetch(&ctx->eng_folds, 1u, __ATOMIC_SEQ_CST); return; }
+    uint32_t lens = damage_lens(), n = 0;
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
+        const damage_instance *in = &ctx->eng_inst[i];
+        if (in->state == DMG_INST_EMPTY || !in->owns) continue;          /* each read once, under the word */
+        int32_t b[4];
+        damage_own_box(in, lens, b);
+        ctx->own_q[n][0] = (uint16_t)b[0]; ctx->own_q[n][1] = (uint16_t)b[1];
+        ctx->own_q[n][2] = (uint16_t)(b[2] - b[0]); ctx->own_q[n][3] = (uint16_t)(b[3] - b[1]);
+        n++;
+    }
+    ctx->own_q_n = (uint8_t)n;
+    damage_engine_letdown(ctx);
+}
+
 /* ---- the copy hook's draw (§5.3) ------------------------------------------------------------------- */
 
 /* Microseconds since the DWT stamp c0, with the calibration the copy hook's own stamp already made
@@ -1521,12 +1598,16 @@ static void damage_engine_note_done(customCfwContext *ctx, uint32_t slot, const 
  * the instance done, owes its notify and sets the stale mark (DMG_PRESENT_LAST): the next present goes
  * whole (A.12) — except a local instance's (C2, FIRMWARE.md §6.4): it holds at d = T, drawing, owing nothing. The outstanding mark is cleared on every run, claimed or not. With no PLAY accepted this
  * boot (no thread) nothing can be drawing: one load and compare. */
-static __attribute__((noinline)) uint32_t damage_engine_present(customCfwContext *ctx, uint32_t path) {
+static __attribute__((noinline)) uint32_t damage_engine_present(customCfwContext *ctx, uint32_t path, const uint8_t *shadow) {
     if (ctx->eng_thread == 0u) return 0;
     ctx->eng_outstanding = 0;
-    uint32_t drawing = 0;
-    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) drawing |= ctx->eng_inst[i].state == DMG_INST_DRAWING;
-    if (!drawing) return 0;                               /* a hint read without the word; re-read under it */
+    uint32_t drawing = 0, owning = 0;
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
+        uint8_t st = ctx->eng_inst[i].state;
+        drawing |= st == DMG_INST_DRAWING;
+        owning |= st != DMG_INST_EMPTY && ctx->eng_inst[i].owns;   /* C3: a done owner ends at the stock path (§7.3) */
+    }
+    if (!drawing && !(owning && path != DMG_PATH_PRESERVE)) return 0;   /* a hint read without the word; re-read under it */
     uint32_t lens = damage_lens();
     uint8_t *fb = FW_DISPLAY_FB;
     if (!damage_engine_claim(ctx)) {                      /* held: the step is folded, nothing waits (§5.11 row 3) */
@@ -1547,6 +1628,7 @@ static __attribute__((noinline)) uint32_t damage_engine_present(customCfwContext
          * (a drawing instance always has its cache: every release point that takes it ends them all) */
         for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++)
             if (ctx->eng_inst[i].state == DMG_INST_DRAWING) ctx->eng_inst[i].state = DMG_INST_DONE;
+        for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) ctx->eng_inst[i].owns = 0;   /* C3 (§7.3): and owns nothing */
         /* the copy just put END where the panel shows step d: this refresh goes whole, as a lost claim's
          * on the direct path does (no hint can reach here on the host: mode 24 settles a lapse first) */
         if (lapsed) r = DMG_PRESENT_DREW;
@@ -1561,10 +1643,29 @@ static __attribute__((noinline)) uint32_t damage_engine_present(customCfwContext
             if (k > T) k = T;
             if (k <= d) {
                 if (path == DMG_PATH_PRESERVE) continue;         /* the framebuffer already holds step d */
+                if (in->owns) continue;                          /* C3 (§7.3): an owner draws only at k > d, on every path:
+                                                                  * its owned rect, left out of the copy, holds step d */
                 k = d;
             }
+            /* C3: an owner reads the shadow (`new`, LAND). With none — no direct copy since the context was made or since
+             * mode 11, which no open owner outlives: a PLAY's own present is a direct copy — it cannot be drawn: it turns
+             * done and owns nothing, as on the stock path, and the step is folded (a guard; no input reaches it) */
+            if (in->owns && shadow == 0) {
+                in->state = DMG_INST_DONE; in->owns = 0;
+                __atomic_add_fetch(&ctx->eng_folds, 1u, __ATOMIC_SEQ_CST);
+                continue;
+            }
             uint32_t c0 = DMG_DWT_CYCCNT;
-            damage_motion_paint(ctx, in, fb, k, lens, 1);
+            if (in->owns && k == T && (in->pflags & DMG_PROG_LAND)) {
+                /* C3 (§7.3): LAND — step T is the shadow copied into this lens's owned rect, in place of its tracks; the
+                 * mark ends and the instance is done below (its notify owed, the present whole, the panel stale) */
+                int32_t b[4];
+                damage_own_box(in, lens, b);
+                damage_copy_rect(fb, shadow, b[0], b[1], b[2], b[3]);
+                in->owns = 0;
+            } else {
+                damage_motion_paint(ctx, in, fb, shadow, k, lens, 1);
+            }
             uint32_t us = damage_engine_us(ctx, c0);
             if (us > in->step_us_max) in->step_us_max = us;
             r |= DMG_PRESENT_DREW;

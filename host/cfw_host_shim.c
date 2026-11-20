@@ -119,6 +119,8 @@
  *   C2 F1 (Damage FIRMWARE.md §6): `input DEV ID VALUE` (a record through the input hook; answers "input RV"),
  *                    `page 0|1`, `kcount`, `sendfail 0|1`, `sendword`, `bind`, `blist N`, `bentry N`, `loc N`, `ctxany`,
  *                    `bindseq N`, `door HEX`, `doorword` — each described where it is handled (host/README.md lists them)
+ *   C3 F1 (Damage FIRMWARE.md §7.3): `own N` (slot N's owns mark, version, record flags, owned rect), `pfail` (present_shadow's
+ *                    next claim fails), `snapdoor HEX` (a request between the owned rects' snapshot and the job's publication)
  * Every message the patch code sends answers "send TYPE SID HEX" — from the RIGHT lens
  * only: the stock senders refuse on the left lens (FUN_00475b14 -> FUN_0046f258 -> 8), and
  * so does h_send, so a test sees what the phone would.
@@ -175,6 +177,9 @@ uint32_t host_local(uint32_t n, uint32_t *out);
 uint32_t host_ctx_present(void);
 void host_bind_seq(uint32_t v);
 extern void (*volatile host_word_door)(void);   /* damage_input.c, host only: run while a holder holds the word */
+extern volatile uint32_t host_present_claim_fail;   /* zlib_glue.c, host only (C3): present_shadow's claim fails once */
+extern void (*volatile host_snap_door)(void);       /* zlib_glue.c, host only (C3): run between the rects' snapshot and the publication */
+uint32_t host_own(uint32_t n, uint32_t *out);
 int damage_input_hook(const uint8_t *record, uint32_t len);   /* damage_input.c: the patched site's target */
 
 /* ---- fixed regions (addresses from the patch sources) ---- */
@@ -460,6 +465,18 @@ static void h_door(void) {
     door_runs++;
     door_word = host_engine_word();
     uint32_t stream[4] = {0, (uint32_t)(uintptr_t)door_msg, (uint32_t)door_len, 0};   /* pb_istream_t */
+    settings_decode_wrapper(stream, 0, 0);
+}
+
+/* C3 F1: the snapshot door (zlib_glue.c DMG_HOST_SNAP_DOOR) — `snapdoor HEX` arms it once with a whole sid-0x09 request,
+ * which goes through settings_decode_wrapper after present_shadow recorded the owned rects and let the word down and
+ * before it published the job (a release point landing between the snapshot and the copy, §7.14) */
+static uint8_t snap_msg[256];
+static size_t snap_len;
+static void h_snap_door(void) {
+    host_snap_door = 0;
+    door_runs++;
+    uint32_t stream[4] = {0, (uint32_t)(uintptr_t)snap_msg, (uint32_t)snap_len, 0};   /* pb_istream_t */
     settings_decode_wrapper(stream, 0, 0);
 }
 
@@ -824,6 +841,18 @@ int main(void) {
         } else if (!strncmp(line, "door ", 5)) {
             if (!unhex(line + 5, door_msg, sizeof door_msg, &door_len)) { printf("error door hex\n"); continue; }
             host_word_door = h_door;
+        } else if (!strncmp(line, "snapdoor ", 9)) {
+            /* C3 F1: a request run between present_shadow's snapshot of the owned rects and the job's publication */
+            if (!unhex(line + 9, snap_msg, sizeof snap_msg, &snap_len)) { printf("error snapdoor hex\n"); continue; }
+            host_snap_door = h_snap_door;
+        } else if (!strncmp(line, "pfail", 5)) {
+            host_present_claim_fail = 1;                 /* C3 F1: present_shadow's next claim fails (a whole copy, 33 + 1) */
+        } else if (!strncmp(line, "own ", 4)) {
+            /* C3 F1: "own N STATE OWNS VERSION PFLAGS L T R B" (this lens's owned rect) */
+            uint32_t v[8] = {0}, n = (uint32_t)strtoul(line + 4, 0, 10), k = host_own(n, v);
+            printf("own %u", n);
+            for (uint32_t i = 0; i < k; i++) printf(" %u", v[i]);
+            printf("%s\n", k ? "" : " none");
         } else if (!strncmp(line, "doortrc", 7)) {
             host_word_door = h_door_trc;                 /* C2 F2's last fix round: stock's TRCENA clear inside a fire */
         } else if (!strncmp(line, "doorword", 8)) {

@@ -776,11 +776,27 @@ static int image_dispatch(uint8_t *state, const uint8_t *src, uint32_t srclen, i
  * already owns the stock display gate, so the shadow cannot change until the task has
  * copied it. The display task consumes this job in display_copy_hook immediately before
  * its normal panel refresh, bypassing LVGL and the stock 576x288 compositor copy. */
+/* C3 (Damage FIRMWARE.md §7.3) host doors: a present_shadow claim that fails once (`pfail`), and a request run between the
+ * owned rects' snapshot and the job's publication (`snapdoor`) — a release point landing there. Nothing on the glasses:
+ * the glasses build is byte-identical without them. */
+#ifdef CFW_HOST
+volatile uint32_t host_present_claim_fail;
+void (*volatile host_snap_door)(void);
+#define DMG_HOST_SNAP_DOOR() do { if (host_snap_door) host_snap_door(); } while (0)
+#else
+#define DMG_HOST_SNAP_DOOR() do { } while (0)
+#endif
+
 static void present_shadow(uint8_t *state, uint32_t w, uint32_t h, cfw_rectlist *rl) {
     customCfwContext *ctx = getCustomCfwContext();
     uint8_t *shadow = cfw_shadow_buffer(state);
     if (ctx == 0 || shadow == 0 || w != IMAGE_W || h != IMAGE_H) return;
     if (ctx->dmg_st_active) return;                   /* a self-test step: nothing is published */
+
+    /* Damage C3 (FIRMWARE.md §7.3): the owned rect of every slot that owns rides the job — recorded under the engine word,
+     * the word let down, before the job is published (damage_motion.c damage_present_owners) */
+    damage_present_owners(ctx);
+    DMG_HOST_SNAP_DOOR();
 
     /* Damage mode 24: the batch's present hint rides the job (the worker holds the display
      * gate until the copy hook consumes both); no hint means the full refresh. */
@@ -788,11 +804,13 @@ static void present_shadow(uint8_t *state, uint32_t w, uint32_t h, cfw_rectlist 
     ctx->dmg_hint_q_y0 = rl ? rl->hint_y0 : 0u;
     ctx->dmg_hint_q_y1 = rl ? rl->hint_y1 : 0u;
     ctx->direct_shadow = shadow;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);          /* C3: the job's rects and pointer stored before the publication */
     ctx->direct_pending = 1;                          /* publish last */
     if (FW_DISPLAY_QUEUE(0, 0, 0, 0, PANEL_W, PANEL_H) != 0) {
         ctx->direct_pending = 0;
         ctx->direct_shadow = 0;
         ctx->dmg_hint_q_on = 0;
+        ctx->own_q_n = 0;                             /* C3: the rects go with the job */
         return;
     }
     if (rl) rl->direct_submitted = 1;
@@ -955,6 +973,7 @@ static int cfw_cleanup_session(void) {
     ctx->direct_shadow = 0;
     ctx->direct_failed = 0;
     damage_session_cleanup(ctx);                     /* a release point: the instances and the cache go (C1) */
+    ctx->eng_shadow = 0;                             /* C3: no instance is left to read it; the session's shadow may go */
 
     /* Suppress callbacks before asking the timer service to stop/delete them;
      * a callback already dispatched on the timer thread will then be harmless. */
@@ -1003,6 +1022,48 @@ static void copy_panel(uint8_t *fb, const uint8_t *shadow) {
     for (uint32_t i = 0; i < PANEL_BYTES / 4u; i++) dst[i] = src[i];
 }
 
+/* C3 (Damage FIRMWARE.md §7.3, §7.12): pixels [x0, x1) of one packed row copied from `src` to `dst` at the same place —
+ * whole bytes, a nibble at each odd edge (high nibble = the left pixel). The direct path's copy outside the owned rects,
+ * the backdrop `new`, REVEAL of `new` at the same place, LAND's copy. */
+static void damage_copy_span(uint8_t *dst, const uint8_t *src, int32_t x0, int32_t x1) {
+    if (x0 >= x1) return;
+    if (x0 & 1) { uint32_t i = (uint32_t)x0 >> 1; dst[i] = (uint8_t)((dst[i] & 0xF0u) | (src[i] & 0x0Fu)); x0++; }
+    for (; x0 + 1 < x1; x0 += 2) dst[(uint32_t)x0 >> 1] = src[(uint32_t)x0 >> 1];
+    if (x0 < x1) { uint32_t i = (uint32_t)x0 >> 1; dst[i] = (uint8_t)((dst[i] & 0x0Fu) | (src[i] & 0xF0u)); }
+}
+
+/* A rect (l, t, r, b) of the shadow into the framebuffer at the same place (C3: the backdrop `new`, LAND's copy). */
+static void damage_copy_rect(uint8_t *dst, const uint8_t *src, int32_t l, int32_t t, int32_t r, int32_t b) {
+    for (int32_t y = t; y < b; y++)
+        damage_copy_span(dst + (uint32_t)y * (PANEL_W / 2u), src + (uint32_t)y * (PANEL_W / 2u), l, r);
+}
+
+/* C3 (Damage FIRMWARE.md §7.3): the direct path's copy with owned rects in the job — the shadow into the framebuffer
+ * everywhere but inside the `n` rects (l, t, w, h; at most four, each inside the panel), nibble-exact at odd edges. A row
+ * no rect covers is copied whole; in one that some do, the spans between them (sorted by their left edge, overlaps
+ * merged by the running right edge). */
+static void copy_panel_except(uint8_t *fb, const uint8_t *shadow, const uint16_t (*rects)[4], uint32_t n) {
+    for (uint32_t y = 0; y < PANEL_H; y++) {
+        int32_t l[DMG_ENG_SLOTS], r[DMG_ENG_SLOTS];
+        uint32_t k = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            if (y < rects[i][1] || y >= (uint32_t)rects[i][1] + rects[i][3]) continue;
+            int32_t a = rects[i][0], b = (int32_t)rects[i][0] + rects[i][2];
+            uint32_t j = k++;
+            for (; j > 0u && l[j - 1u] > a; j--) { l[j] = l[j - 1u]; r[j] = r[j - 1u]; }   /* insertion, by the left edge */
+            l[j] = a; r[j] = b;
+        }
+        uint8_t *d = fb + y * (PANEL_W / 2u);
+        const uint8_t *s = shadow + y * (PANEL_W / 2u);
+        int32_t x = 0;
+        for (uint32_t i = 0; i < k; i++) {
+            damage_copy_span(d, s, x, l[i]);
+            if (r[i] > x) x = r[i];
+        }
+        damage_copy_span(d, s, x, (int32_t)PANEL_W);
+    }
+}
+
 /* Replaces both display-task calls to the stock 576x288 packed-buffer copier.
  * A pending custom job copies the full 640x480 shadow straight into the
  * physical 640x480 4bpp framebuffer. Once that succeeds, unrelated stock widget
@@ -1021,8 +1082,9 @@ void display_copy_hook(void) {
                  * rows only, so it goes and the refresh is full */
                 ctx->dmg_hint_r_on = 0;
                 /* Damage C1 (damage_motion.c, FIRMWARE.md §5.3): an engine refresh draws its due steps
-                 * over the preserved frame, and cleans the cache itself */
-                damage_engine_present(ctx, DMG_PATH_PRESERVE);
+                 * over the preserved frame, and cleans the cache itself; C3 (§7.3): `new` and LAND read the
+                 * shadow the last direct copy took */
+                damage_engine_present(ctx, DMG_PATH_PRESERVE, ctx->eng_shadow);
                 return;                                  /* preserve the physical direct frame */
             }
             ctx->direct_active = 0;                       /* fail open to the stock compositor */
@@ -1037,7 +1099,7 @@ void display_copy_hook(void) {
             ctx->dmg_direct_presented = 0; ctx->dmg_hint_r_on = 0; ctx->dmg_hint_q_on = 0; ctx->dmg_panel_stale = 1;
             /* Damage C1 (FIRMWARE.md §5.3): no step can be drawn over stock content, so every drawing
              * instance turns done, with no notify, before the stock copy (the tail call stays) */
-            damage_engine_present(ctx, DMG_PATH_STOCK);
+            damage_engine_present(ctx, DMG_PATH_STOCK, 0);
         }
         FW_DISPLAY_COPY();
         return;
@@ -1053,11 +1115,21 @@ void display_copy_hook(void) {
     uint8_t hide = ctx->diag_hide;
     int ok = fb != 0;
     uint32_t eng = 0;
+    /* Damage C3 (FIRMWARE.md §7.3): the job's owned rects, read once (present_shadow wrote them before it published the
+     * job); consumed with the job */
+    uint16_t own[DMG_ENG_SLOTS][4];
+    uint32_t nown = ctx->own_q_n;
+    if (nown > DMG_ENG_SLOTS) nown = DMG_ENG_SLOTS;
+    for (uint32_t i = 0; i < nown; i++)
+        for (uint32_t f = 0; f < 4u; f++) own[i][f] = ctx->own_q[i][f];
+    ctx->own_q_n = 0;
     if (ok) {
-        copy_panel(fb, shadow);
+        if (nown == 0u) copy_panel(fb, shadow);          /* no owner: C2's copy, the whole panel */
+        else copy_panel_except(fb, shadow, (const uint16_t (*)[4])own, nown);
+        ctx->eng_shadow = shadow;
         /* Damage C1 (damage_motion.c, FIRMWARE.md §5.3): every drawing instance's due step over the copied
          * shadow, under the overlay; the FW_FLUSH below covers it */
-        eng = damage_engine_present(ctx, DMG_PATH_DIRECT);
+        eng = damage_engine_present(ctx, DMG_PATH_DIRECT, shadow);
         if (!hide) cfw_draw_flags(ctx, fb, PANEL_W, PANEL_H);
     }
 
@@ -1097,7 +1169,7 @@ void display_copy_hook(void) {
          * damage_refresh_hook stamp this stock refresh and send a presented notify for a frame
          * that never went — the record Phase 2's test stop prices with (2026-09-16 review). */
         ctx->dmg_direct_presented = 0;
-        damage_engine_present(ctx, DMG_PATH_STOCK);  /* Damage C1: the fb == 0 copy is the stock path too (§5.3) */
+        damage_engine_present(ctx, DMG_PATH_STOCK, 0);  /* Damage C1: the fb == 0 copy is the stock path too (§5.3) */
         FW_DISPLAY_COPY();
     }
     ctx->last_present_us = cfw_time_end(&t);

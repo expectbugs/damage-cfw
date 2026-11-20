@@ -1892,6 +1892,125 @@ def v2_walk_checks(check, kf):
     check("the open version-2 instance draws on to step T and is done (state 2, d 4); the next version-2 PLAY is refused 5",
           (ins[0][0], ins[0][2], rcs(lines)[-1], dmg(lines)["refReason"]), (2, 4, -1, 5))
 
+# ---- C3 F1 (Damage FIRMWARE.md §7.3): the owning instance, LAND, the held present — written from the contract's text ----
+def own_checks(check, kf):
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    arm = lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS).hex(), "msg " + kf]
+    AREA = (101, 100, 39, 21)                                          # an odd left edge: x 101..139, rows 100..120
+    PO = prog2(track([seg2(FILL, 4, kind=9)], 2, AREA), flags=OWN)     # T 4: the area at level 9 at every step
+    PL = prog2(track([seg2(FILL, 4, kind=9)], 2, AREA), flags=OWN | LAND)
+    def frame(level, r=(90, 90, 70, 40)): return "msg " + batch_hex(bytes([21]) + rect(*r) + bytes([level]))
+    run4 = ["tick 1034", "wake", "tick 1068", "wake", "tick 1102", "wake"]  # steps 2, 3, 4 (step 1 is the PLAY's present)
+    def val(lines, w): return [l.split()[1] for l in lines if l.startswith(w + " ")]
+    def owns(lines): return [[int(v) for v in l.split()[2:6]] for l in lines if l.startswith("own ")]
+    ROW = "fpx 100 100 41 1"                                           # row 100, x 100..140: one pixel each side of the rect
+    INSIDE, RING_ = "fpx 101 100 39 21", "fpx 90 90 70 40"
+    def ring(lines, w="fpx"):
+        """the 70x40 read as rows: True where the pixel lies in the owned rect"""
+        return val(lines, w)
+
+    print("-- C3 F1: a phone frame under an owner (§7.3: held inside the owned rect, copied outside)")
+    lines = run(arm + [m19(16, PO), "px 90 90 70 40", play(0), "px 90 90 70 40", "own 0", frame(3), ROW, INSIDE, "px 90 90 70 40",
+                       "fpx 90 90 70 40"])
+    px0, px1, pxf = val(lines, "px")
+    fr = val(lines, "fpx")
+    check("an OWN PLAY writes nothing into the shadow (no END); the instance owns (state 1, owns 1, version 2, flags 1)",
+          (px0 == px1, owns(lines)[0]), (True, [1, 1, 2, 1]))
+    check("a phone frame (level 3 over 90..159 x 90..129) under the owner: the owned rect's framebuffer bytes keep step 1 (9),"
+          " nibble-exact at its odd left edge; the pixels beside it take the frame", (fr[0], fr[1] == "9" * (39 * 21)),
+          ("3" + "9" * 39 + "3", True))
+    whole = fr[2]
+    outside = all(whole[r * 70 + c] == pxf[r * 70 + c] for r in range(40) for c in range(70)
+                  if not (100 <= 90 + r < 121 and 101 <= 90 + c < 140))
+    check("everywhere outside the owned rect the framebuffer equals the shadow, which took the frame inside the rect too",
+          (outside, pxf[10 * 70 + 11:10 * 70 + 50]), (True, "3" * 39))
+
+    lines = run(arm + [frame(6), m19(16, PO), play(0), "inst 0", "px 101 100 39 21"])
+    endcrc = [int(l.split()[2:][9]) for l in lines if l.startswith("inst ")][0]
+    check("its END CRC (notify field 8) is the shadow's CRC-32 over its areas taken after the message's closes (§7.3: no END)",
+          endcrc, zlib.crc32(packed(val(lines, "px")[0], 39, 21)))
+
+    print("-- C3 F1: done and owning, held across presents; LAND (§7.3)")
+    tel = lambda lines: [l for l in sends(lines) if "8a07" not in l.split()[3][:16] and l.split()[3][8:12] == "fa06"]
+    lines = run(arm + [m19(16, PO), play(0)] + run4 + ["own 0", frame(3), frame(4), frame(5), INSIDE, "fpx 90 90 70 1",
+                       "settings " + control(OP_TELEMETRY, 9).hex(), "msg " + batch_hex(bytes([26, 2, 0])), INSIDE, "own 0",
+                       "settings " + control(OP_TELEMETRY, 10).hex()])
+    fr = val(lines, "fpx")
+    t40 = [run_vectors._fields(bytes.fromhex(l.split()[3]))[-1][2] for l in sends(lines) if l.split()[3][8:12] == "fa06"]
+    t40 = [[v for f, wt, v, raw in run_vectors._fields(b) if f == 40] for b in t40]
+    check("after step T without LAND the instance is done and keeps owning (state 2, owns 1); three phone frames leave its rect"
+          " at step T while the row above takes the last frame (5); telemetry 40 bit 0 while it owns",
+          (owns(lines)[0][:2], fr[0] == "9" * 819, fr[1], t40[-2]), ([2, 1], True, "5" * 70, [1]))
+    check("a CLOSE ends the mark and its present copies the shadow into the rect that was owned; telemetry 40 then 0",
+          (fr[2] == "5" * 819, owns(lines)[1][:2], t40[-1]), (True, [0, 0], [0]))
+    lines = run(arm + [m19(16, PL), play(0), frame(3), "tick 1034", "wake", "tick 1068", "wake", INSIDE, "own 0", "tick 1102",
+                       "wake", INSIDE, "own 0", "inst 0", frame(6), INSIDE])
+    fr = val(lines, "fpx")
+    m114 = [l for l in sends(lines) if l.split()[3][8:12] == "9207"]
+    check("LAND: steps 1-3 keep the rect at 9 over the frame (3); at step T the shadow is copied in (3), the mark ends and the"
+          " instance is done, its last-step notify sent (outcome 0); the next frame is copied whole (6)",
+          (fr[0] == "9" * 819, owns(lines)[0][:2], fr[1] == "3" * 819, owns(lines)[1][:2], len(m114), fr[2] == "6" * 819),
+          (True, [1, 1], True, [2, 0], 1, True))
+
+    print("-- C3 F1: what ends the mark (§7.3): a cache write's close, the stock path, a keyframe, a release point")
+    lines = run(arm + [m19(16, PO), play(0)] + run4 + [m19(16, PO), "own 0", INSIDE, frame(7), INSIDE])
+    fr = val(lines, "fpx")
+    check("a cache write over the program closes it (the slot empty) and presents nothing: the rect still holds step T; the"
+          " next present copies the shadow there", (owns(lines)[0][0], fr[0] == "9" * 819, fr[1] == "7" * 819), (0, True, True))
+    lines = run(arm + [m19(16, PO), play(0)] + run4 + ["fb 0", frame(8), "fb 1", "own 0", frame(7), INSIDE])
+    check("a present on the stock path (a failed copy) ends the mark of a done owner (state 2, owns 0); the next frame is copied"
+          " whole", (owns(lines)[0][:2], val(lines, "fpx")[0] == "7" * 819), ([2, 0], True))
+    lines = run(arm + [m19(16, PO), play(0)] + run4 + ["tick 92000", "refresh", "own 0"])
+    check("a stock repaint after a lapse nothing has noticed (the stock path) ends it too", owns(lines)[0][:2], [2, 0])
+    lines = run(arm + [m19(16, PO), play(0)] + run4 + ["msg " + kf, "own 0", "crc"])
+    c = [l.split()[1:3] for l in lines if l.startswith("crc ")][-1]
+    check("a live keyframe closes the owner (slot empty) and its present is the whole shadow", (owns(lines)[0][0], c[0] == c[1]),
+          (0, True))
+
+    print("-- C3 F1: meeting by the owned rect (§7.3)")
+    G2 = prog2(track([seg2(FILL, 4, kind=9)], 2, (100, 100, 10, 10)), track([seg2(FILL, 4, kind=9)], 2, (130, 110, 10, 10)),
+               flags=OWN)                                              # owned rect 100..139 x 100..119, a gap between its tracks
+    GAP = prog2(track([seg2(FILL, 2, kind=4)], 2, (115, 104, 5, 5)))   # meets neither track, inside the owned rect
+    lines = run(arm + [m19(16, G2), m19(64, GAP), play(0), play(1, prog4=64), "own 0", "own 1"])
+    lines2 = run(arm + [m19(16, prog2(*[track([seg2(FILL, 4, kind=9)], 2, a) for a in ((100, 100, 10, 10), (130, 110, 10, 10))])),
+                        m19(64, GAP), play(0), play(1, prog4=64), "own 0", "own 1"])
+    check("a PLAY whose area meets an owner's owned rect (in the gap between its tracks) closes the owner; without OWN the same"
+          " two tracks are not met (both stay open)", ([o[:2] for o in owns(lines)], [o[:2] for o in owns(lines2)]),
+          ([[0, 0], [1, 0]], [[1, 0], [1, 0]]))
+    PB = lambda a: prog2(track([seg2(FILL, 4, kind=12)], 2, a), flags=OWN)
+    lines = run(arm + [m19(16, PO), m19(64, PB((130, 110, 30, 30))), m19(96, PB((300, 300, 20, 20))), play(0), play(1, prog4=96),
+                       play(2, prog4=64), "own 0", "own 1", "own 2"])
+    check("two owners meet when their owned rects intersect: the third PLAY (130..159 x 110..139) closes the first (101..139 x"
+          " 100..120) and leaves the second (300..319) owning", [o[:2] for o in owns(lines)], [[0, 0], [1, 1], [1, 1]])
+
+    print("-- C3 F1: a new out half over an earlier owner holds the area (§7.3, the closing present's exception)")
+    REV = prog2(track([seg2(REVEAL, 4, kind=3, src=12, xL=101, y=100, dxL=39, dy=21)], NONE, AREA), flags=OWN)   # 5 rows a step
+    lines = run(arm + [m19(16, PO), m19(64, REV), play(0)] + run4 + [frame(3), "tick 2000", play(1, prog4=64), "own 0", "own 1",
+                       "fpx 101 100 39 5", "fpx 101 105 39 16", "px 101 105 39 16"])
+    fr = val(lines, "fpx")
+    check("the earlier owner (slot 0, done at step T: 9) is closed by the new out half's PLAY; that present copies nothing into"
+          " the area, which the new owner holds: its step 1 reveals rows 100..104 (12) and rows 105..120 keep the earlier"
+          " owner's 9 — the shadow there holds the frame (3)",
+          ([o[:2] for o in owns(lines)], fr[0], fr[1], val(lines, "px")[0]),
+          ([[0, 0], [1, 1]], "c" * 195, "9" * 624, "3" * 624))
+
+    print("-- C3 F1: the held present's host doors (the build spec's F1)")
+    lines = run(arm + [m19(16, PO), play(0)] + run4 + ["engstat", "pfail", frame(3), "engstat", INSIDE, "own 0", frame(4), INSIDE])
+    st = [int(l.split()[3]) for l in lines if l.startswith("engstat")]
+    fr = val(lines, "fpx")
+    check("present_shadow's claim failing (the `pfail` door): no rect is recorded, the copy is whole (the rect takes the frame,"
+          " 3), field 33 + 1; the mark stands and the next present holds the rect again",
+          (st[1] - st[0], fr[0] == "3" * 819, owns(lines)[0][:2], fr[1] == "3" * 819), (1, True, [2, 1], True))
+    lines = run(arm + [m19(16, PO), play(0)] + run4 + ["snapdoor " + FC_RELEASE.hex(), frame(3), "doorword", INSIDE, "own 0",
+                       "fpx 90 90 70 1", "refresh", "engstat", "dmg"])
+    fr = val(lines, "fpx")
+    check("a release point between present_shadow's snapshot and the copy (the `snapdoor` door): the rect is left out of that"
+          " one copy (still 9) while the rest takes the frame, and the instance has ended; the stock repaint follows (the next"
+          " refresh takes the stock path: the panel marked stale, the direct frame no longer active) (§7.14)",
+          (val(lines, "doorword")[0], fr[0] == "9" * 819, owns(lines)[0][0], fr[1],
+           int([l for l in lines if l.startswith("engstat")][0].split()[8]), dmg(lines)["directActive"]),
+          ("1", True, 0, "3" * 70, 1, 0))
+
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
 # owning instance open that path must stay byte-for-byte C2's"). Two things are pinned per present: with nothing open
@@ -2489,6 +2608,7 @@ def main():
     ownfree_checks(check, kf)
     effects_flag_checks(check, kf)
     v2_walk_checks(check, kf)
+    own_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

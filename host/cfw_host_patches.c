@@ -273,6 +273,19 @@ uint32_t host_local(uint32_t n, uint32_t *out) {
     return 5;
 }
 
+/* C3 (Damage FIRMWARE.md §7.3): slot N's state, owns mark, record version and flags, and this lens's owned rect (l, t, r, b,
+ * the bounding box of its tracks' rects); the queued job's rect count as present_shadow last left it. */
+uint32_t host_own(uint32_t n, uint32_t *out) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (!ctx || n >= DMG_ENG_SLOTS) return 0;
+    const damage_instance *in = &ctx->eng_inst[n];
+    int32_t b[4];
+    damage_own_box(in, damage_lens(), b);
+    out[0] = in->state; out[1] = in->owns; out[2] = in->version; out[3] = in->pflags;
+    out[4] = (uint32_t)b[0]; out[5] = (uint32_t)b[1]; out[6] = (uint32_t)b[2]; out[7] = (uint32_t)b[3];
+    return 8;
+}
+
 /* The context's slot word holds a block (whatever peek says of it): did a get make one? */
 uint32_t host_ctx_present(void) {
     return *(customCfwContext **)CFW_CTX_SLOT != 0;

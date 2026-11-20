@@ -516,7 +516,9 @@ static void damage_motion_send_ui(customCfwContext *ctx);    /* the ui_task's no
                                   * turned the drawing instances done on a lapsed lease): its refresh goes whole
                                   * (a mode-24 hint is ignored) */
 #define DMG_PRESENT_LAST  2u     /* it drew an instance's last step: the next present goes whole (C1-decisions A.12) */
-static uint32_t damage_engine_present(customCfwContext *ctx, uint32_t path);
+static uint32_t damage_engine_present(customCfwContext *ctx, uint32_t path, const uint8_t *shadow);
+/* C3 (Damage FIRMWARE.md §7.3): the held present — present_shadow records the job's owned rects (damage_motion.c) */
+static void damage_present_owners(customCfwContext *ctx);
 static void damage_engine_send_owed(customCfwContext *ctx, uint32_t owed);
 /* damage_input.c, C2 (Damage FIRMWARE.md §6): image mode 27, routed from image_dispatch; telemetry field 39 */
 static int  damage_op_bind(uint8_t *state, const uint8_t *src, uint32_t srclen, int present, void *rl);
