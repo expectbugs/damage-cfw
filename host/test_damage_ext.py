@@ -3348,6 +3348,86 @@ def f5_draw_checks(check, kf):
     check("a DRAW 20 -> 140 wide retargeted after step 3 (W %d) to w1 50: the restarted steps ease from %d to 50" % (W3, W3),
           (rcs(lines)[-1], pics[3:] == want), (0, True))
 
+# ---- C3 F5 (Damage FIRMWARE.md §7.7): PLAY-AFTER — written from the contract's text ----
+def play_after(slot, after, period=34, prog4=64, tag=0x2222, P=(0, 0, 0, 0)):
+    return "msg " + (bytes([26, 8, slot, period]) + struct.pack("<HHB", prog4, tag, after) + struct.pack("<4h", *P)).hex()
+def m114s(lines):
+    """each 114 body sent: its fields as a dict {field: value}"""
+    out = []
+    for l in sends(lines):
+        b = bytes.fromhex(l.split()[3])
+        for f, wt, v, raw in run_vectors._fields(b):
+            if f == 114: out.append({g: x for g, w_, x, r_ in run_vectors._fields(v)})
+    return out
+
+def f5_after_checks(check, kf):
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS
+    A = (100, 100, 40, 20)
+    OUT = prog2(track([seg2(FILL, 3, kind=9)], 9, A), flags=OWN)             # T 3, at off4 16
+    IN = prog2(track([seg2(FILL, 2, kind=12)], 12, A), flags=OWN)            # T 2, at off4 64
+    BND = prog2(track([seg2(FILL, 3, kind=5)], 2, A))                         # a bound (not OWN) program, at off4 96
+    arm = lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf, m19(16, OUT), m19(64, IN), m19(96, BND)]
+    def insts(lines): return [[int(v) for v in l.split()[2:7]] for l in lines if l.startswith("inst ")]   # state T d ordinal t0
+    def val(lines, w): return [l.split()[1:] for l in lines if l.startswith(w + " ")]
+    def t40(lines):
+        bodies = [run_vectors._fields(bytes.fromhex(l.split()[3]))[-1][2] for l in sends(lines) if l.split()[3][8:12] == "fa06"]
+        return [[v for f, wt, v, raw in run_vectors._fields(b) if f == 40][0] for b in bodies]
+    rd = "fpx %d %d %d %d" % A
+    tel = "settings " + control(OP_TELEMETRY, 9).hex()
+
+    print("-- C3 F5: PLAY-AFTER's check order (§7.2: 1, 15 EFFECTS, 12 slot/period/after, 12 OWN) and its refusal's body")
+    def refuse(setup, msg):
+        lines = run(setup + [msg, "dmg"])
+        d = [dmg([l]) for l in lines if l.startswith("dmg ")][-1]
+        b = m114s(lines)
+        return (d["refReason"], b[-1].get(2), b[-1].get(3), b[-1].get(4)) if b else (d["refReason"], None)
+    noeff = lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE).hex(), "msg " + kf, m19(64, IN)]
+    short = "msg " + (bytes([26, 8, 1, 34]) + struct.pack("<HHB", 64, 0x2222, 0) + struct.pack("<3h", 0, 0, 0) + b"\0").hex()
+    check("15 without EFFECTS; 1 for 16 B; 12 for after = slot, after 4, period 15; 12 for a program without OWN — each an"
+          " outcome-2 114 carrying the slot (field 2) and the tag (field 3)",
+          [refuse(noeff, play_after(1, 0)), refuse(arm, short), refuse(arm, play_after(1, 1)), refuse(arm, play_after(1, 4)),
+           refuse(arm, play_after(1, 0, period=15)), refuse(arm, play_after(1, 0, prog4=96))],
+          [(15, 1, 0x2222, 2), (1, 1, 0x2222, 2), (12, 1, 0x2222, 2), (12, 1, 0x2222, 2), (12, 1, 0x2222, 2), (12, 1, 0x2222, 2)])
+
+    print("-- C3 F5: an out half and its in half (§7.7: t0, the waits, the deferred empty, field 40)")
+    lines = run(arm + [play(0, prog4=16), rd, "tick 1010", play_after(1, 0), "inst 1", rd, tel, "tick 1050", "msg " +
+                       batch_hex(bytes([21]) + rect(300, 300, 4, 4) + bytes([3])), "inst 1", "tick 1034", "wake", "tick 1068", "wake",
+                       "inst 0", "inst 1", "plan", tel, "tick 1102", "wake", "inst 0", "inst 1", rd, "engstat", tel])
+    I = insts(lines); px = [x[0] for x in val(lines, "fpx")]; pl = val(lines, "plan")[0]; tv = t40(lines)[-3:]   # the three asked
+    b = m114s(lines)
+    check("PLAY-AFTER at 1010 after a drawing owner (t0 1000, T 3, P 34): opened drawing, owning, d 0, t0 = 1000 + 3·34 = 1102;"
+          " its own present draws nothing (the out half's step 1 stays); a phone frame at 1050 draws nothing of it either",
+          (I[0][:3], I[0][4], px[1] == px[0] == "9" * 800, I[1][2]), ([1, 2, 0], 1102, True, 0))
+    check("after the out half's step T (1068) the plan's wait is t0 - now = 34; field 40 shows slot 1 drawing with d 0 (bits"
+          " 0-1 the two owners, bit 5)", (I[2][0], I[3][2], pl[1], tv[0], tv[1]), (2, 0, "34", 0x23, 0x23))
+    check("at 1102 the in half draws its step 1 and empties the out half silently (no 114 for it then: its outcome-0 body"
+          " went at its step T); field 40 then shows the owner only", (I[4][0], I[5][2], px[2], [x.get(4) for x in b if x.get(2) == 0],
+          tv[2]), (0, 1, "c" * 800, [0], 0x02))
+
+    print("-- C3 F5: a late out half: its step T and the in half's first step are never drawn by one present")
+    lines = run(arm + [play(0, prog4=16), "tick 1010", play_after(1, 0), "tick 1300", "wake", "inst 0", "inst 1", rd, "plan",
+                       "wake", "inst 0", "inst 1", rd])
+    I = insts(lines); px = [x[0] for x in val(lines, "fpx")]
+    check("at 1300 (past t0 1102) one wake draws the out half's step 3 only (the in half waited on the states as the present"
+          " began); the next draws the in half's step 2 (k from t0, step 1 folded) and empties the out half",
+          (I[0][0], I[1][2], px[0], val(lines, "plan")[0][0], I[2][0], I[3][:3], px[1]), (2, 0, "9" * 800, "1", 0, [2, 2, 2], "c" * 800))
+
+    print("-- C3 F5: PLAY-AFTER after a done owner, a non-owner, an empty slot; a close of a waiting one")
+    lines = run(arm + [play(0, prog4=16), "tick 1034", "wake", "tick 1068", "wake", "tick 1200", play_after(1, 0), "inst 0", "inst 1", rd])
+    I = insts(lines)
+    check("after a done owner: t0 = now (1200), and its own present draws step 1, emptying the out half at once",
+          (I[0][0], I[1][2], I[1][4], val(lines, "fpx")[0][0]), (0, 1, 1200, "c" * 800))
+    lines = run(arm + [play(0, prog4=96), "tick 1010", play_after(1, 0), "inst 0", "inst 1"])
+    I = insts(lines)
+    check("after a non-owner meeting its area: PLAY's close pass closes it (an outcome-1 body), nothing recorded, t0 now",
+          (I[0][0], I[1][2], I[1][4], [x.get(4) for x in m114s(lines) if x.get(2) == 0]), (0, 1, 1010, [1]))
+    lines = run(arm + ["tick 1010", play_after(1, 0), "inst 1"])
+    check("after an empty slot: t0 now, its first step drawn by its own present", insts(lines)[0][2::2], [1, 1010])
+    lines = run(arm + [play(0, prog4=16), "tick 1010", play_after(1, 0), close(1), "inst 1"])
+    check("a CLOSE of a waiting in half (nothing drawn) is a close of a drawing instance: outcome 1, drawn 0",
+          ([(x.get(4), x.get(6)) for x in m114s(lines) if x.get(2) == 1], insts(lines)[0][0]), ([(1, 0)], 0))
+
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
 # owning instance open that path must stay byte-for-byte C2's"). Two things are pinned per present: with nothing open
@@ -3974,6 +4054,7 @@ def main():
     f4_checks(check, kf)
     f4_wide_checks(check, kf)
     f5_draw_checks(check, kf)
+    f5_after_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
