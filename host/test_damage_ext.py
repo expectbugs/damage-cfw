@@ -4036,6 +4036,48 @@ def x3_fastkeep_checks(check, kf):
     check("a version-2 DRAW of a stream holding fewer pixels than w x h, or with a token past the pixels, is 5; the whole"
           " stream taken", [plays(short), plays(over), plays(rec(8, 2))], [(-1, 5), (-1, 5), (0, 0)])
 
+def fx_fastkeep_past_end_checks(check, kf):
+    """The focused read FX (C3-FX-review.md, the sweep's rows): damage_fast_keep's bound is `off > size || size - off < 4`.
+    X3's `cachetail` pin puts the record's header AT the cache's end, where only the second clause refuses. PAST the end
+    (off4 16,385: byte 65,540 against the 64-KiB cache, no op 5) `size - off` wraps, so only the first clause refuses; an
+    8 x 1 record is planted 4 bytes past the end, where the read would land. 5 at the PLAY."""
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    arm = lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS).hex(), "msg " + kf]
+    D = prog2(track([seg2(DRAW, 4, src=16385, xL=12, y=12, lvl0=15, lvl1=15)], 2, (10, 10, 60, 40)))
+    planted = struct.pack("<HH", 8, 1) + rle1([(i * 5) % 16 for i in range(8)])
+    lines = run(arm + [m19(16, D), "cachetail 4 " + planted.hex(), play(0), "dmg"])
+    print("-- C3 FX: the fast path's record bound past the cache's end (damage_fast_keep, the first clause)")
+    check("a version-2 DRAW of a record whose offset lies past the cache's end is 5, whatever lies there",
+          (rcs(lines)[-1], dmg([l for l in lines if l.startswith("dmg ")])["refReason"]), (-1, 5))
+
+def fx_after_close_hint_checks(check, kf):
+    """The focused read FX: a PLAY-AFTER whose own present draws nothing (its out half X drawing, so its t0 lies ahead)
+    closes a done owner Z that meets its box and reaches past its owned rect, in a batch whose mode-24 hint lies
+    elsewhere; a phone frame came between Z's last step and the batch. After that present the panel equals the shadow
+    over Z's part outside the in half's rect: the batch's refresh went whole. Two marks each make it whole — the close's
+    own stale mark, and E-1's `LAST || nown` left standing by the frame before, which carried X's and Z's rects — so
+    `stale-play-closes` alone is equivalent here; watched to fail with both taken out (C3-FX-review.md)."""
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    AX, AIN, AZ = (100, 100, 40, 20), (100, 100, 70, 20), (150, 100, 40, 20)
+    X = prog2(track([seg2(FILL, 6, kind=9)], 9, AX), flags=OWN)              # the out half: T 6, off4 16
+    IN = prog2(track([seg2(FILL, 2, kind=12)], 12, AIN), flags=OWN)          # the in half: T 2, off4 64
+    Z = prog2(track([seg2(FILL, 2, kind=7)], 7, AZ), flags=OWN)              # T 2, no LAND: done and owning, off4 96
+    arm = lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS).hex(), "msg " + kf,
+                   m19(16, X), m19(64, IN), m19(96, Z)]
+    pa = bytes([26, 8, 1, 34]) + struct.pack("<HHB", 64, 0x2222, 0) + struct.pack("<4h", 0, 0, 0, 0)
+    hinted = "msg " + batch_hex(pa, bytes([21]) + rect(0, 300, 8, 2) + bytes([5]),
+                                bytes([24]) + (300).to_bytes(2, "little") + (301).to_bytes(2, "little"))
+    frame = "msg " + batch_hex(bytes([21]) + rect(400, 400, 10, 10) + bytes([1]))
+    OUT = "%d %d %d %d" % (170, 100, 20, 20)
+    def last(lines, w): return [l.split()[1] for l in lines if l.startswith(w + " ")][-1]
+    def states(lines): return [int(l.split()[2]) for l in lines if l.startswith("inst ")]
+    lines = run(arm + [play(0, prog4=16), "tick 1001", play(2, prog4=96, tag=0x3333), "tick 1034", "wake", "tick 1035",
+                       "wake", "tick 1068", "wake", "tick 1069", frame, "tick 1070", hinted, "inst 0", "inst 1", "inst 2",
+                       "px " + OUT, "ppx " + OUT])
+    print("-- C3 FX: a PLAY-AFTER's present that draws nothing and closes an owner, its batch hinted elsewhere")
+    check("X drawing, the in half waiting, Z closed by the PLAY-AFTER's close pass; the panel equals the shadow over Z's"
+          " part outside the in half's rect", (states(lines), last(lines, "ppx") == last(lines, "px")), ([1, 1, 0], True))
+
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
 # owning instance open that path must stay byte-for-byte C2's"). Two things are pinned per present: with nothing open
@@ -4674,6 +4716,8 @@ def main():
     x3_destroy_checks(check, kf)
     x3_window_checks(check, kf)
     x3_fastkeep_checks(check, kf)
+    fx_fastkeep_past_end_checks(check, kf)
+    fx_after_close_hint_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

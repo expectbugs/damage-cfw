@@ -306,7 +306,9 @@ EXTRA = [
                                 "            if (closes & (1u << i)) " + STALE_KEPT("damage_motion_close(ctx, i);") +
                                 "\n        damage_motion_capture(")],
       "a PLAY's own closes set the stale mark",
-      "unknown: the PLAY's own present draws step 1 and goes whole anyway"),
+      "expected equivalent: a PLAY's own present draws step 1 and goes whole; a PLAY-AFTER's that draws nothing (t0 ahead, "
+      "or waiting) follows a present that carried its out half's owned rect, whose mark (E-1's LAST || nown) still stands "
+      "(FX: fx_after_close_hint_checks fails only with both marks taken out)"),
     X("stale-keyframe", M, [("    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) damage_motion_close(ctx, i);\n    damage_engine_letdown(ctx);",
                              "    " + STALE_KEPT("for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) damage_motion_close(ctx, i);") +
                              "\n    damage_engine_letdown(ctx);")],
