@@ -143,6 +143,11 @@
  * one this boot), 38 reports whose send returned non-zero, 39 the event ids with a live entry (0 while the
  * table is not live). damage_send_package returns the stock sender's result: the input hook counts the
  * report's (field 38).
+ *
+ * ---- C3 (Damage FIRMWARE.md §7): effects ---------------------------------------------------------------
+ * DamageCaps features bit 11 (features 0xdff), flag bit 6 EFFECTS (implemented; cleared at every release point with
+ * the rest, refused without the lease as every FLAGS_SET; a disarm closes nothing, §7.9), telemetry 40 (the slots that
+ * own, the slots a PLAY-AFTER opened that have drawn nothing), reason 19 (damage_input.c).
  */
 
 #define DMG_CAPS_FIELD        110u
@@ -159,18 +164,21 @@
 #define DMG_FEATURE_ENGINE    (1u << 7)      /* C1: mode 26, notify 114, telemetry 30-34 (FIRMWARE.md §5.8) */
 #define DMG_FEATURE_RIDERS    (1u << 8)      /* C1: op 5 to 256 KiB, fields 27-29, mode 25, the survival check (§5.9) */
 #define DMG_FEATURE_BIND      (1u << 10)     /* C2: local input (FIRMWARE.md §6.8); bit 9, the link item, is not in */
+#define DMG_FEATURE_EFFECTS   (1u << 11)     /* C3: effects (FIRMWARE.md §7.9) */
 #define DMG_FEATURES (DMG_FEATURE_TELEMETRY | DMG_FEATURE_FLAGS | DMG_FEATURE_PRESENTED | \
                       DMG_FEATURE_CACHEKEEP | DMG_FEATURE_SELFTEST | DMG_FEATURE_DRAW2 | DMG_FEATURE_LINK | \
-                      DMG_FEATURE_ENGINE | DMG_FEATURE_RIDERS | DMG_FEATURE_BIND)
+                      DMG_FEATURE_ENGINE | DMG_FEATURE_RIDERS | DMG_FEATURE_BIND | DMG_FEATURE_EFFECTS)
 #define DMG_FLAG_PRESENTED    (1u << 0)
 #define DMG_FLAG_CACHE_KEEP   (1u << 1)
 #define DMG_FLAG_DRAW2        (1u << 2)      /* the v2 drawing ops answer */
 #define DMG_FLAG_ENGINE       (1u << 3)      /* C1: mode 26 answers (needs DRAW2 too, §5.8) */
 #define DMG_FLAG_BIND         (1u << 4)      /* C2: bound fires and mode 27 answer (needs ENGINE and DRAW2, §6.8) */
 #define DMG_FLAG_ZWRITE       (1u << 5)      /* C1: mode 25 answers (§5.9) */
+#define DMG_FLAG_EFFECTS      (1u << 6)      /* C3: version-2 programs, PLAY-AFTER, LIST-RING, kind 3 (§7.9; needs DRAW2 and
+                                              * ENGINE, checked where each is used, so a FLAGS_SET of it alone is taken) */
 #define DMG_FLAG_PROBE        (1u << 15)
 #define DMG_FLAGS_IMPLEMENTED (DMG_FLAG_PRESENTED | DMG_FLAG_CACHE_KEEP | DMG_FLAG_DRAW2 | DMG_FLAG_ENGINE | \
-                               DMG_FLAG_BIND | DMG_FLAG_ZWRITE | DMG_FLAG_PROBE)
+                               DMG_FLAG_BIND | DMG_FLAG_ZWRITE | DMG_FLAG_EFFECTS | DMG_FLAG_PROBE)
 #define DMG_OP_TELEMETRY      1u
 #define DMG_OP_FLAGS_SET      2u
 #define DMG_OP_FLAGS_CLEAR    3u
@@ -510,6 +518,16 @@ static void damage_send_telemetry(customCfwContext *ctx, unsigned request_id, in
     if (ctx->bind_fire_us_seen) n += damage_put_varint_field(body + n, 37, ctx->bind_fire_us);
     n += damage_put_varint_field(body + n, 38, ctx->bind_send_fails);
     n += damage_put_varint_field(body + n, 39, damage_bind_ids(ctx));
+    /* C3 (FIRMWARE.md §7.9): 40, always — bits 0-3 the slots that own, bits 4-7 the slots a PLAY-AFTER opened that have
+     * drawn nothing (d = 0); each slot's state, mark and d read once, without the word (a torn read costs one wrong bit) */
+    uint32_t effects = 0;
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
+        const damage_instance *in = &ctx->eng_inst[i];
+        uint8_t st = in->state;
+        if (st != DMG_INST_EMPTY && in->owns) effects |= 1u << i;
+        if (st == DMG_INST_DRAWING && in->by_after && in->d == 0u) effects |= 1u << (4u + i);
+    }
+    n += damage_put_varint_field(body + n, 40, effects);
     damage_send_package(ctx->dmg_reply_buf, sizeof(ctx->dmg_reply_buf), DMG_TELEMETRY_FIELD, body, n);
 }
 

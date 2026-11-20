@@ -37,16 +37,17 @@ FC_RELEASE = bytes([0x08, 1, 0x10, 0]) + ldelim(101, b"FC" + bytes([1, 6, 1, 0])
 OP_TELEMETRY, OP_FLAGS_SET, OP_FLAGS_CLEAR, OP_CACHE_INFO, OP_CACHE_SIZE = 1, 2, 3, 4, 5
 FLAG_PRESENTED, FLAG_CACHE_KEEP, FLAG_DRAW2, FLAG_PROBE = 0x0001, 0x0002, 0x0004, 0x8000
 FLAG_ENGINE, FLAG_ZWRITE = 0x0008, 0x0020               # C1 (FIRMWARE.md §5.8)
-FEATURES = 0x5FF                                        # telemetry, flags, presented, cache-keep, self-test, v2 drawing, the link,
-                                                        # C1's engine (bit 7) and riders (bit 8), C2's local input (bit 10);
-                                                        # bit 9 (the link item) is not in C1 or C2
+FEATURES = 0xDFF                                        # telemetry, flags, presented, cache-keep, self-test, v2 drawing, the link,
+                                                        # C1's engine (bit 7) and riders (bit 8), C2's local input (bit 10),
+                                                        # C3's effects (bit 11); bit 9 (the link item) is not in C1, C2 or C3
 FLAG_BIND = 0x0010                                      # C2 (FIRMWARE.md §6.8)
+FLAG_EFFECTS = 0x0040                                   # C3 (FIRMWARE.md §7.9)
 CONTRACT = 2
 CACHE_SIZE = 65536
 
 def telemetry(req, tick, flags, status, lease_left, lens, worker=0, transfer=0, presents=0, gen=0,
               cache=False, crc=None, st=None, size=CACHE_SIZE, ref=None, path=0, panel=0x70b024,
-              free=None, big=None, diag=0, eng=(0, 0, 0, 0), step_us=None, local=(0, 0, 0, 0), fire_us=None):
+              free=None, big=None, diag=0, eng=(0, 0, 0, 0), step_us=None, local=(0, 0, 0, 0), fire_us=None, effects=0):
     # §3: 1 id · 2 uptime · 3 flags · 4 the status register · 5 worker µs · 6 copy µs · 10 the panel
     # record (the host's modeled JBD4010 one) · 11 diagnostics ·
     # 12 lease ms left · (13 boot count: not sent by this build) · 14 lens · 15 last transfer µs ·
@@ -62,7 +63,8 @@ def telemetry(req, tick, flags, status, lease_left, lens, worker=0, transfer=0, 
     # successful puts · 33 the steps folded — always sent; 34 the last drawing present's step µs, once a
     # step was drawn this boot. `eng` = (30, 31, 32, 33). C2 (§6.8): 35 matched events since boot · 36 the lens's S ·
     # 38 reports whose send returned non-zero · 39 the event ids with a live entry — always sent; 37 the last fire that
-    # drew (µs), once one did this boot. `local` = (35, 36, 38, 39), `fire_us` = 37.
+    # drew (µs), once one did this boot. `local` = (35, 36, 38, 39), `fire_us` = 37. C3 (§7.9): 40, always — bits 0-3 the
+    # slots that own, bits 4-7 the slots a PLAY-AFTER opened that have drawn nothing; `effects` = 40.
     free, big = free or {}, big or {}
     body = (field(1, req) + field(2, tick) + field(3, flags) + field(4, status) + field(5, worker) + field(6, 0)
             + b"".join(field(7 + i, free[a]) for i, a in enumerate((13, 20, 27)) if a in free)
@@ -81,6 +83,7 @@ def telemetry(req, tick, flags, status, lease_left, lens, worker=0, transfer=0, 
     body += field(35, local[0]) + field(36, local[1])
     if fire_us is not None: body += field(37, fire_us)
     body += field(38, local[2]) + field(39, local[3])
+    body += field(40, effects)
     return bytes([0x08, 3, 0x10, 0]) + ldelim(111, body)
 
 def presented(seq, worker, transfer, lens=1, path=0):
@@ -1730,6 +1733,24 @@ def vscale_checks(check, kf):
           (rcs(lines)[-2:], pxs(lines, "ppx"), pxs(lines)[0]),
           ([0, 0], [area_model(2, 0), area_model(1, 0), area_model(10, 0)], area_model(10, 0)))
 
+# ---- C3 F1 (Damage FIRMWARE.md §7.9): flag bit 6 EFFECTS, DamageCaps bit 11, telemetry 40 — written from the contract ----
+def effects_flag_checks(check, kf):
+    tel = lambda *a, **k: f"send 1 9 {telemetry(*a, **k).hex()}"
+    print("-- C3 F1: flag bit 6 EFFECTS (§7.9)")
+    lines = run(["lens R", "tick 1000", "settings " + control(OP_FLAGS_SET, FLAG_EFFECTS).hex(),
+                 "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, FLAG_EFFECTS).hex(),
+                 "settings " + control(OP_FLAGS_SET, FLAG_EFFECTS | FLAG_DRAW2 | FLAG_ENGINE).hex(),
+                 "settings " + FC_RELEASE.hex(), "settings " + control(OP_TELEMETRY, 6).hex()])
+    check("FLAGS_SET of EFFECTS without the lease is refused (status 3, nothing armed); with it, alone, taken (status 0); with"
+          " DRAW2 and ENGINE, taken; a release point clears it; telemetry 40 is sent, 0 with nothing open", sends(lines),
+          [tel(0, 1000, 0, 3, 0, 1), tel(0, 1000, FLAG_EFFECTS, 0, 90000, 1),
+           tel(0, 1000, FLAG_EFFECTS | FLAG_DRAW2 | FLAG_ENGINE, 0, 90000, 1), tel(6, 1000, 0, 0, 0, 1)])
+    lines = run(["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, FLAG_EFFECTS).hex(),
+                 "tick 92000", "settings " + control(OP_TELEMETRY, 7).hex()])
+    check("a lapsed lease clears EFFECTS with the other flags", sends(lines)[-1], tel(7, 92000, 0, 0, 0, 1))
+    lines = run(["lens L", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, FLAG_EFFECTS).hex(), "dmg"])
+    check("the left lens arms it too (read from its context)", (dmg(lines)["flags"], dmg(lines)["status"]), (FLAG_EFFECTS, 0))
+
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
 # owning instance open that path must stay byte-for-byte C2's"). Two things are pinned per present: with nothing open
@@ -1791,7 +1812,8 @@ def main():
     print("-- §0 the capability field")
     caps = ldelim(110, b"\x0a\x03DMG" + field(2, CONTRACT) + field(3, FEATURES))
     out = sends(run(["lens R", "respond 08021005"]))
-    check("a settings READ response ends with field 110 DamageCaps (contract 2, ten features: C1's bits 7 and 8, C2's 10)",
+    check("a settings READ response ends with field 110 DamageCaps (contract 2, eleven features: C1's bits 7 and 8, C2's 10,"
+          " C3's 11)",
           len(out) == 1 and out[0].split()[3].endswith(caps.hex()), True)
     check("the left lens appends the field too, but its response does not leave the glasses",
           sends(run(["lens L", "respond 08021005"])), [])
@@ -2041,7 +2063,7 @@ def main():
           [(x["lastPath"], x["partials"], x["transferUs"]) for x in d[3:5]], [(0, 1, 1234), (0, 1, 1234)])
     check("the presented notify carries the path as field 6; TELEMETRY the last one as field 26",
           (p[1], p[2], sends(lines)[-1].endswith((field(26, 0) + b"".join(field(30 + i, 0) for i in range(4))
-                                                  + b"".join(field(f, 0) for f in (35, 36, 38, 39))).hex())),
+                                                  + b"".join(field(f, 0) for f in (35, 36, 38, 39, 40))).hex())),   # C3: 40
           (f"send 1 9 {presented(2, 1234, 4300, path=1).hex()}", f"send 1 9 {presented(3, 4300, 1234).hex()}", True))
     lines = run(["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, FLAG_DRAW2).hex(),
                  "msg " + kf, "msg " + (bytes([23, 0, 0]) + bytes([0, 0, 100, 0, 0x80, 2, 40, 0])).hex(), "dmg",   # capture slot 0
@@ -2196,10 +2218,11 @@ def main():
     lines = run(["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(),
                  "settings " + control(OP_FLAGS_SET, FLAG_ENGINE).hex(),
                  "settings " + control(OP_FLAGS_SET, FLAG_ZWRITE).hex(),
-                 "settings " + control(OP_FLAGS_SET, 0x0040).hex(),
+                 "settings " + control(OP_FLAGS_SET, 0x0080).hex(),
                  "settings " + FC_RELEASE.hex(), "settings " + control(OP_TELEMETRY, 6).hex()])
-    # C2: bit 4 is BIND now (FIRMWARE.md §6.8), so the unimplemented bit this check names is bit 6
-    check("FLAGS_SET ENGINE (bit 3) and ZWRITE (bit 5) arm with status 0; bit 6 is not implemented (status 2, the set"
+    # C2: bit 4 is BIND now (FIRMWARE.md §6.8), so the unimplemented bit this check named was bit 6; C3: bit 6 is EFFECTS
+    # (FIRMWARE.md §7.9), so it is bit 7 now (the build spec's F1: the sanctioned change)
+    check("FLAGS_SET ENGINE (bit 3) and ZWRITE (bit 5) arm with status 0; bit 7 is not implemented (status 2, the set"
           " stands); a release point clears them", sends(lines),
           [tel(0, 1000, FLAG_ENGINE, 0, 90000, 1), tel(0, 1000, FLAG_ZWRITE, 0, 90000, 1),
            tel(0, 1000, FLAG_ZWRITE, 2, 90000, 1), tel(6, 1000, 0, 2, 0, 1)])
@@ -2323,6 +2346,7 @@ def main():
     bind_release_checks(check, kf)
     vscale_checks(check, kf)
     ownfree_checks(check, kf)
+    effects_flag_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

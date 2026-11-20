@@ -78,6 +78,7 @@ typedef struct {
 #define DMG_REF_NO_INSTANCE 16u /* no such instance (mode 26 RETARGET; FIRMWARE.md §5.8) */
 #define DMG_REF_TAP_LOCAL 17u   /* C2: a tap fire whose close set holds a local instance, nothing closed (§6.8) */
 #define DMG_REF_LOST      18u   /* C2: a fire on a list whose cursor is lost (§6.3, §6.8) */
+#define DMG_REF_OWNED     19u   /* C3: a fire whose close set holds an owning instance, nothing closed (§7.3, §7.9) */
 
 /* ---- C1: the engine's state (Damage FIRMWARE.md §5; damage_motion.c) ---------------------------
  * Four instance slots, each a program of up to eight tracks. The ui_task writes a slot while it
@@ -99,7 +100,19 @@ typedef struct {
     uint8_t  lvl;
     uint8_t  set;        /* 1 once written */
     uint16_t h;          /* C2 (FIRMWARE.md §6.6): a DRAW's rows as drawn — H scaled, the source's height not; 0 other verbs */
+    uint16_t w;          /* C3 (FIRMWARE.md §7.5, built by F5): a version-2 DRAW's width as drawn — W scaled, the source's not */
+    uint16_t wspare;
 } damage_track_state;
+
+/* C3 (FIRMWARE.md §7.12, built by F2): one DRAW or REVEAL segment of a record's kept start — the stream position of the
+ * first source row any of its steps can show inside its area: a byte offset into the RLE stream and the pixels of that
+ * token already passed; the source row it begins. 8 B; at most 64 an instance (8 tracks of 8 segments). */
+typedef struct {
+    uint32_t pos;
+    uint16_t passed;
+    uint16_t row;
+} damage_seg_start;
+#define DMG_ENG_SEGS 64u
 
 typedef struct {
     uint16_t area[2][4];          /* per lens (0 LEFT, 1 RIGHT): l, t, w, h — a non-per-lens track holds one rect twice */
@@ -137,6 +150,21 @@ typedef struct {
     uint32_t step_us_max;         /* the largest step-drawing µs (notify field 9) */
     uint32_t entry_dwt;           /* C2: a local instance's input-hook entry stamp (DWT), for telemetry field 37 */
     damage_track track[DMG_ENG_TRACKS];
+    /* --- C3 (FIRMWARE.md §7): every part's per-instance fields, so the later stages add no layout change --- */
+    uint8_t  version;             /* the program record's version, 1 or 2 (§7.2), set by its walk */
+    uint8_t  pflags;              /* a version-2 record's flags byte (bit 0 OWN, bit 1 LAND); 0 for version 1 */
+    uint8_t  owns;                /* the owns mark (§7.3): meaningful only while the state is not EMPTY; written under
+                                   * the word by the ui_task (a PLAY of an OWN program) and the copy hook (LAND, the stock
+                                   * path), read under it by present_shadow and the closes */
+    uint8_t  fast;                /* F2 (§7.12): the path bit, chosen by the walk that opened the instance */
+    uint8_t  after;               /* F5 (§7.7): PLAY-AFTER's recorded slot, 0xFF none */
+    uint8_t  by_after;            /* F5 (§7.7): opened by a PLAY-AFTER (telemetry 40 bits 4-7) */
+    uint16_t after_tag;           /* F5: the recorded instance's tag */
+    uint32_t after_ordinal;       /* F5: its ordinal */
+    uint32_t cost[2];             /* F5 (§7.12): the instance's C, unsigned 64-bit, low word first (two words: the
+                                   * context block is 4-aligned, cfw_malloc) */
+    damage_seg_start start[DMG_ENG_SEGS];   /* F2 (§7.12): each DRAW/REVEAL segment of a record's kept start, by
+                                   * track × 8 + segment */
 } damage_instance;
 
 /* One notify-114 body before it is encoded (§5.8): `has` bit 0 = slot known, bit 1 = tag known (an
@@ -162,7 +190,7 @@ typedef struct {
  * field 16, 2 bytes from 16 on). A field added to damage_send_telemetry is added here; damage_ext.c
  * checks both buffers against it. */
 #define DMG_TELEMETRY_TAG1_FIELDS 14u    /* 1..12, 14, 15 */
-#define DMG_TELEMETRY_TAG2_FIELDS 24u    /* 16..39 */
+#define DMG_TELEMETRY_TAG2_FIELDS 25u    /* 16..40 (C3: 40, FIRMWARE.md §7.9) */
 #define DMG_TELEMETRY_BODY_MAX (DMG_TELEMETRY_TAG1_FIELDS * (1u + 5u) + DMG_TELEMETRY_TAG2_FIELDS * (2u + 5u))
 #define DMG_PACKAGE_OVERHEAD   8u        /* 08 03 10 00, the field's tag (2 B for 110..127), its length (2 B to 16,383) */
 
@@ -196,11 +224,13 @@ typedef struct {
     uint16_t newest;      /* the S of the list's newest fire, while has_newest */
     uint8_t  mark;        /* the last LIST's mark (report field 17) */
     uint8_t  has_newest;  /* 0: no fire since the table was last emptied */
+    uint8_t  ring;        /* C3 (FIRMWARE.md §7.8, built by F5): the RING flag; a plain LIST and the empty table clear it */
+    uint8_t  ring_spare;
 } damage_bind_list;
 
-/* The notify-115 body's worst case (C1-decisions A.19's form): fields 1..15 with 1-byte tags, 16 and 17
- * with 2-byte tags, each value at its largest varint (5 bytes). */
-#define DMG_APPLIED_BODY_MAX (15u * (1u + 5u) + 2u * (2u + 5u))
+/* The notify-115 body's worst case (C1-decisions A.19's form): fields 1..15 with 1-byte tags, 16, 17 and (C3, §7.8)
+ * 18 with 2-byte tags, each value at its largest varint (5 bytes). */
+#define DMG_APPLIED_BODY_MAX (15u * (1u + 5u) + 3u * (2u + 5u))
 
 typedef struct {
     uint32_t magic;      /* CFW_CTX_MAGIC when valid */
@@ -419,6 +449,18 @@ typedef struct {
     damage_motion_note eng_commit[DMG_ENG_SLOTS];   /* the ui_task's outcome-3 captures (§6.5), sent after its let-down */
     uint8_t  bind_send_buf[(DMG_APPLIED_BODY_MAX + DMG_PACKAGE_OVERHEAD + 3u) & ~3u];   /* the ui_task's field-115 send
                                              * buffer: the worst case fits (checked in damage_input.c) */
+    /* --- C3: effects (Damage FIRMWARE.md §7). Appended at the tail as every phase did; every part's context fields are
+     * here so the later stages add no layout change. --- */
+    uint8_t  eng_bytetab[256];              /* §7.12's byte table: two pixels a byte through a track's level ramp, built
+                                             * per track and step by the copy hook (display task only, under the word) */
+    const uint8_t *eng_shadow;              /* the shadow the last direct copy took (display_copy_hook): what the source and
+                                             * the backdrop `new` and LAND read on the preserve path (§7.3). Written and read
+                                             * by the display task only; see damage_motion.c for what it rests on */
+    uint8_t  own_q_n;                       /* the queued job's owned rects (§7.3): how many; written by present_shadow (the
+                                             * image worker, holding the gate) before the job is published, read once by the
+                                             * copy hook's direct path */
+    uint8_t  c3_spare[3];
+    uint16_t own_q[DMG_ENG_SLOTS][4];       /* each: l, t, w, h on this lens */
 } customCfwContext;
 
 /* The busy handshake between a task that is USING a buffer and a task that wants it FREED.
@@ -431,10 +473,12 @@ typedef struct {
 #define CFW_CTX_SLOT  0x202a6270U    /* first word of the CFW-reserved TLSF tail */
 #define CFW_ALLOC_DIAG_SLOT 0x202a6274U /* second word: magic | sticky failure bit */
 #define CFW_ALLOC_DIAG_MAGIC 0xA110CA7EU
-#define CFW_CTX_MAGIC 0xC0FFEE6EU    /* bumped for the context layout change (Damage Phase 2 fields;
+#define CFW_CTX_MAGIC 0xC0FFEE6FU    /* bumped for the context layout change (Damage Phase 2 fields;
                                       * again 2026-09-16: the two busy flags became one state word;
                                       * again for C1: the engine, the larger reply, the survival record;
-                                      * again for C2: the binding table, S, the local instance) */
+                                      * again for C2: the binding table, S, the local instance;
+                                      * again for C3: the instance's version-2 fields, the byte table, the job's
+                                      * owned rects, the RING flag) */
 
 #define FW_MS_TICK  (*(volatile uint32_t *)0x20074a34U)  /* firmware OS tick (SysTick chain): 1.024 per
                                                           * wall-clock ms, measured (Damage CLAIMS.md) */
