@@ -163,8 +163,8 @@ typedef struct {
     uint32_t after_ordinal;       /* F5: its ordinal */
     uint32_t cost[2];             /* F5 (§7.12): the instance's C, unsigned 64-bit, low word first (two words: the
                                    * context block is 4-aligned, cfw_malloc) */
-    damage_seg_start start[DMG_ENG_SEGS];   /* F2 (§7.12): each DRAW/REVEAL segment of a record's kept start, by
-                                   * track × 8 + segment */
+    /* the kept starts of its record segments (F2) are the context's eng_start[slot] (at the tail, so the engine's busy
+     * word keeps an offset a 12-bit immediate reaches: tools/verify.py step 8) */
 } damage_instance;
 
 /* One notify-114 body before it is encoded (§5.8): `has` bit 0 = slot known, bit 1 = tag known (an
@@ -461,6 +461,9 @@ typedef struct {
                                              * copy hook's direct path */
     uint8_t  c3_spare[3];
     uint16_t own_q[DMG_ENG_SLOTS][4];       /* each: l, t, w, h on this lens */
+    damage_seg_start eng_start[DMG_ENG_SLOTS + 1u][DMG_ENG_SEGS];   /* F2 (§7.12): per slot, each DRAW/REVEAL segment of a
+                                             * record's kept start by track × 8 + segment; row 4 a message's or fire's
+                                             * candidate, for F2 to use as it designs (2.5 KiB a lens) */
 } customCfwContext;
 
 /* The busy handshake between a task that is USING a buffer and a task that wants it FREED.

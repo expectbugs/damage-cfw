@@ -362,6 +362,25 @@ commit.
   adds any site FAILS step 6 until a person names it there (build C3 adds none, Damage `FIRMWARE.md` §7). The
   self-test keeps C2's site as its example and adds two cases (nothing new and nothing named passes; C2's site seen as
   new again, as with the reference left at `c1`, FAILS). No patch source changed.
+- **Build C3, its first patch stage (F1, 2026-11-19; Damage `FIRMWARE.md` §7), not flashed — on `c3`:** version-2
+  program records, the owning instance, the source `new`, the flag and caps. `cfw_context.h`: every part's context
+  fields (per instance the record's version and flags, the owns mark, the path bit, PLAY-AFTER's recorded triple, the
+  cost C; per track the drawn width; at the context's tail the byte table, the shadow the last direct copy took, the
+  queued job's owned rects and the kept starts per slot and record segment — at the tail so the engine's busy word stays
+  at an offset a 12-bit immediate reaches, `0xF10` of `0xFFF`; per list the RING flag), `CFW_CTX_MAGIC` `0xC0FFEE6F`,
+  the telemetry and 115 bounds. `damage_ext.c`: DamageCaps bit 11 (features `0xdff`), flag bit 6 EFFECTS, telemetry 40. `damage_motion.c`:
+  the version-2 walk (the 8-B header, OWN and LAND, version 2 only with EFFECTS as the message or fire read it, 40-B
+  segments, pref 14-17, the per-verb field and anchor rules, DRAW and REVEAL kind 4 and the backdrop 0x21, the context
+  rules, RETARGET's shape rule, the none-backdrop rule for version 2); the owning instance (an OWN PLAY writes no END,
+  meets by its owned rect, draws only at k > d, LAND copies the shadow into the owned rect at step T; every close and
+  the stock path end the mark); `damage_present_owners` (the job's owned rects recorded under the word before
+  present_shadow publishes the job; with no owner open, no claim and C2's copy); `new` as source and backdrop, unscaled
+  (byte copies; DRAW through the byte table). `zlib_glue.c`: the direct path copies the shadow everywhere but the job's
+  rects, nibble-exact (C2's `copy_panel` when there are none). `damage_input.c`: refusal 19 in the fire's step 11
+  before 17's test. `damage_draw.c`: every engine renderer clips its output rect to its area before it walks it.
+  Stage limits, marked in the source and refused 5 until their stages: PIECES, SHRINK, GLYPHS (F3, F4), a DRAW's
+  w0/w1 and source window and a scaled `new` (F5). No new site. Host: `own N`, `pfail`, `snapdoor HEX`, `visits`;
+  `test_damage_ext.py --only NAME`. The image is not rebuilt in this stage (`cfw_patches.json` is C2's).
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).
