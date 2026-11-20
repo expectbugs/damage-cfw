@@ -114,7 +114,8 @@ static int damage_bind_prog_ok(customCfwContext *ctx, uint32_t prog4, uint32_t e
     return !damage_motion_has_self(ctx, &probe);
 }
 
-/* Under the word, in §6.3's order: DRAW2 (9) -> ENGINE (15) -> BIND (15) -> values (12) -> LIST's item table (5)
+/* Under the word, in §6.3's order: DRAW2 (9) -> ENGINE (15) -> BIND (15) -> (C3, LIST-RING only) EFFECTS (15) -> values (12)
+ * -> LIST's item table (5)
  * -> SET's program (5) (ENGINE named between DRAW2 and BIND as ruled on the vector stage's report, 2026-11-18).
  * Reads the flags once. */
 static int damage_bind_check(customCfwContext *ctx, const uint8_t *src) {
@@ -123,6 +124,7 @@ static int damage_bind_check(customCfwContext *ctx, const uint8_t *src) {
     if (!(flags & DMG_FLAG_DRAW2)) { damage_refuse(src, DMG_REF_DRAW2); return -1; }
     if (!(flags & DMG_FLAG_ENGINE)) { damage_refuse(src, DMG_REF_FLAG); return -1; }
     if (!(flags & DMG_FLAG_BIND)) { damage_refuse(src, DMG_REF_FLAG); return -1; }
+    if (sub == DMG_BIND_LIST_RING && !(flags & DMG_FLAG_EFFECTS)) { damage_refuse(src, DMG_REF_FLAG); return -1; }   /* C3 (§6.3's order, X1): EFFECTS (15) */
     if (sub > DMG_BIND_LIST && sub != DMG_BIND_LIST_RING) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (sub == DMG_BIND_CLEAR && src[2] >= DMG_BIND_ENTRIES && src[2] != DMG_BIND_ALL) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (sub == DMG_BIND_CLEAR) return 0;

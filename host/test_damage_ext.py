@@ -3806,6 +3806,49 @@ def f5_stack_checks(check, kf):
           [go(FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS, 1500), go(FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS, 2000), go(FLAG_DRAW2 | FLAG_ENGINE, 1500)],
           [[548], [48], []])
 
+# ---- C3 X1 (Damage FIRMWARE.md §6.3's order, C3-decisions R): nothing of C3 is taken with EFFECTS clear — the class ----
+def x1_effects_checks(check, kf):
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_BIND | FLAG_EFFECTS
+    NOEFF = ALL & ~FLAG_EFFECTS
+    A = (10, 10, 20, 8)
+    V2 = prog2(track([seg2(FILL, 4, kind=5)], 2, A))                  # a plain version-2 program, at off4 16
+    V1 = prog(track([seg(FILL, 4, kind=5)], 2, A))                    # its version-1 twin, at off4 64
+    OWNP = prog2(track([seg2(FILL, 4, kind=5)], 2, A), flags=OWN)      # an OWN program, at off4 96
+    st = lambda f: lease + ["settings " + control(OP_FLAGS_SET, f).hex(), "msg " + kf, m19(16, V2), m19(64, V1), m19(96, OWNP)]
+    disarm = "settings " + control(OP_FLAGS_SET, NOEFF).hex()
+    def last_ref(lines): return (rcs(lines)[-1], dmg([l for l in lines if l.startswith("dmg ")])["refReason"])
+    print("-- C3 X1: every C3 message, sub, kind and record form with EFFECTS clear")
+    got = {}
+    got["LIST-RING (27/4)"] = last_ref(run(st(NOEFF) + [M(blring(0, count=5)), "dmg"]))
+    got["LIST-RING (27/4), EFFECTS armed"] = last_ref(run(st(ALL) + [M(blring(0, count=5)), "dmg"]))
+    got["LIST (27/2), plain"] = last_ref(run(st(NOEFF) + [M(blst(0, count=5)), "dmg"]))
+    got["PLAY-AFTER (26/8)"] = last_ref(run(st(NOEFF) + [play_after(1, 0, prog4=96), "dmg"]))
+    got["SET with a kind-3 parameter (27/0)"] = last_ref(run(st(NOEFF) + [M(bset(0, ANY, UP, 0, 1, 0, prog4=64, params=((3, 0),) + ((0, 0),) * 3)), "dmg"]))
+    got["SET naming a version-2 record"] = last_ref(run(st(NOEFF) + [M(bset(0, ANY, UP, 0, 1, 0, prog4=16)), "dmg"]))
+    got["PLAY of a version-2 record"] = last_ref(run(st(NOEFF) + [play(0, prog4=16), "dmg"]))
+    got["PLAY of an OWN record"] = last_ref(run(st(NOEFF) + [play(0, prog4=96), "dmg"]))
+    got["PLAY of a version-1 record (C2's)"] = last_ref(run(st(NOEFF) + [play(0, prog4=64), "dmg"]))
+    bnd = lambda prog4, params=((0, 0),) * 4: [M(bset(0, ANY, UP, 0, 1, 0, prog4=prog4, params=params)), M(blst(0, count=8, shift=0))]
+    def fire(setup):
+        b = m115s(run(setup + [f"input {ANY} {UP} 0"]))[-1]
+        return (b.get(5), b.get(6))
+    got["fire of a version-2 record (EFFECTS cleared after its SET)"] = fire(st(ALL) + bnd(16) + [disarm])
+    got["fire of an entry with a kind-3 parameter (cleared after its SET)"] = fire(st(ALL) + bnd(64, ((3, 0),) + ((0, 0),) * 3) + [disarm])
+    got["fire on a RING list (cleared after its LIST-RING)"] = fire(st(ALL) + [M(bset(0, ANY, UP, 0, 1, 0, prog4=64)), M(blring(0, count=5)), disarm])
+    got["COMMIT of a version-2 record"] = last_ref(run(st(NOEFF) + [M(bset(0, ANY, UP, 0, 1, 0, prog4=64)), M(blst(0, count=8)),
+                                                                     M(commit_msg(0, 7, 0, 1, prog4=16)), "dmg"]))
+    got["RETARGET of a version-2 instance (opened armed, then cleared)"] = last_ref(run(st(ALL) + [play(0, prog4=16), disarm, retarget(0), "dmg"]))
+    want = {"LIST-RING (27/4)": (-1, 15), "LIST-RING (27/4), EFFECTS armed": (0, 0), "LIST (27/2), plain": (0, 0),
+            "PLAY-AFTER (26/8)": (-1, 15), "SET with a kind-3 parameter (27/0)": (-1, 12), "SET naming a version-2 record": (-1, 5),
+            "PLAY of a version-2 record": (-1, 5), "PLAY of an OWN record": (-1, 5), "PLAY of a version-1 record (C2's)": (0, 0),
+            "fire of a version-2 record (EFFECTS cleared after its SET)": (2, 5),
+            "fire of an entry with a kind-3 parameter (cleared after its SET)": (2, 15),
+            "fire on a RING list (cleared after its LIST-RING)": (2, 15), "COMMIT of a version-2 record": (-1, 5),
+            "RETARGET of a version-2 instance (opened armed, then cleared)": (-1, 5)}
+    for k in want:
+        check(f"EFFECTS clear: {k} -> {want[k]}", got[k], want[k])
+
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
 # owning instance open that path must stay byte-for-byte C2's"). Two things are pinned per present: with nothing open
@@ -4437,6 +4480,7 @@ def main():
     f5_late_checks(check, kf)
     f5_budget_checks(check, kf)
     f5_stack_checks(check, kf)
+    x1_effects_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
