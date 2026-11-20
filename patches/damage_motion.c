@@ -568,7 +568,8 @@ struct damage_eval_s;
 static int damage_motion_ease_rises(const uint8_t *cache, const damage_seg *g);
 static int damage_effects_values(customCfwContext *ctx, const damage_instance *in, uint32_t t, const damage_seg *g);
 static int damage_effects_track_ok(customCfwContext *ctx, const damage_instance *in, uint32_t t);
-static int damage_glyphs_walk(customCfwContext *ctx, const damage_seg *g, uint32_t pflags, uint32_t *lo, uint32_t *hi);
+static int damage_glyphs_walk(customCfwContext *ctx, const damage_seg *g, uint32_t pflags, const damage_track *tr, uint32_t *lo,
+                              uint32_t *hi, uint64_t *term);
 static int damage_glyphs_rain_reveal(customCfwContext *ctx, const damage_seg *g);
 static int damage_glyphs_values(customCfwContext *ctx, const damage_seg *g);
 static void damage_effects_paint(customCfwContext *ctx, damage_instance *in, uint8_t *buf, const uint8_t *shadow, uint32_t t,
@@ -589,6 +590,34 @@ static void damage_fast_rekeep(customCfwContext *ctx, damage_instance *in);
  * (DMG_WALK_OWN_OK: a SET, a fire and a COMMIT 5; a RETARGET of an OWN instance is 12 earlier), the `new` backdrop only
  * in an OWN program and `self` never there, 40-B segments and their rules (damage_motion_seg2_ok). Sets the instance's
  * version and record flags. */
+/* ---- C3 F5 (FIRMWARE.md §7.12): the step budget's terms — unsigned 64-bit, from both lenses' rects (A the larger area,
+ * Ha the larger height), in units u of the display task's time (1 u ≈ 1/64 µs) ---------------------------------------- */
+#define DMG_BUDGET_CAP   8000000u          /* the largest period, 128 ticks (§7.12) */
+#define DMG_BUDGET_TRACK 1024u             /* a track's setup */
+static uint64_t damage_budget_A(const damage_track *tr) {
+    uint64_t a0 = (uint64_t)tr->area[0][2] * tr->area[0][3], a1 = (uint64_t)tr->area[1][2] * tr->area[1][3];
+    return a0 > a1 ? a0 : a1;
+}
+static uint64_t damage_budget_back(const damage_track *tr) {          /* a level or `new` A, `self` 10·A, none 0 */
+    uint64_t A = damage_budget_A(tr);
+    return tr->backdrop == DMG_BACK_SELF ? 10u * A : tr->backdrop == DMG_BACK_NONE ? 0u : A;
+}
+/* one segment's term (GLYPHS': damage_glyphs_walk); L the bytes of the tokens holding a pixel of a record source's rows */
+static uint64_t damage_budget_seg(customCfwContext *ctx, const damage_track *tr, const damage_seg *g, uint32_t L) {
+    uint64_t A = damage_budget_A(tr), Ha = tr->area[0][3] > tr->area[1][3] ? tr->area[0][3] : tr->area[1][3];
+    uint32_t scales = (g->w0 | g->w1) != 0u;                          /* a width scales when w0 or w1 is not 0 */
+    if (g->verb == DMG_VERB_WAIT) return 0;
+    if (g->verb == DMG_VERB_FILL || g->verb == DMG_VERB_PIECES) return g->verb == DMG_VERB_FILL ? A : 3u * A;
+    if (g->verb == DMG_VERB_SHRINK) return scales ? 13u * A : 3u * A;
+    if (g->kind == DMG_SRC_SELF) return 10u * A;                      /* DRAW or REVEAL of `self` */
+    if (g->verb == DMG_VERB_REVEAL && g->kind != DMG_SRC_RECORD) return A;   /* REVEAL of a level or of `new` */
+    if (g->kind == DMG_SRC_NEW) return scales ? 10u * A : 3u * A;    /* DRAW of `new` */
+    if (g->verb == DMG_VERB_DRAW && scales)                           /* a record, its width scaling: + w·Ha */
+        return 26u * (uint64_t)L + 10u * A + (uint64_t)rd16(ctx->texture_cache + (uint32_t)g->src * 4u) * Ha;
+    return 26u * (uint64_t)L + 4u * A;                                /* DRAW or REVEAL of a record */
+}
+static void damage_own_box(const damage_instance *in, uint32_t lens, int32_t *b);
+
 static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uint32_t use) {
     if (ctx->texture_cache == 0) return 0;
     uint32_t size = damage_cache_size(ctx);
@@ -599,6 +628,7 @@ static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uin
     if ((rec[0] != 1u && !v2) || tracks < 1u || tracks > DMG_ENG_TRACKS) return 0;
     if (len < 4u || len > size - off) return 0;
     uint32_t lo = off, hi = off + len, pos = 4u, pflags = 0u, sb = v2 ? DMG_SEG2_BYTES : DMG_SEG_BYTES, reads = 0u;
+    uint64_t C = 0;                                                    /* C3 F5: the instance's step budget cost (§7.12) */
     if (v2 && !(use & DMG_WALK_EFFECTS)) return 0;                     /* version 2 is malformed unless EFFECTS is armed */
     if (v2 && len < DMG_HEAD2_BYTES) return 0;
     if (v2) { pflags = rec[4]; pos = DMG_HEAD2_BYTES; in->fast = 1u; }   /* C3 F5 (§7.12): a version-2 instance always runs the
@@ -608,7 +638,7 @@ static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uin
     if ((pflags & DMG_PROG_OWN) && !(use & DMG_WALK_OWN_OK)) return 0;     /* an OWN program only by PLAY or PLAY-AFTER */
     in->version = (uint8_t)(v2 ? 2u : 1u);
     in->pflags = (uint8_t)pflags;
-    if (names) for (uint32_t i = 0; i < 8u; i++) ctx->eng_glyph_seen[i][0] = 0;   /* C3 F4: GLYPHS' (font, code) marks, per walk */
+    if (names) for (uint32_t i = 0; i < DMG_GLYPH_FONTS; i++) ctx->eng_glyph[i].used = 0;   /* C3 F4: GLYPHS' (font, code) marks, per walk */
     in->tracks = (uint8_t)tracks;
     for (uint32_t t = 0; t < tracks; t++) {
         damage_track *tr = &in->track[t];
@@ -630,6 +660,7 @@ static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uin
         tr->seg_off = (uint16_t)pos;
         if ((len - pos) / sb < segs) return 0;
         uint32_t inplace = 0, seg0 = pos;
+        uint64_t top = 0;                                              /* C3 F5: the largest of its segments' terms */
         for (uint32_t s = 0; s < segs; s++, pos += sb) {
             damage_seg g;
             damage_motion_seg(rec + pos, in->param, pl, v2, &g);
@@ -659,7 +690,8 @@ static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uin
             /* C3 F4 (§7.6): a GLYPHS segment's records — the cell table and list or the rain record, the alphabet, the fonts
              * and every glyph its codes name, each (font, code) once this walk; rain with reveal 1 or 2 is in place, OWN
              * only (5 in the walk), reveal 1 reads the shadow */
-            if (g.verb == DMG_VERB_GLYPHS && !damage_glyphs_walk(ctx, &g, pflags, &lo, &hi)) return 0;
+            uint64_t term = 0;
+            if (g.verb == DMG_VERB_GLYPHS && !damage_glyphs_walk(ctx, &g, pflags, tr, &lo, &hi, &term)) return 0;
             if (g.verb == DMG_VERB_GLYPHS && g.kind == 1u && damage_glyphs_rain_reveal(ctx, &g) > 0) inplace = s + 1u;
             if (g.verb == DMG_VERB_GLYPHS && g.kind == 1u && damage_glyphs_rain_reveal(ctx, &g) == 1) reads = 1;
             /* the record after the table (C3 F2: a fast instance's keep evaluates the segment's states, which read it) */
@@ -672,7 +704,10 @@ static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uin
              * then aux0 is 0 — decided here, at the record (a SET walks none) */
             if (g.verb == DMG_VERB_DRAW && g.kind == DMG_SRC_RECORD && !win && g.aux0 != 0u) return 0;
             if (win && g.kind == DMG_SRC_RECORD && (uint32_t)g.aux0 + g.aux1 > rd16(ctx->texture_cache + (uint32_t)g.src * 4u + 2u)) return 0;
+            if (g.verb != DMG_VERB_GLYPHS) term = damage_budget_seg(ctx, tr, &g, L);
+            if (term > top) top = term;
         }
+        C += DMG_BUDGET_TRACK + damage_budget_back(tr) + top;
         /* C3 F3 (§7.2): an in-place track's backdrop is none, and its ease never falls (ease 0 or 1, or a table whose
          * E[0..n] never falls), checked on EVERY non-WAIT segment of the track, before the one-segment shape (12 at the
          * values) — the tables were walked above; a SET walks none, and refuses the track for want of OWN */
@@ -685,6 +720,13 @@ static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uin
     }
     if (pos != len) return 0;
     in->first_lo = lo; in->first_hi = hi;
+    if (pflags & DMG_PROG_LAND) {                                      /* C3 F5: LAND's copy at step T, the larger lens's */
+        int32_t b0[4], b1[4];
+        damage_own_box(in, 0u, b0); damage_own_box(in, 1u, b1);
+        uint64_t a0 = (uint64_t)(uint32_t)(b0[2] - b0[0]) * (uint32_t)(b0[3] - b0[1]), a1 = (uint64_t)(uint32_t)(b1[2] - b1[0]) * (uint32_t)(b1[3] - b1[1]);
+        C += a0 > a1 ? a0 : a1;
+    }
+    in->cost[0] = (uint32_t)C; in->cost[1] = (uint32_t)(C >> 32);     /* kept (8 B); a SET's walk names nothing: 0 */
     if ((pflags & DMG_PROG_OWN) && (reads || (pflags & DMG_PROG_LAND))) in->pflags = (uint8_t)(pflags | DMG_PROG_READS);
     return 1;
 }
@@ -1406,6 +1448,64 @@ static int damage_motion_shape(customCfwContext *ctx, const damage_instance *in)
     return 1;
 }
 
+/* The slots a PLAY or PLAY-AFTER of `c` into `slot` closes (§5.6, §7.7): the slot's instance, every open instance whose
+ * areas meet c's (an owner by its owned rect), every one whose read ranges meet c's capture range — except, for a
+ * PLAY-AFTER, an owning instance in its `after` slot (`keep`; DMG_MOTION_ALL for none). A fire's close set is the same
+ * with no capture range (damage_input.c). The step budget reads it before the apply closes it (§7.12). */
+static uint32_t damage_motion_closes(customCfwContext *ctx, const damage_instance *c, uint32_t slot, uint32_t keep) {
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
+        const damage_instance *o = &ctx->eng_inst[i];
+        if (o->state == DMG_INST_EMPTY || (i == keep && o->owns)) continue;
+        if (i == slot || damage_motion_areas_meet(o, c) || damage_ranges_meet(c->cap_lo, c->cap_hi, o->first_lo, o->first_hi) ||
+            damage_ranges_meet(c->cap_lo, c->cap_hi, o->cap_lo, o->cap_hi)) mask |= 1u << i;
+    }
+    return mask;
+}
+
+/* C3 F5 (§7.12): the step budget's sum. Every slot of this lens drawing once the operation's closes (`closes`) are done, each
+ * by the C its own walk kept, the candidate `c` (opened into or restarting `slot`) by its new C; an instance waits on
+ * another when it is a PLAY-AFTER whose `after` slot holds that other's recorded triple (the candidate PLAY-AFTER on the
+ * owner in `after` it will record, when that one draws); each counts f(i) = max(C_i, Σ f(w) over the instances waiting on
+ * i), the sum over those that wait on none (a cycle's members, only a reused tag's, wait on none). 64-bit, against the cap.
+ * A version-1 program is not refused (its C is kept and counts in others' sums). */
+static uint64_t damage_budget_C(const damage_instance *in) { return (uint64_t)in->cost[0] | ((uint64_t)in->cost[1] << 32); }
+static int damage_budget_ok(customCfwContext *ctx, const damage_instance *c, uint32_t slot, uint32_t closes) {
+    if (c->version != 2u) return 1;
+    uint64_t C[DMG_ENG_SLOTS], f[DMG_ENG_SLOTS], total = 0;
+    int32_t on[DMG_ENG_SLOTS];
+    uint32_t member = 0;
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
+        const damage_instance *o = i == slot ? c : &ctx->eng_inst[i];
+        on[i] = -1;
+        if (i != slot && (o->state != DMG_INST_DRAWING || ((closes >> i) & 1u))) continue;
+        C[i] = damage_budget_C(o);
+        member |= 1u << i;
+    }
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
+        const damage_instance *o = i == slot ? c : &ctx->eng_inst[i];
+        uint32_t a = o->after;
+        if (!((member >> i) & 1u) || !o->by_after || a >= DMG_ENG_SLOTS || !((member >> a) & 1u)) continue;
+        const damage_instance *w = a == slot ? c : &ctx->eng_inst[a];
+        if (i == slot ? w->owns != 0u : (w->tag == o->after_tag && w->ordinal == o->after_ordinal)) on[i] = (int32_t)a;
+    }
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {                     /* a cycle (a reused tag): its members wait on none */
+        int32_t j = on[i];
+        for (uint32_t n = 0; n < DMG_ENG_SLOTS && j >= 0 && j != (int32_t)i; n++) j = on[j];
+        if (j == (int32_t)i) on[i] = -1;
+    }
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) f[i] = (member >> i) & 1u ? C[i] : 0u;
+    for (uint32_t n = 0; n < DMG_ENG_SLOTS; n++)                       /* chains are at most four long */
+        for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
+            if (!((member >> i) & 1u)) continue;
+            uint64_t s = 0;
+            for (uint32_t w = 0; w < DMG_ENG_SLOTS; w++) if (on[w] == (int32_t)i) s += f[w];
+            f[i] = s > C[i] ? s : C[i];
+        }
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) if (((member >> i) & 1u) && on[i] < 0) total += f[i];
+    return total <= DMG_BUDGET_CAP;
+}
+
 /* C2 (FIRMWARE.md §6.5): COMMIT's, DISCARD's and SETTLE's values (12: slot 0..3, also 0xFF for DISCARD and
  * SETTLE; list 0..3, also 0xFF none for DISCARD and SETTLE; a named list's cursor below its count), then
  * COMMIT's program: the walk (5; `self` 5) -> areas (2) -> a `none` backdrop's area (2) -> step values (12).
@@ -1429,6 +1529,8 @@ static int damage_motion_check_answer(customCfwContext *ctx, const uint8_t *src,
     if (!damage_motion_areas(c)) { damage_refuse(src, DMG_REF_BOUNDS); return -1; }
     if (!damage_motion_backdrops(ctx, c)) { damage_refuse(src, DMG_REF_BOUNDS); return -1; }
     if (!damage_motion_values(ctx, c)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
+    /* C3 F5 (§7.12): a COMMIT of a version-2 program opens no instance: its program's own C against the cap (12) */
+    if (c->version == 2u && damage_budget_C(c) > DMG_BUDGET_CAP) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     return 0;
 }
 
@@ -1466,26 +1568,17 @@ static int damage_motion_check(customCfwContext *ctx, const uint8_t *src, damage
     if (after && !(m->cand.pflags & DMG_PROG_OWN)) { damage_refuse(src, DMG_REF_VALUE); return -1; }   /* C3 F5: OWN (12) */
     if (!damage_motion_values(ctx, &m->cand)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     /* the capture range (5); C3 F5: a PLAY-AFTER's too — an OWN program has no `self`, and this marks each track as capturing
-     * nothing (the apply's capture pass reads the mark) */
-    if (opens && !damage_motion_captures(ctx, &m->cand)) { damage_refuse(src, DMG_REF_RECORD); return -1; }
+     * nothing (the apply's capture pass reads the mark). Computed before the step budget, whose close set reads it, and
+     * refused after it, in §7.2's order */
+    uint32_t cap_ok = !opens || damage_motion_captures(ctx, &m->cand);
+    /* C3 F5 (§7.12): the step budget (12) — a PLAY's or PLAY-AFTER's close set leaves, a RETARGET restarts its own slot */
+    if (m->cand.by_after == 0u && after) m->cand.by_after = 1u;        /* the candidate records `after` at its apply */
+    if (after) m->cand.after = (uint8_t)m->after;
+    if (!damage_budget_ok(ctx, &m->cand, m->slot, opens ? damage_motion_closes(ctx, &m->cand, m->slot, m->after) : 0u)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
+    if (!cap_ok) { damage_refuse(src, DMG_REF_RECORD); return -1; }
     if (m->sub == DMG_MOTION_RETARGET && damage_ranges_meet(m->cand.first_lo, m->cand.first_hi, m->cand.cap_lo, m->cand.cap_hi)) { damage_refuse(src, DMG_REF_RECORD); return -1; }
     if (!damage_engine_start(ctx)) { damage_refuse(src, DMG_REF_NO_MEMORY); return -1; }
     return 0;
-}
-
-/* The slots a PLAY or PLAY-AFTER of `c` into `slot` closes (§5.6, §7.7): the slot's instance, every open instance whose
- * areas meet c's (an owner by its owned rect), every one whose read ranges meet c's capture range — except, for a
- * PLAY-AFTER, an owning instance in its `after` slot (`keep`; DMG_MOTION_ALL for none). A fire's close set is the same
- * with no capture range (damage_input.c). The step budget reads it before the apply closes it (§7.12). */
-static uint32_t damage_motion_closes(customCfwContext *ctx, const damage_instance *c, uint32_t slot, uint32_t keep) {
-    uint32_t mask = 0;
-    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
-        const damage_instance *o = &ctx->eng_inst[i];
-        if (o->state == DMG_INST_EMPTY || (i == keep && o->owns)) continue;
-        if (i == slot || damage_motion_areas_meet(o, c) || damage_ranges_meet(c->cap_lo, c->cap_hi, o->first_lo, o->first_hi) ||
-            damage_ranges_meet(c->cap_lo, c->cap_hi, o->cap_lo, o->cap_hi)) mask |= 1u << i;
-    }
-    return mask;
 }
 
 /* Accepted, still under the word. CLOSE empties its slot (or all). PLAY closes the slot's instance, every

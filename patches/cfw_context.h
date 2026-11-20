@@ -104,6 +104,16 @@ typedef struct {
     uint16_t wspare;
 } damage_track_state;
 
+/* C3 F4/F5 (FIRMWARE.md §7.6, §7.12): one font as a GLYPHS walk met it — the codes walked and each one's RLE length (a v1
+ * record's token bytes, at most 255 × 255 one-byte tokens, so a u16); four kept a walk, a fifth for a font met past them. */
+#define DMG_GLYPH_FONTS 5u
+typedef struct {
+    uint8_t  used, spare;
+    uint16_t f4;
+    uint8_t  mark[28];          /* 224 code bits, code c at c - 32 */
+    uint16_t len[224];
+} damage_glyph_font;
+
 /* A program segment decoded with its parameters substituted (FIRMWARE.md §5.4), and a track's state at a step — the
  * engine's (damage_motion.c); here so the context's scratch can hold the paint's (C3 F5, eng_eval). */
 typedef struct {
@@ -489,8 +499,8 @@ typedef struct {
      * present are drawn in turn), so no two users meet. */
     uint8_t  eng_marks[4][80];              /* SHRINK's kept-index marks (rows at k and b, columns at k and b; 640 bits each);
                                              * PIECES layer old's done-row mark (eng_marks[0]) */
-    uint8_t  eng_glyph_seen[9][32];         /* GLYPHS' walk (F4): per font met (a used byte, its off4), the 224 codes walked in
-                                             * this walk — each (font, code) pair once a walk (damage_glyphs_slot) */
+    damage_glyph_font eng_glyph[DMG_GLYPH_FONTS];   /* GLYPHS' walk (F4, F5): the fonts met in this walk, the codes walked
+                                             * and each one's RLE length (the budget's Lg) — each (font, code) once a walk */
     damage_eval eng_eval;                   /* the paint's track state (100 B), one track at a time (C3 F5) */
     uint8_t  eng_rowbuf[320];               /* the 320-B row buffer (a 640-px row): PIECES layer old and SHRINK (a source row before it is
                                              * overwritten), the fast DRAW path's scaled draw (a decoded source row) */

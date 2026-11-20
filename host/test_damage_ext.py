@@ -3026,8 +3026,20 @@ def f4_checks(check, kf):
     lines = run(arm + fonts + [tbl(), m19(6000 // 4, _cells(ten, AA, 1)), "glyphwalks", m19(16, CEL()), play(0), "glyphwalks",
                                close(0xFF), m19(16, two), play(0), "glyphwalks"])
     check("ten fonts in one list: each (font, code) walked once a segment (60 = 10 x the alphabet's 6, the cells' codes in it);"
-          " two segments of that list in one program: 72 (the first eight fonts' pairs once a walk, the ninth slot's again)",
-          (rcs(lines)[-1], [int(x[0]) for x in val(lines, "glyphwalks")][1:]), (0, [60, 72]))
+          " two segments of that list in one program: 96 (the first four fonts' pairs once a walk, the fifth slot's again: F5)",
+          (rcs(lines)[-1], [int(x[0]) for x in val(lines, "glyphwalks")][1:]), (0, [60, 96]))
+    ent2 = dict(ent); ent2[72] = 2496                                   # code 72: a record whose stream runs out
+    two_alpha = prog2(track([seg2(GLYPHS, 7, kind=0, src=5888 // 4, lvl0=15, lvl1=15, aux0=0)], 3, A),
+                      track([seg2(GLYPHS, 7, kind=0, src=5888 // 4, lvl0=15, lvl1=15, aux0=1)], 3, (A[0], A[1] + 20, A[2], 20)))
+    def alpha2(code):
+        return run(arm + [m19(2496, bytes([5, 5]) + rle1([1, 1, 1])), m19(4096 // 4, _font(ent2)),
+                          m19(5888 // 4, struct.pack("<HHHH", 2, 0, 6000 // 4, 6400 // 4)),
+                          m19(6000 // 4, _cells([C0], AA, 1)), m19(6400 // 4, _cells([C0], 6600 // 4, 1)), m19(6600 // 4, _alpha([code])),
+                          m19(16, two_alpha), play(0), "dmg"])
+    got = [plays_rc for plays_rc in [(dmg([l for l in alpha2(c) if l.startswith("dmg ")])["refReason"]) for c in (72, 66)]]
+    check("a second CELLS segment of the same font with another alphabet walks that alphabet's glyphs: code 72's record (its"
+          " stream runs out) is 5; with code 66 (walked by the first) taken (F4 walked an alphabet only at a font's first meeting)",
+          got, [5, 0])
     lines = run(arm + good + [m19(16, CEL()), "tick 1000", play(0), "inst 0", m19(8192 // 4, _glyph(5, 7, glyph_pixels(65))), "inst 0"])
     st = [int(l.split()[2]) for l in lines if l.startswith("inst ")]
     check("a cache write over one glyph record the instance read closes it (close-on-meet over the read range)", st, [1, 0])
@@ -3523,6 +3535,223 @@ def f5_late_checks(check, kf):
     check("EFFECTS clear: C2's wait (one period) with the same progress", (waits(lines), d_of(lines)), ([34], [2]))
     lines = run(arm(ON) + [play(0, prog4=16), "tick 1017", play(1, prog4=64), "tick 1034", "puttick 17", "wake", "inst 0", "inst 1"])
     check("two slots: slot 0 drew step 2 and slot 1 (t0 1017) is at d + 1 after the put: 1 tick", (waits(lines), d_of(lines)), ([1], [2, 1]))
+
+# ---- C3 F5 (Damage FIRMWARE.md §7.12): the step budget — the terms, the cap, the sum, the chain rule — from the text ----
+BUDGET_CAP = 8_000_000
+def rle1_tokens(pix):
+    """rle1's tokens as byte lengths with their pixel counts"""
+    out, i = [], 0
+    while i < len(pix):
+        j = i
+        while j < len(pix) and pix[j] == pix[i] and j - i < 255: j += 1
+        out.append((j - i, 1 if j - i < 16 else 2)); i = j
+    return out
+def L_of(pix, w, r0=0, r1=None):
+    """§7.12's L: the bytes of the tokens that hold a pixel of source rows [r0, r1)"""
+    r1 = len(pix) // w if r1 is None else r1
+    at, L = 0, 0
+    for n, b in rle1_tokens(pix):
+        if at < r1 * w and at + n > r0 * w: L += b
+        at += n
+    return L
+
+def f5_budget_checks(check, kf):
+    import random
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS
+    arm = lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf]
+    def costs(lines): return [int(l.split()[2]) for l in lines if l.startswith("cost ")]
+    rnd = random.Random(0xB0D)
+    SMALL = rand_record(rnd, 24, 18)                                  # a 24 x 18 record at off4 400
+    REC_S = m19(400, struct.pack("<HH", 24, 18) + rle1(SMALL))
+    BIG = [(i * 7) % 16 if (i // 64) % 2 else (i * 7 + 1) % 16 for i in range(64 * 600)]   # neighbours differ: one token a pixel
+    REC_B = struct.pack("<HH", 64, 600) + rle1([v if i % 2 else (v + 1) % 16 for i, v in enumerate(BIG)])
+    BIGPIX = [v if i % 2 else (v + 1) % 16 for i, v in enumerate(BIG)]
+    LB = L_of(BIGPIX, 64)
+    def one(pr, extra=(), flags_=ALL, lens="R", cap4=0):
+        st = ["lens " + lens] + lease[1:] + ["settings " + control(OP_FLAGS_SET, flags_).hex(), "msg " + kf]
+        lines = run(st + [REC_S] + list(extra) + [m19(16, pr), play(0, cap4=cap4), "dmg", "cost 0"])
+        r = rcs(lines)[-1]
+        return (dmg([l for l in lines if l.startswith("dmg ")])["refReason"] if r else 0), costs(lines)[0]
+    A = (40, 30, 37, 23); a = 37 * 23
+    LS = L_of(SMALL, 24)
+
+    print("-- C3 F5: each term of §7.12 against the text (the kept C, read through a host door)")
+    D = lambda **kw: seg2(DRAW, 4, src=400, xL=42, xR=42, y=31, lvl0=15, lvl1=15, **kw)
+    cases = [
+        ("FILL over a level backdrop: 1,024 + A + A", prog2(track([seg2(FILL, 4, kind=5)], 2, A)), 1024 + 2 * a),
+        ("WAIT then FILL: the larger segment's", prog2(track([seg2(WAIT, 2), seg2(FILL, 4, kind=5)], 2, A)), 1024 + 2 * a),
+        ("a track with backdrop none inside an earlier one: 1,024 + 0 + A", prog2(track([seg2(FILL, 4, kind=5)], 2, A),
+          track([seg2(FILL, 4, kind=6)], NONE, (41, 31, 10, 10))), 1024 + 2 * a + 1024 + 100),
+        ("DRAW of a record: 26·L + 4·A", prog2(track([D()], 2, A)), 1024 + a + 26 * LS + 4 * a),
+        ("DRAW of a record scaled in height only: the same", prog2(track([D(h0=5, h1=30)], 2, A)), 1024 + a + 26 * LS + 4 * a),
+        ("DRAW of a record, its width scaling: 26·L + 10·A + w·Ha", prog2(track([D(w0=24, w1=50)], 2, A)), 1024 + a + 26 * LS + 10 * a + 24 * 23),
+        ("DRAW of a window (rows 5..11): L the window's tokens", prog2(track([D(aux0=5, aux1=7)], 2, A)), 1024 + a + 26 * L_of(SMALL, 24, 5, 12) + 4 * a),
+        ("REVEAL of a record: 26·L + 4·A", prog2(track([seg2(REVEAL, 4, src=400, xL=42, xR=42, y=31)], 2, A)), 1024 + a + 26 * LS + 4 * a),
+        ("REVEAL of a level: A", prog2(track([seg2(REVEAL, 4, kind=3, src=7, xL=42, xR=42, y=31, dxL=10, dxR=10, dy=10)], 2, A)), 1024 + 2 * a),
+        ("DRAW of `new`: 3·A; its width scaling: 10·A", prog2(track([seg2(DRAW, 4, kind=4, xL=40, xR=40, y=30, lvl0=15, lvl1=15)], 2, A),
+          track([seg2(DRAW, 4, kind=4, xL=100, xR=100, y=100, lvl0=15, lvl1=15, w0=10, w1=20)], 2, (100, 100, 20, 10)), flags=OWN),
+          1024 + a + 3 * a + 1024 + 200 + 2000),
+        ("REVEAL of `new`: A; the backdrop `new`: A", prog2(track([seg2(REVEAL, 4, kind=4, xL=40, xR=40, y=30)], BNEW, A), flags=OWN), 1024 + 2 * a),
+        ("PIECES (layer new): 3·A", prog2(track([seg2(PIECES, 4, kind=4, aux0=0x0101)], 2, A), flags=OWN), 1024 + a + 3 * a),
+        ("SHRINK: 3·A; its width scaling: 13·A", prog2(track([seg2(SHRINK, 4)], NONE, A), flags=OWN), 1024 + 3 * a),
+        ("SHRINK with w0/w1: 3·A + 10·A", prog2(track([seg2(SHRINK, 4, w0=37, w1=10)], NONE, A), flags=OWN), 1024 + 13 * a),
+        ("LAND adds its owned rect's area", prog2(track([seg2(FILL, 4, kind=5)], 2, A), track([seg2(FILL, 4, kind=6)], 3, (90, 60, 10, 10)),
+          flags=OWN | LAND), 1024 + 2 * a + 1024 + 200 + (100 - 40) * (70 - 30)),
+    ]
+    got = [one(pr) for _, pr, _ in cases]
+    for (what, pr, want), g in zip(cases, got):
+        check(f"C, {what}", g, (0, want))
+    cap_self = one(prog2(track([seg2(FILL, 4, kind=5)], SELF, (40, 30, 20, 10))), cap4=4000)
+    check("C, the backdrop `self`: 10·A (a version-2 PLAY's capture)", cap_self, (0, 1024 + 10 * 200 + 200))
+    AL, AR = (40, 30, 30, 30), (300, 30, 30, 30)
+    pl = prog2(track([seg2(DRAW, 4, src=400, xL=42, xR=302, y=31, lvl0=15, lvl1=15, w0=24, w1=40)], 2, AL, areaR=AR))
+    pd = prog2(track([seg2(DRAW, 4, src=400, xL=42, xR=302, y=31, lvl0=15, lvl1=15, w0=24, w1=40)], 2, AL, areaR=(300, 40, 50, 10)))
+    check("per-lens rects (30 x 30 at x 40 and at x 300): both lenses keep the same C; rects of different sizes are refused 2"
+          " (§5.5's areas, before the budget) on both", [one(pl, lens="R"), one(pl, lens="L"), one(pd, lens="R")[0], one(pd, lens="L")[0]],
+          [(0, 1024 + 900 + 26 * LS + 9000 + 24 * 30)] * 2 + [2, 2])
+
+    print("-- C3 F5: GLYPHS' terms (codes 0 and 32 adding nothing)")
+    writes, F4, AA, AB = glyphs_setup()
+    wh = {c: GLYPHS_DEF[c][0] * GLYPHS_DEF[c][1] for c in GLYPHS_DEF}
+    gl = {c: len(rle1(glyph_pixels(c))) for c in GLYPHS_DEF}
+    Ac = (40, 40, 96, 48)
+    cells = [(40, 40, 9, 10, F4, 65, 70, 1, 15), (60, 40, 120, 60, F4, 0, 32, 7, 15), (80, 50, 9, 10, F4, 32, 66, 0xFF, 15)]
+    aLg, aG = max(gl.values()), max(wh.values())                      # alphabet A holds all six
+    want = 0
+    for bx, by, bw, bh, f4, old, new, fill, opt in cells:
+        Lc = max([aLg] + [gl[c] for c in (old, new) if c not in (0, 32)])
+        gc = max([aG] + [wh[c] for c in (old, new) if c not in (0, 32)])
+        want += min(bw, 96) * min(bh, 48) + 16 * Lc + 10 * gc + 64
+    CT = m19(5888 // 4, struct.pack("<HHH", 1, 0, 6000 // 4) + bytes(2))
+    pr = prog2(track([seg2(GLYPHS, 7, kind=0, src=5888 // 4, lvl0=15, lvl1=15)], 3, Ac))
+    check("CELLS: Σ (min(bw, Wa)·min(bh, Ha) + 16·Lg_c + 10·g_c + 64), the alphabet's glyphs in every cell's, a box past the area"
+          " cut to it", one(pr, extra=writes + [CT, m19(6000 // 4, _cells(cells, AA, 2))]), (0, 1024 + 96 * 48 + want))
+    cells32 = [(40, 40, 9, 10, F4, 0, 32, 1, 15)]
+    A32 = m19(5184 // 4 + 16, _alpha([32]))
+    check("CELLS: a cell that names no glyph (codes 0 and 32, an alphabet of 32 only) counts its box and 64",
+          one(pr, extra=writes + [A32, CT, m19(6000 // 4, _cells(cells32, 5184 // 4 + 16, 1))]), (0, 1024 + 96 * 48 + 90 + 64))
+    B = (60, 50, 80, 60)
+    RR = lambda a4: _rain(8, 3, 10, 12, F4, a4, 15, 4, 0, 1, 3, 2)
+    prr = prog2(track([seg2(GLYPHS, 8, kind=1, src=5888 // 4, lvl0=15, lvl1=15)], 2, B))
+    LgB = max(gl[c] for c in (65, 67, 70))
+    check("RAIN: A + cols·trail·(cw·ch + 64 + G), G = 16·Lg + 10·cw·ch over the alphabet's codes other than 32; an alphabet of"
+          " 32 only: G = 0", [one(prr, extra=writes + [m19(5888 // 4, RR(AB))]), one(prr, extra=writes + [A32, m19(5888 // 4, RR(5184 // 4 + 16))])],
+          [(0, 1024 + 4800 + 4800 + 8 * 3 * (120 + 64 + 16 * LgB + 1200)), (0, 1024 + 4800 + 4800 + 8 * 3 * (120 + 64))])
+
+    print("-- C3 F5: the cap (8,000,000): exactly at it taken, one over 12 — one instance, a second one, a done one, the chain rule")
+    def bigC(h, w=64): return 1024 + 640 * h + 26 * LB + 10 * 640 * h + w * h
+    def build(target, y0, H):
+        """tracks over the rect (0, y0, 640, H) whose C is exactly `target`: W-scaled DRAWs of the big record, then FILL
+        tracks with backdrop none inside the first"""
+        def fillers(R):
+            out = []
+            while R > 0:
+                Af = R - 1024
+                if Af < 1: return None
+                ex = next(((w_, Af // w_) for w_ in range(640, 0, -1) if Af % w_ == 0 and Af // w_ <= H), None)
+                if ex: out.append(ex); break
+                k = min((Af - 1025) // 640, H)
+                if k < 1: return None
+                out.append((640, k)); R -= 1024 + 640 * k
+            return out
+        for nb in range(1, 8):
+            for h in range(H, 0, -1):
+                rem = target - (nb - 1) * bigC(H) - bigC(h)
+                fl = fillers(rem) if rem > 1024 else None
+                if fl is not None and nb + len(fl) <= 8:
+                    sg = lambda hh: track([seg2(DRAW, 4, src=1200, xL=0, xR=0, y=y0, lvl0=15, lvl1=15, w0=64, w1=640, h0=hh, h1=hh)],
+                                          2, (0, y0, 640, hh))
+                    trs = [sg(H)] * (nb - 1) + [sg(h)] + [track([seg2(FILL, 4, kind=9)], NONE, (0, y0, fw, fh)) for fw, fh in fl]
+                    return trs
+        raise ValueError("no plan")
+    big = [m19(1200, REC_B)]
+    def plays_at(progs, setup=()):
+        """PLAY each (prog4, slot, tracks, flags, sub) in turn — every program written first (a cache write that met an open
+        instance's read range would close it); each one's refusal reason (0 taken) and the kept Cs"""
+        cmds = list(arm) + big + list(setup) + [m19(p4, prog2(*trs, flags=fl)) for p4, slot, trs, fl, extra in progs]
+        for p4, slot, trs, fl, extra in progs:
+            cmds += list(extra(slot, p4)) + ["dmg"]
+        cmds += ["cost 0", "cost 1", "cost 2"]
+        lines = run(cmds)
+        d = [dmg([l]) for l in lines if l.startswith("dmg ")]
+        r = rcs(lines)
+        return [x["refReason"] for x in d], costs(lines)
+    P = lambda slot, p4: [play(slot, prog4=p4)]
+    got = plays_at([(16, 0, build(BUDGET_CAP, 0, 480), 0, P)]), plays_at([(16, 0, build(BUDGET_CAP + 1, 0, 480), 0, P)])
+    check("one instance at C = 8,000,000 taken (its C kept); at 8,000,001 refused 12", (got[0][0][-1:] == [0] and got[0][1][0], got[1][0][-1]),
+          (BUDGET_CAP, 12))
+    half = lambda t, y: build(t, y, 240)
+    got = [plays_at([(16, 0, half(5_000_000, 0), 0, P), (200, 1, half(3_000_001, 240), 0, P)]),
+           plays_at([(16, 0, half(5_000_000, 0), 0, P), (200, 1, half(3_000_000, 240), 0, P)])]
+    check("a second instance (another area) taking the sum to 8,000,001: 12; to 8,000,000: taken",
+          [g[1][:2] for g in got], [[5_000_000, 0], [5_000_000, 3_000_000]])
+    done = lambda slot, p4: [play(slot, prog4=p4), "tick 1034", "wake", "tick 1068", "wake", "tick 1102", "wake"]
+    got = plays_at([(16, 0, half(5_000_000, 0), 0, done), (200, 1, half(3_000_001, 240), 0, P)])
+    check("a done instance is not counted: 5,000,000 done, then 3,000,001 taken", got[1][:2], [5_000_000, 3_000_001])
+    pa = lambda slot, p4: [play_after(slot, 0, prog4=p4)]
+    got = [plays_at([(16, 0, half(5_000_000, 0), OWN, P), (150, 1, half(5_000_000, 0), OWN, pa), (280, 2, half(3_000_000, 240), 0, P)]),
+           plays_at([(16, 0, half(5_000_000, 0), OWN, P), (150, 1, half(5_000_000, 0), OWN, pa), (280, 2, half(3_000_001, 240), 0, P)])]
+    check("the chain rule: an out half (5,000,000) and its PLAY-AFTER (5,000,000) count as the larger: taken (a sum between the"
+          " larger and the total); a third instance then at 3,000,000 taken, at 3,000,001 12", [g[1] for g in got],
+          [[5_000_000, 5_000_000, 3_000_000], [5_000_000, 5_000_000, 0]])
+
+    print("-- C3 F5: RETARGET, COMMIT, a fire, version 1")
+    base = [track([seg2(DRAW, 4, src=1200, xL=0, xR=0, y=0, lvl0=15, lvl1=15, h0=10, h1=10, pref0=pref(15, 0))], 2, (0, 0, 640, 10))]
+    c_un = 1024 + 6400 + 26 * LB + 4 * 6400                          # w1 = P0 = 0: unscaled (w0 = w1 = 0)
+    c_sc = 1024 + 6400 + 26 * LB + 10 * 6400 + 64 * 10               # P0 = 640: scaled
+    rest = build(BUDGET_CAP - c_sc + 1, 10, 470)
+    lines = run(arm + big + [m19(16, prog2(*(base + rest))), play(0, P=(0, 0, 0, 0)), "cost 0", "inst 0",
+                             retarget(0, P=(640, 0, 0, 0)), "dmg", "cost 0", "inst 0"])
+    c = costs(lines); ins = [l.split()[2:11] for l in lines if l.startswith("inst ")]   # state .. the END CRC
+    check("a RETARGET whose new parameters scale a width, taking C one over the cap: 12, the instance as it was (its C, its"
+          " fields)", (c[0] == c[1], dmg([l for l in lines if l.startswith("dmg ")])["refReason"], ins[0] == ins[1]), (True, 12, True))
+    bnd = ["settings " + control(OP_FLAGS_SET, ALL | FLAG_BIND).hex(), M(bset(0, ANY, UP, 0, 1, 0)), M(blst(0, count=8, shift=0, mark=1))]
+    def commit_of(t):
+        lines = run(arm + big + bnd + [m19(16, prog2(*build(t, 0, 480))), M(commit_msg(0, 7, 0, 1)), "dmg"])
+        return rcs(lines)[-1] == 0 or dmg([l for l in lines if l.startswith("dmg ")])["refReason"]
+    check("a COMMIT of a version-2 program: its own C at 8,000,000 taken, at 8,000,001 12", [commit_of(BUDGET_CAP), commit_of(BUDGET_CAP + 1)],
+          [True, 12])
+    def fire_of(t):
+        lines = run(arm + big + bnd[:1] + [m19(16, prog2(*build(t, 0, 480))), M(bset(0, ANY, UP, 0, 1, 0)), M(blst(0, count=8, shift=0)),
+                                           f"input {ANY} {UP} 0"])
+        b = m115s(lines)[-1]
+        return b.get(5), b.get(6)
+    check("a fire of a version-2 program: its C at 8,000,000 drew (outcome 0), at 8,000,001 refused 12", [fire_of(BUDGET_CAP), fire_of(BUDGET_CAP + 1)],
+          [(0, 0), (2, 12)])
+    v1 = prog(*[track([seg(DRAW, 4, src=1200, xL=0, xR=0, y=0, lvl0=15, lvl1=15)], 2, (0, 0, 640, 96))] * 7)
+    c1 = 7 * (1024 + 61440 + 26 * LB + 4 * 61440)
+    lines = run(arm + big + [m19(16, v1), m19(240, prog2(track([seg2(FILL, 4, kind=5)], 2, (0, 300, 10, 10)))), play(0), "cost 0",
+                             play(1, prog4=240), "dmg", "cost 1"])
+    check("a version-1 program over the cap (C %d) is taken and keeps its C; a version-2 PLAY beside it (another area) is"
+          " refused 12 by the sum its C enters" % c1, (costs(lines), dmg([l for l in lines if l.startswith("dmg ")])["refReason"]),
+          ([c1, 0], 12))
+
+    print("-- C3 F5: A'1 — legal cells whose C passes 2^32 (a 32-bit sum would wrap under the cap)")
+    G = struct.pack("BB", 255, 255) + bytes([0x10 | (i % 2) for i in range(65025)])   # 65,025 one-pixel tokens
+    ent = {65: 0x4000 // 4 * 1}
+    big_lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_CACHE_SIZE, 256).hex(),
+                 "settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf]
+    GLY4, FONT4, ALPHA4, TABLE4 = 0x10000 // 4, 0x30000 // 4, 0x30200 // 4, 0x30300 // 4
+    per = 26 * 65025 + 64                                             # a cell's glyph terms and its 64
+    trk_area = (0, 0, 16, 16)
+    n_cells = [320] * 7
+    base8 = 8 * (1024 + 256)
+    # the eighth track's cells, each box 1 x 1 (+1): land C just past 2^32
+    cur = base8 + sum(n * (per + 1) for n in n_cells)
+    n8 = (2 ** 32 - cur) // (per + 1) + 1
+    C_A1 = cur + n8 * (per + 1)
+    lists = [n_cells[i] if i < 7 else n8 for i in range(8)]
+    writes = [m19(GLY4, G), m19(FONT4, _font({65: GLY4})), m19(ALPHA4, _alpha([65]))]
+    table = struct.pack("<HH", 8, 0) + b"".join(struct.pack("<H", 0x31000 // 4 + 0x1000 // 4 * i) for i in range(8))
+    writes += [m19(TABLE4, table)]
+    for i, n in enumerate(lists):
+        writes.append(m19(0x31000 // 4 + 0x1000 // 4 * i, _cells([(0, 0, 1, 1, FONT4, 65, 65, 1, 15)] * n, ALPHA4, 1)))
+    pr = prog2(*[track([seg2(GLYPHS, 7, kind=0, src=TABLE4, lvl0=15, lvl1=15, aux0=i)], 2, trk_area) for i in range(8)])
+    lines = run(big_lease + writes + [m19(16, pr), play(0), "dmg", "cost 0"])
+    check("8 CELLS tracks of %s cells of one 255 x 255 glyph: C = %d (past 2^32; its low 32 bits %d, under the cap): refused 12"
+          % (sum(lists), C_A1, C_A1 & 0xFFFFFFFF), (dmg([l for l in lines if l.startswith("dmg ")])["refReason"], C_A1 & 0xFFFFFFFF <= BUDGET_CAP),
+          (12, True))
 
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
@@ -4153,6 +4382,7 @@ def main():
     f5_after_checks(check, kf)
     f5_ring_checks(check, kf)
     f5_late_checks(check, kf)
+    f5_budget_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

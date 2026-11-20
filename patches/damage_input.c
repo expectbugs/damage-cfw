@@ -384,6 +384,8 @@ static uint32_t damage_input_decide(customCfwContext *ctx, const damage_bind_ent
     if (!damage_motion_areas(c)) return DMG_REF_BOUNDS;
     if (!damage_motion_backdrops(ctx, c)) return DMG_REF_BOUNDS;
     if (!damage_motion_values(ctx, c)) return DMG_REF_VALUE;
+    /* C3 F5 (§7.12): the step budget after the values (12) — the close set the fire leaves (no capture range) */
+    if (!damage_budget_ok(ctx, c, en->slot, damage_motion_closes(ctx, c, en->slot, DMG_MOTION_ALL))) return DMG_REF_VALUE;
     if (!damage_engine_start(ctx)) return DMG_REF_NO_MEMORY;
     a->params = 1;                                       /* computed: a drew, a 17 or (C3) a 19 report carries 10-14 */
     if (damage_input_owner_in(ctx, en->slot, c)) return DMG_REF_OWNED;   /* C3 (§7.3): step 11, before 17's test */

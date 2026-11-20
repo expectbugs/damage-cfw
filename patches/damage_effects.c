@@ -442,57 +442,72 @@ static int damage_glyphs_alphabet(customCfwContext *ctx, uint32_t a4, uint32_t *
     return 1;
 }
 
-/* The marks of the font at f4 in this walk (eng_glyph_seen: eight kept fonts, each a used byte, its off4 and 224 code
- * bits, cleared at the start of every naming walk, and a ninth slot for a font met when the eight are taken, cleared at
- * each such meeting): its slot, *fresh set when the slot starts empty. A segment walks each of its fonts at one meeting
- * (the walk groups a cell list by font), so a pair is walked once a segment always, and once a walk for the first eight
- * fonts it meets. */
-static uint32_t damage_glyphs_slot(customCfwContext *ctx, uint32_t f4, uint32_t *fresh) {
-    *fresh = 0;
-    for (uint32_t i = 0; i < 8u; i++) {
-        const uint8_t *m = ctx->eng_glyph_seen[i];
-        if (m[0] != 0u && m[1] == (uint8_t)f4 && m[2] == (uint8_t)(f4 >> 8)) return i;
-    }
+/* The font at f4 as this walk met it (eng_glyph: four kept fonts, cleared at the start of every naming walk, and a fifth
+ * slot for a font met when the four are taken, cleared at each such meeting). A segment walks each of its fonts at one
+ * meeting (the walk groups a cell list by font), so a pair is walked once a segment always, and once a walk for the first
+ * four fonts it meets. */
+static damage_glyph_font *damage_glyphs_slot(customCfwContext *ctx, uint32_t f4) {
+    for (uint32_t i = 0; i + 1u < DMG_GLYPH_FONTS; i++)
+        if (ctx->eng_glyph[i].used && ctx->eng_glyph[i].f4 == f4) return &ctx->eng_glyph[i];
     uint32_t i = 0;
-    while (i < 8u && ctx->eng_glyph_seen[i][0] != 0u) i++;
-    uint8_t *m = ctx->eng_glyph_seen[i];                          /* a free kept slot, or the ninth */
-    m[0] = 1u; m[1] = (uint8_t)f4; m[2] = (uint8_t)(f4 >> 8);
-    for (uint32_t k = 3; k < 32u; k++) m[k] = 0;
-    *fresh = 1;
-    return i;
+    while (i + 1u < DMG_GLYPH_FONTS && ctx->eng_glyph[i].used) i++;
+    damage_glyph_font *m = &ctx->eng_glyph[i];                   /* a free kept slot, or the fifth */
+    m->used = 1u; m->f4 = (uint16_t)f4;
+    for (uint32_t k = 0; k < sizeof m->mark; k++) m->mark[k] = 0;
+    return m;
 }
 
-/* One glyph record, code c of the font at f4 (its marks' slot): the font's entry read and the record walked once a walk
- * per (font, code). Codes 0 and 32 name none. 0 (5): the font or the record outside the cache, or
- * the record malformed. */
-static int damage_glyphs_glyph(customCfwContext *ctx, uint32_t f4, uint32_t slot, uint32_t c, uint32_t *lo, uint32_t *hi) {
+/* One glyph record, code c of the font m holds: the font's entry read and the record walked once a walk per (font, code), its
+ * RLE length kept. Codes 0 and 32 name none. 0 (5): the font or the record outside the cache, or the record malformed. */
+static int damage_glyphs_glyph(customCfwContext *ctx, damage_glyph_font *m, uint32_t c, uint32_t *lo, uint32_t *hi) {
     if (c == 0u || c == 32u) return 1;
-    uint32_t size = damage_cache_size(ctx), off = f4 * 4u;
-    uint8_t *mark = ctx->eng_glyph_seen[slot] + 3;
-    if ((mark[(c - 32u) >> 3] >> ((c - 32u) & 7u)) & 1u) return 1;              /* walked already in this walk */
+    uint32_t size = damage_cache_size(ctx), off = (uint32_t)m->f4 * 4u, i = c - 32u;
+    if ((m->mark[i >> 3] >> (i & 7u)) & 1u) return 1;                         /* walked already in this walk */
     if (off > size || size - off < DMG_FONT_BYTES) return 0;
     damage_range_fold(off, off + DMG_FONT_BYTES, lo, hi);
-    uint32_t g4 = rd16(ctx->texture_cache + off + 2u * (c - 32u));
+    uint32_t g4 = rd16(ctx->texture_cache + off + 2u * i);
     cfw_cached_image img;
     DMG_HOST_GLYPH_WALK();
     if (!damage_image1_at(ctx, g4 * 4u, &img)) return 0;
     damage_range_fold(g4 * 4u, g4 * 4u + 2u + img.rle_len, lo, hi);
-    mark[(c - 32u) >> 3] = (uint8_t)(mark[(c - 32u) >> 3] | (1u << ((c - 32u) & 7u)));
+    m->mark[i >> 3] = (uint8_t)(m->mark[i >> 3] | (1u << (i & 7u)));
+    m->len[i] = (uint16_t)img.rle_len;
     return 1;
 }
 
-/* A font's alphabet glyphs (a: the walked alphabet) when its slot starts empty */
-static int damage_glyphs_alpha_in(customCfwContext *ctx, uint32_t f4, uint32_t slot, uint32_t fresh, const uint8_t *a,
-                                  uint32_t *lo, uint32_t *hi) {
-    for (uint32_t i = 1; fresh && i <= a[0]; i++) if (!damage_glyphs_glyph(ctx, f4, slot, a[i], lo, hi)) return 0;
+/* C3 F5 (§7.12): a walked code's RLE length and w·h (its record's header) in the font m holds; 0 for codes 0 and 32 */
+static uint32_t damage_glyphs_L(const damage_glyph_font *m, uint32_t c) { return c == 0u || c == 32u ? 0u : m->len[c - 32u]; }
+static uint32_t damage_glyphs_wh(customCfwContext *ctx, const damage_glyph_font *m, uint32_t c) {
+    if (c == 0u || c == 32u) return 0u;
+    const uint8_t *r = ctx->texture_cache + rd16(ctx->texture_cache + (uint32_t)m->f4 * 4u + 2u * (c - 32u)) * 4u;
+    return (uint32_t)r[0] * r[1];
+}
+
+/* A font's alphabet glyphs (a: the walked alphabet), each walked unless this walk walked it already; *Lg and *g the longest
+ * RLE length and the largest w·h among them, code 32 aside (§7.12's alphabet part) */
+static int damage_glyphs_alpha_in(customCfwContext *ctx, damage_glyph_font *m, const uint8_t *a, uint32_t *lo, uint32_t *hi,
+                                  uint32_t *Lg, uint32_t *g) {
+    *Lg = 0; *g = 0;
+    for (uint32_t i = 1; i <= a[0]; i++) {
+        if (!damage_glyphs_glyph(ctx, m, a[i], lo, hi)) return 0;
+        uint32_t l = damage_glyphs_L(m, a[i]), wh = damage_glyphs_wh(ctx, m, a[i]);
+        if (l > *Lg) *Lg = l;
+        if (wh > *g) *g = wh;
+    }
     return 1;
 }
 
 /* The walk of a GLYPHS segment's named records (§7.6; 5 for each): CELLS — the cell table, the index below its n, the list,
  * its alphabet, every cell (codes, fill, opt, its font) and every glyph its codes and the alphabet's name; RAIN — the rain
- * record, its alphabet, font and glyphs; reveal 1 or 2 only in an OWN program (§7.2). */
-static int damage_glyphs_walk(customCfwContext *ctx, const damage_seg *g, uint32_t pflags, uint32_t *lo, uint32_t *hi) {
-    uint32_t size = damage_cache_size(ctx), off = (uint32_t)g->src * 4u;
+ * record, its alphabet, font and glyphs; reveal 1 or 2 only in an OWN program (§7.2). C3 F5: `*term`, the segment's step
+ * budget term (§7.12) from track tr's rects: CELLS Σ (min(bw, Wa)·min(bh, Ha) + 16·Lg_c + 10·g_c + 64), RAIN
+ * A + cols·trail·(cw·ch + 64 + G) — codes 0 and 32 adding nothing. */
+static int damage_glyphs_walk(customCfwContext *ctx, const damage_seg *g, uint32_t pflags, const damage_track *tr, uint32_t *lo,
+                              uint32_t *hi, uint64_t *term) {
+    uint32_t size = damage_cache_size(ctx), off = (uint32_t)g->src * 4u, aL, aG;
+    uint64_t Wa = tr->area[0][2] > tr->area[1][2] ? tr->area[0][2] : tr->area[1][2];
+    uint64_t Ha = tr->area[0][3] > tr->area[1][3] ? tr->area[0][3] : tr->area[1][3];
+    uint64_t A0 = (uint64_t)tr->area[0][2] * tr->area[0][3], A1 = (uint64_t)tr->area[1][2] * tr->area[1][3];
     if (g->kind == 1u) {
         if (off > size || size - off < 16u) return 0;
         const uint8_t *r = ctx->texture_cache + off;
@@ -503,8 +518,13 @@ static int damage_glyphs_walk(customCfwContext *ctx, const damage_seg *g, uint32
         damage_range_fold(off, off + 16u, lo, hi);
         uint32_t f4 = rd16(r + 4), a4 = rd16(r + 6);
         if (!damage_glyphs_alphabet(ctx, a4, lo, hi)) return 0;
-        uint32_t fresh, slot = damage_glyphs_slot(ctx, f4, &fresh);
-        return damage_glyphs_alpha_in(ctx, f4, slot, fresh, ctx->texture_cache + a4 * 4u, lo, hi);
+        const uint8_t *a = ctx->texture_cache + a4 * 4u;
+        if (!damage_glyphs_alpha_in(ctx, damage_glyphs_slot(ctx, f4), a, lo, hi, &aL, &aG)) return 0;
+        uint32_t named = 0;                                   /* the alphabet holds a code other than 32 */
+        for (uint32_t i = 1; i <= a[0]; i++) named |= a[i] != 32u;
+        uint64_t cell = (uint64_t)r[2] * r[3], G = named ? 16u * (uint64_t)aL + 10u * cell : 0u;
+        *term = (A0 > A1 ? A0 : A1) + (uint64_t)r[0] * r[1] * (cell + 64u + G);
+        return 1;
     }
     if (off > size || size - off < 4u) return 0;
     const uint8_t *tb = ctx->texture_cache + off;
@@ -528,18 +548,26 @@ static int damage_glyphs_walk(customCfwContext *ctx, const damage_seg *g, uint32
         if (fill > 15u && fill != 0xFFu) return 0;                                       /* fill: 0..15, 0xFF none */
         if ((opt & 0xD0u) != 0u) return 0;                                               /* opt: level, bit 5 */
     }
+    uint64_t sum = 0;
     for (uint32_t c = 0; c < count; c++) {                    /* each font at its first cell: the alphabet, then every */
-        uint32_t f4 = rd16(L + 8u + 12u * c + 6u), first = 1;  /* cell of that font's old and new codes */
+        uint32_t f4 = rd16(L + 8u + 12u * c + 6u), first = 1;  /* cell of that font's old and new codes, and its term */
         for (uint32_t q = 0; q < c && first; q++) first = rd16(L + 8u + 12u * q + 6u) != f4;
         if (!first) continue;
-        uint32_t fresh, slot = damage_glyphs_slot(ctx, f4, &fresh);
-        if (!damage_glyphs_alpha_in(ctx, f4, slot, fresh, a, lo, hi)) return 0;
+        damage_glyph_font *m = damage_glyphs_slot(ctx, f4);
+        if (!damage_glyphs_alpha_in(ctx, m, a, lo, hi, &aL, &aG)) return 0;
         for (uint32_t q = c; q < count; q++) {
             const uint8_t *cl = L + 8u + 12u * q;
             if (rd16(cl + 6) != f4) continue;
-            if (!damage_glyphs_glyph(ctx, f4, slot, cl[8], lo, hi) || !damage_glyphs_glyph(ctx, f4, slot, cl[9], lo, hi)) return 0;
+            if (!damage_glyphs_glyph(ctx, m, cl[8], lo, hi) || !damage_glyphs_glyph(ctx, m, cl[9], lo, hi)) return 0;
+            uint32_t Lc = aL, gc = aG, l, wh;
+            l = damage_glyphs_L(m, cl[8]); if (l > Lc) Lc = l;
+            l = damage_glyphs_L(m, cl[9]); if (l > Lc) Lc = l;
+            wh = damage_glyphs_wh(ctx, m, cl[8]); if (wh > gc) gc = wh;
+            wh = damage_glyphs_wh(ctx, m, cl[9]); if (wh > gc) gc = wh;
+            sum += (cl[4] < Wa ? cl[4] : Wa) * (cl[5] < Ha ? cl[5] : Ha) + 16u * (uint64_t)Lc + 10u * (uint64_t)gc + 64u;
         }
     }
+    *term = sum;
     return 1;
 }
 

@@ -126,7 +126,8 @@
  *                    `fastdiff SEED N` (the renderers' differential test), and `own N` gains the path bit;
  *                    `destroy` (the C3 destroy site, then common_image_destroy's stand-in), `create`, `ctxcrc`;
  *   C3 F4: `glyphcut N` (every glyph's stream cut to N bytes), `glyphwalks` (glyph records walked; then reset)
- *   C3 F5: `ring N` (list N's RING flag), `puttick N` (the next display put's present takes N ticks)
+ *   C3 F5: `ring N` (list N's RING flag), `puttick N` (the next display put's present takes N ticks), `cost N` (slot N's
+ *                    kept step budget cost C)
  * Every message the patch code sends answers "send TYPE SID HEX" — from the RIGHT lens
  * only: the stock senders refuse on the left lens (FUN_00475b14 -> FUN_0046f258 -> 8), and
  * so does h_send, so a test sees what the phone would.
@@ -193,6 +194,7 @@ void damage_container_destroy(void *handle);        /* zlib_glue.c's neighbour: 
 uint32_t host_ctx_crc(void);
 extern volatile uint32_t host_glyph_cut, host_glyph_walks;   /* damage_effects.c, host only (C3 F4) */
 uint32_t host_bind_ring(uint32_t n);
+unsigned long long host_cost(uint32_t n);
 uint32_t host_fast_diff(uint32_t seed, uint32_t cases, uint32_t *first, uint32_t *scaled, uint32_t *rows);
 int damage_input_hook(const uint8_t *record, uint32_t len);   /* damage_input.c: the patched site's target */
 
@@ -861,6 +863,9 @@ int main(void) {
             uint32_t b[7] = {0};
             host_bind_state(b);
             printf("bind %u %u %u %u %u %u %u\n", b[0], b[1], b[2], b[3], b[4], b[5], b[6]);
+        } else if (!strncmp(line, "cost ", 5)) {
+            unsigned n = (unsigned)strtoul(line + 5, 0, 10);
+            printf("cost %u %llu\n", n, host_cost(n));               /* C3 F5: slot N's kept step budget cost */
         } else if (!strncmp(line, "puttick ", 8)) {
             put_tick = (uint32_t)strtoul(line + 8, 0, 10);       /* C3 F5: time passing in the next put's present */
         } else if (!strncmp(line, "ring ", 5)) {

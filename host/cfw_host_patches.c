@@ -245,6 +245,13 @@ uint32_t host_bind_list(uint32_t n, uint32_t *out) {
     return 7;
 }
 
+/* C3 F5: slot n's kept step budget cost C (`cost N`), 64-bit */
+unsigned long long host_cost(uint32_t n) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (!ctx || n >= DMG_ENG_SLOTS) return 0ull;
+    return (unsigned long long)ctx->eng_inst[n].cost[0] | ((unsigned long long)ctx->eng_inst[n].cost[1] << 32);
+}
+
 /* C3 F5: list n's RING flag (`ring N`); 0xFF for no such list */
 uint32_t host_bind_ring(uint32_t n) {
     customCfwContext *ctx = peekCustomCfwContext();
