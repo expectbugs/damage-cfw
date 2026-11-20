@@ -381,6 +381,25 @@ commit.
   Stage limits, marked in the source and refused 5 until their stages: PIECES, SHRINK, GLYPHS (F3, F4), a DRAW's
   w0/w1 and source window and a scaled `new` (F5). No new site. Host: `own N`, `pfail`, `snapdoor HEX`, `visits`;
   `test_damage_ext.py --only NAME`. The image is not rebuilt in this stage (`cfw_patches.json` is C2's).
+- **Build C3, its second patch stage (F2, 2026-11-19; Damage `FIRMWARE.md` §7.3, §7.12), not flashed — on `c3`:** the
+  fast DRAW path and C3's one new site. **The site:** `bl damage_container_destroy` at `0x00493DAC`, evenhub_container_list_
+  destroy's call of `common_image_destroy` `FUN_004DCA3C` — the only way to stock's one free of the image container's
+  buffer A (Damage `private/c3-design/C3-F2-facts.md`: the display gate does not cover that free and nothing the copy hook
+  reads shows it). With no context or EFFECTS clear it calls the stock function and nothing else; armed, it takes the
+  display gate as `FUN_0047381E` takes it (its 1,000-tick wait, the result read: a pending job is copied first, or
+  withdrawn when the gate is not had), claims the engine word, ends every owning instance as a close ends it, withdraws
+  the published shadow pointer, lets the word and the gate go, sends the close bodies, then calls the stock function. It
+  runs only when an EvenHub page is rebuilt or left, not on a start path (`FORK.md` §3.1); `verify.py`'s
+  `NAMED_NEW_SITES` names it. `present_shadow` publishes the live shadow pointer; the preserve path reads it under the
+  word. **The fast DRAW path:** the renderer is the instance's, chosen by the walk that opens it from the EFFECTS value
+  the PLAY or fire read, kept through a FLAGS_SET and a RETARGET; that walk keeps, for each DRAW or REVEAL segment of a
+  record, the stream position of the first source row any of its steps can show (`damage_rle_keep`, in the validating
+  walk), a RETARGET recomputes them over its restart's states; a step reads only inside the kept stream from its start,
+  stops after its last shown row, writes unscaled runs as whole bytes through the LUT and decodes each scaled source row
+  once into a 320-B row buffer written through the byte table (`damage_fast_draw`). An instance opened with EFFECTS
+  clear runs C2's renderers. Host: `fastforce`, `keepcut`, `walked`, `keep`, `fastfall`, `fastdiff` (the renderers'
+  differential test), `destroy`, `create`, `ctxcrc`; `run_vectors.py --fast on|off` (the twice-run). The patch set is
+  not regenerated in this stage.
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).
