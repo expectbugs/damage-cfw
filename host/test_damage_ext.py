@@ -2581,6 +2581,10 @@ def f3_refusal_checks(check, kf):
           [5] * 11)
     TF = table(1024, 3000, 2000, 4096)                   # falls at j = 3
     T3 = table(2048, 4096)                               # n 2: for steps 5 with stagger 3
+    check("an in-place track of two non-WAIT segments, the second (a FILL) with a falling table: 5 at the walk, before the"
+          " one-segment shape's 12 (§7.2 as decided: every non-WAIT segment's ease)",
+          plays([prog2(track([seg2(SHRINK, 4, src=0, lvl0=15, lvl1=15, h0=40, h1=10), seg2(FILL, 4, kind=3, ease=2, table=100)],
+                             NONE, A), flags=OWN)], extra=[m19(100, TF)]), [5])
     check("a falling ease table on an in-place track 5; a staggered layer new's table read at n = steps - stagger (n 2 with"
           " steps 5, stagger 3: taken; with stagger 2: 5); stagger >= steps with a table of its own n: 12 at the values",
           plays([PO(ease=2, table=100)], extra=[m19(100, TF)]) + plays([PN(aux1=2 | (3 << 8), dy=5, steps=5, ease=2, table=100),
@@ -2598,10 +2602,11 @@ def f3_refusal_checks(check, kf):
           plays([SH(), SH(h0=0, h1=0, w0=60, w1=0), SH(w0=50, w1=20), SH(h0=0, h1=0)] +
                 [SH(anchor=a) for a in (0, 1, 2, 4, 5, 6, 8, 9, 10)]), [0] * 13)
     check("the walk's 5s: kind 1, opt 1, an x, a dy, aux0, aux1, a vertical anchor 3, a horizontal anchor 3, anchor bit 4, without"
-          " OWN; the values' 12s: w1 > w0, w0 > the area's width, h0 > its height, h0 0 with h1 not, the vacate level 16",
+          " OWN; the values' 12s: w1 > w0, w0 > the area's width, h0 > its height, h0 0 with h1 not, the vacate level 16, an"
+          " eased level past 15 (lvl1 16; §7.2 as decided: SHRINK's levels feed G)",
           plays([SH(kind=1), SH(opt=1), SH(xL=1), SH(dy=1), SH(aux0=1), SH(aux1=1), SH(anchor=3), SH(anchor=12), SH(anchor=16),
                  prog2(track([seg2(SHRINK, 4, src=0, lvl0=15, lvl1=15, h0=40, h1=10)], NONE, A)),
-                 SH(w0=10, w1=20), SH(w0=61, w1=0), SH(h0=41), SH(h0=0, h1=5), SH(src=16)]), [5] * 10 + [12] * 5)
+                 SH(w0=10, w1=20), SH(w0=61, w1=0), SH(h0=41), SH(h0=0, h1=5), SH(src=16), SH(lvl1=16)]), [5] * 10 + [12] * 6)
     print("-- C3 F3: the in-place track's rules (§7.2, 12)")
     S1 = seg2(SHRINK, 4, src=0, lvl0=15, lvl1=15, h0=40, h1=10)
     S0 = seg2(SHRINK, 4, src=0, lvl0=15, lvl1=9)        # unscaled: a dim, it moves no pixels

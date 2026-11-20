@@ -655,12 +655,13 @@ static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uin
                 !damage_motion_name_record(ctx, (uint32_t)g.src * 4u, &lo, &hi)) return 0;
         }
         /* C3 F3 (§7.2): an in-place track's backdrop is none, and its ease never falls (ease 0 or 1, or a table whose
-         * E[0..n] never falls — the table was walked above; a SET walks none, and refuses the track for want of OWN) */
+         * E[0..n] never falls), checked on EVERY non-WAIT segment of the track, before the one-segment shape (12 at the
+         * values) — the tables were walked above; a SET walks none, and refuses the track for want of OWN */
         if (inplace && back != DMG_BACK_NONE) return 0;
-        if (inplace && names) {
+        for (uint32_t s = 0; inplace && names && s < segs; s++) {
             damage_seg g;
-            damage_motion_seg(rec + seg0 + (inplace - 1u) * sb, in->param, pl, v2, &g);
-            if (!damage_motion_ease_rises(ctx->texture_cache, &g)) return 0;
+            damage_motion_seg(rec + seg0 + s * sb, in->param, pl, v2, &g);
+            if (g.verb != DMG_VERB_WAIT && !damage_motion_ease_rises(ctx->texture_cache, &g)) return 0;
         }
     }
     if (pos != len) return 0;

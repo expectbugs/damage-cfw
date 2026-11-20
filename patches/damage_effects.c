@@ -332,6 +332,10 @@ static int damage_effects_values(customCfwContext *ctx, const damage_instance *i
         if ((g->w0 | g->w1) != 0u && !(g->w1 <= g->w0 && g->w0 <= Wa)) return 0;    /* w0 = w1 = 0, or 0 <= w1 <= w0 <= Wa */
         if ((g->h0 | g->h1) != 0u && !(g->h1 <= g->h0 && g->h0 <= Ha)) return 0;    /* the same for h0, h1 against Ha */
         if (g->src > 15u) return 0;                                                   /* the vacate level */
+        for (uint32_t j = 0; j <= g->steps; j++) {                                    /* every eased level 0..15: they feed G */
+            int32_t v = damage_motion_ease(g->lvl0, (int32_t)g->lvl1 - (int32_t)g->lvl0, damage_motion_E(ctx->texture_cache, g, j));
+            if (v < 0 || v > 15) return 0;
+        }
         return 1;
     }
     if (gw < 1u || gw > 64u || gh < 1u || gh > 64u || gw * gh > 256u) return 0;    /* the grid */
