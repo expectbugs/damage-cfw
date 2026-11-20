@@ -13,6 +13,8 @@
  * framebuffer as their base (b = d, §7.2: the owned rect holds step d) and rewrite it in an order that never reads a row
  * already written, through one 320-B row buffer; their result at step k is the function of (base, b, k) §7.4-§7.5 define,
  * so a fold needs no rule of its own (the fold-invariant harness in host/test_damage_ext.py compares schedules).
+ * The verbs' functions are not inlined into the paint: each holds a 320-B row buffer (SHRINK also its kept-index marks), and
+ * on the display task's 2 KiB stack (tools/verify.py step 7) they must sit beside the fast DRAW path's chain, not on it.
  */
 
 /* ---- the hash (§7.6): h, H2, H3 (u32, wrapping) ---------------------------------------------------------------------- */
@@ -138,7 +140,7 @@ static uint32_t damage_pieces_tp(const damage_grid *G, uint32_t steps, uint32_t 
 /* Layer new (kind 4): over the track's backdrop (already painted), pieces in index order — the shadow's home rect of piece p
  * drawn at its home rect moved by D_p at its local step, clipped to the area, through the level ramp's byte table, a source
  * pixel 0 not drawn with opt bit 4. Local step t (instance step k's); the shadow is the live one (§7.3). */
-static void damage_pieces_new(customCfwContext *ctx, uint8_t *fb, const uint8_t *shadow, const damage_track *tr, uint32_t lens,
+static __attribute__((noinline)) void damage_pieces_new(customCfwContext *ctx, uint8_t *fb, const uint8_t *shadow, const damage_track *tr, uint32_t lens,
                               const damage_seg *g, uint32_t t, int32_t lvl, uint32_t tag) {
     damage_grid G;
     damage_grid_of(tr, lens, g, tag, &G);
@@ -171,7 +173,7 @@ static void damage_pieces_new(customCfwContext *ctx, uint8_t *fb, const uint8_t 
  * it is written. A destination row: the source row copied into the row buffer, the row's area columns set to the vacate
  * level, then each piece's columns whose source lies in its base rect written through G's byte table, in index order
  * (the higher index wins). The vacate level is not passed through G. */
-static void damage_pieces_old(customCfwContext *ctx, uint8_t *fb, const damage_track *tr, uint32_t lens, const damage_mover *m,
+static __attribute__((noinline)) void damage_pieces_old(customCfwContext *ctx, uint8_t *fb, const damage_track *tr, uint32_t lens, const damage_mover *m,
                               uint32_t b, uint32_t k, uint32_t tag) {
     const damage_seg *g = &m->g;
     damage_grid G;
@@ -250,14 +252,14 @@ static int32_t damage_shrink_at(uint32_t anchor, int32_t full, int32_t sz) {
  * places keep their order, so no source row is overwritten before it is read), then the rows no kept row lands on are
  * vacated; a row through the row buffer, its columns two pixels a byte when the width is unscaled, else a pixel at a time
  * through the column map. */
-static void damage_shrink(customCfwContext *ctx, uint8_t *fb, const damage_track *tr, uint32_t lens, const damage_mover *m,
+static __attribute__((noinline)) void damage_shrink(customCfwContext *ctx, uint8_t *fb, const damage_track *tr, uint32_t lens, const damage_mover *m,
                           uint32_t b, uint32_t k) {
     const damage_seg *g = &m->g;
     const uint16_t *a = tr->area[lens];
     int32_t l = a[0], t = a[1], Wa = a[2], Ha = a[3];
     int32_t Wb = damage_shrink_size(ctx, m, b, (uint32_t)Wa, g->w0, g->w1), Wk = damage_shrink_size(ctx, m, k, (uint32_t)Wa, g->w0, g->w1);
     int32_t Hb = damage_shrink_size(ctx, m, b, (uint32_t)Ha, g->h0, g->h1), Hk = damage_shrink_size(ctx, m, k, (uint32_t)Ha, g->h0, g->h1);
-    uint8_t rk[(PANEL_H + 7u) >> 3], rb_[(PANEL_H + 7u) >> 3], ck[(PANEL_W + 7u) >> 3], cb[(PANEL_W + 7u) >> 3];
+    uint8_t *rk = ctx->eng_marks[0], *rb_ = ctx->eng_marks[1], *ck = ctx->eng_marks[2], *cb = ctx->eng_marks[3];
     damage_drop_mark((uint32_t)Ha, (uint32_t)Hk, rk); damage_drop_mark((uint32_t)Ha, (uint32_t)Hb, rb_);
     uint32_t wide = (g->w0 | g->w1) != 0u;
     if (wide) { damage_drop_mark((uint32_t)Wa, (uint32_t)Wk, ck); damage_drop_mark((uint32_t)Wa, (uint32_t)Wb, cb); }
@@ -297,7 +299,7 @@ static void damage_shrink(customCfwContext *ctx, uint8_t *fb, const damage_track
 /* ---- the paint's entry for verbs 4 and 5 (damage_motion_paint) ------------------------------------------------------ */
 /* Track t of instance `in` at step k (b = in->d, the step its owned rect holds, §7.2). The in-place verbs run only in OWN
  * programs and only in the copy hook (an OWN program writes no END); layer new reads the live shadow (0: not drawn). */
-static void damage_effects_paint(customCfwContext *ctx, damage_instance *in, uint8_t *buf, const uint8_t *shadow, uint32_t t,
+static __attribute__((noinline)) void damage_effects_paint(customCfwContext *ctx, damage_instance *in, uint8_t *buf, const uint8_t *shadow, uint32_t t,
                                  uint32_t k, uint32_t lens, const struct damage_eval_s *e) {
     const damage_track *tr = &in->track[t];
     if (e->g.verb == DMG_VERB_PIECES && e->g.kind == DMG_SRC_NEW) {

@@ -465,6 +465,9 @@ typedef struct {
                                              * copy hook's direct path */
     uint8_t  c3_spare[3];
     uint16_t own_q[DMG_ENG_SLOTS][4];       /* each: l, t, w, h on this lens */
+    uint8_t  eng_marks[4][80];              /* C3 F3 (§7.5): SHRINK's kept-index marks (rows at k and b, columns at k and b; 80 B
+                                             * holds 640 bits), the display task's scratch under the engine word — here, not on
+                                             * its 2 KiB stack (tools/verify.py step 7) */
     damage_seg_start eng_start[DMG_ENG_SLOTS + 1u][DMG_ENG_SEGS];   /* F2 (§7.12): per slot, each DRAW/REVEAL segment of a
                                              * record's kept start; row 4 the candidate of the message or fire whose walk
                                              * keeps them, copied into its slot's row when the instance opens (3.75 KiB a
