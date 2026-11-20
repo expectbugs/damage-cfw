@@ -2995,6 +2995,16 @@ def f4_checks(check, kf):
            (dict(cols=0), dict(cols=129), dict(trail=0), dict(trail=33), dict(cw=0), dict(ch=0), dict(head=16), dict(reveal=3),
             dict(flicker=0), dict(z=1))] + [plays([RN(aux0=1)], [rr()])[0], plays([RN(back=NONE)], [rr(reveal=1)])[0],
            plays([RN()], [rr(reveal=2)])[0], plays([RN(back=2, flags=OWN)], [rr(reveal=2)])[0]], [0] + [5] * 14)
+    W2 = seg2(WAIT, 2)
+    G2 = lambda: seg2(GLYPHS, 8, kind=1, src=5888 // 4, lvl0=15, lvl1=15)
+    check("rain in place keeps §7.2's in-place track rules: a second non-WAIT segment 12, not the first track 12, a second"
+          " in-place track 12; WAITs around one rain segment, and a later track over it (rain moves no pixels): taken",
+          [plays([prog2(track([G2(), seg2(FILL, 2, kind=3)], NONE, B), flags=OWN)], [rr(reveal=2)])[0],
+           plays([prog2(track([seg2(FILL, 2, kind=3)], 3, (300, 300, 8, 8)), track([G2()], NONE, B), flags=OWN)], [rr(reveal=2)])[0],
+           plays([prog2(track([G2()], NONE, B), track([G2()], NONE, (B[0], B[1] + 70, 40, 20)), flags=OWN)], [rr(reveal=1)])[0],
+           plays([prog2(track([W2, G2(), W2], NONE, B), flags=OWN)], [rr(reveal=1)])[0],
+           plays([prog2(track([G2()], NONE, B), track([seg2(FILL, 8, kind=9)], NONE, (B[0] + 4, B[1] + 4, 9, 9)), flags=OWN)], [rr(reveal=2)])[0]],
+          [12, 12, 12, 0, 0])
     check("rain in place with moving offsets (a dx, a dy): 12; still: taken",
           [plays([RN(back=NONE, flags=OWN, dxL=4, dxR=4)], [rr(reveal=2)])[0], plays([RN(back=NONE, flags=OWN, dy=3)], [rr(reveal=2)])[0],
            plays([RN(back=NONE, flags=OWN)], [rr(reveal=2)])[0]], [12, 12, 0])

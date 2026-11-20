@@ -371,9 +371,8 @@ static int damage_effects_values(customCfwContext *ctx, const damage_instance *i
 /* An in-place segment moves pixels unless it is PIECES with f1 = 0, PIECES uniform or random with no dx, dy, or SHRINK with
  * both axes unscaled (§7.2; F4: a rain track never) */
 static int damage_effects_moves(const damage_seg *g) {
-    if (g->verb == DMG_VERB_GLYPHS) return 0;                                       /* a rain track never moves pixels */
     if (g->verb == DMG_VERB_SHRINK) return (g->w0 | g->w1 | g->h0 | g->h1) != 0u;
-    if (g->w1 == 0u) return 0;
+    if (g->w1 == 0u) return 0;                  /* GLYPHS' w1 is 0 by its field rule (5): a rain track never moves pixels */
     if ((g->aux1 & 3u) != 1u && (g->dx[0] | g->dx[1] | g->dy) == 0) return 0;
     return 1;
 }
