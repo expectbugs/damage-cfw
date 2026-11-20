@@ -1073,7 +1073,7 @@ static __attribute__((noinline)) int32_t damage_motion_fast(customCfwContext *ct
     const damage_seg *g = &e->g;
     const uint8_t *rec = ctx->texture_cache + (uint32_t)g->src * 4u;
     uint32_t w = rd16(rec), h = rd16(rec + 2);
-    uint8_t rowbuf[DMG_STRIDE];
+    uint8_t *rowbuf = ctx->eng_rowbuf;                 /* scratch (cfw_context.h): the word's holder's alone */
     if (e->H == 0) {
         damage_fast_draw(buf, DMG_STRIDE, c, x, y, rec + 4, keep, w, h, 0u, lut, 0, rowbuf, transparent);
         return (int32_t)h;

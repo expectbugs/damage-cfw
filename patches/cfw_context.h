@@ -465,9 +465,14 @@ typedef struct {
                                              * copy hook's direct path */
     uint8_t  c3_spare[3];
     uint16_t own_q[DMG_ENG_SLOTS][4];       /* each: l, t, w, h on this lens */
-    uint8_t  eng_marks[4][80];              /* C3 F3 (§7.5): SHRINK's kept-index marks (rows at k and b, columns at k and b; 80 B
-                                             * holds 640 bits), the display task's scratch under the engine word — here, not on
-                                             * its 2 KiB stack (tools/verify.py step 7) */
+    /* C3's scratch (C3-decisions M): every buffer or table of more than about 64 B the engine's draws need lives here, not on
+     * the display task's 2 KiB stack (tools/verify.py step 7). Used only by the holder of the engine word — the copy hook's
+     * steps, or a PLAY's or RETARGET's END paint on the ui_task — and by one draw at a time inside it (the tracks of one
+     * present are drawn in turn), so no two users meet. */
+    uint8_t  eng_marks[4][80];              /* SHRINK's kept-index marks (rows at k and b, columns at k and b; 640 bits each);
+                                             * PIECES layer old's done-row mark (eng_marks[0]) */
+    uint8_t  eng_rowbuf[320];               /* the 320-B row buffer (a 640-px row): PIECES layer old and SHRINK (a source row before it is
+                                             * overwritten), the fast DRAW path's scaled draw (a decoded source row) */
     damage_seg_start eng_start[DMG_ENG_SLOTS + 1u][DMG_ENG_SEGS];   /* F2 (§7.12): per slot, each DRAW/REVEAL segment of a
                                              * record's kept start; row 4 the candidate of the message or fire whose walk
                                              * keeps them, copied into its slot's row when the instance opens (3.75 KiB a

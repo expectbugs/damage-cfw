@@ -179,12 +179,12 @@ static __attribute__((noinline)) void damage_pieces_old(customCfwContext *ctx, u
     damage_grid G;
     damage_grid_of(tr, lens, g, tag, &G);
     const uint8_t *bt = damage_mover_G(ctx, m, b, k);
-    uint8_t vac = (uint8_t)g->src, rowbuf[DMG_STRIDE], done[(PANEL_H + 7u) >> 3];
+    uint8_t vac = (uint8_t)g->src, *rowbuf = ctx->eng_rowbuf, *done = ctx->eng_marks[0];   /* scratch (cfw_context.h) */
     uint32_t jb = damage_mover_j(m, b), jk = damage_mover_j(m, k);
     int32_t fB = damage_pieces_f(g, damage_motion_E(ctx->texture_cache, g, jb));
     int32_t fK = damage_pieces_f(g, damage_motion_E(ctx->texture_cache, g, jk));
     int32_t ar = G.l + G.w, ab = G.t + G.h;
-    for (uint32_t i = 0; i < sizeof done; i++) done[i] = 0;
+    for (uint32_t i = 0; i < (PANEL_H + 7u) >> 3; i++) done[i] = 0;
     for (uint32_t pass = 0; pass < 2u; pass++)
         for (uint32_t jj = 0; jj < G.gh; jj++) {
             uint32_t j = pass == 0u ? jj : G.gh - 1u - jj;
@@ -266,7 +266,7 @@ static __attribute__((noinline)) void damage_shrink(customCfwContext *ctx, uint8
     int32_t ak = damage_shrink_at(g->anchor & 3u, Ha, Hk), abv = damage_shrink_at(g->anchor & 3u, Ha, Hb);
     int32_t ck0 = damage_shrink_at((g->anchor >> 2) & 3u, Wa, Wk), cb0 = damage_shrink_at((g->anchor >> 2) & 3u, Wa, Wb);
     const uint8_t *bt = damage_mover_G(ctx, m, b, k);
-    uint8_t G16[16], vac = (uint8_t)g->src, rowbuf[DMG_STRIDE];
+    uint8_t G16[16], vac = (uint8_t)g->src, *rowbuf = ctx->eng_rowbuf;   /* scratch (cfw_context.h) */
     for (uint32_t v = 0; v < 16u; v++) G16[v] = (uint8_t)(bt[v] & 0x0Fu);
     for (uint32_t pass = 0; pass < 2u; pass++) {
         int32_t nk = 0, nb = 0;                                /* ranks among the kept rows, counted from the pass's end */
