@@ -27,8 +27,8 @@ patch list turns it into the custom image. This script proves, on this machine:
      the list of changed sites, each with its run address and, when the decompile
      corpus is present, the function it sits in — the review aid for FORK.md's
      "no boot-path sites" rule — and each code site compared with the installed
-     build's (the patch set at --installed REF, default the branch `c1`, whose pin
-     is the image on the glasses since 2026-11-18): a code site the installed build does not have FAILS
+     build's (the patch set at --installed REF, default the branch `c2`, whose pin
+     is the image on the glasses since 2026-11-19): a code site the installed build does not have FAILS
      (FORK.md §3.1: a new site is reviewed by a person and the reference moved once it
      is installed); a site whose bytes changed is listed, not judged by its bytes — but every
      code site that is a BL or B.W prints the symbol its branch lands on in the built object
@@ -115,7 +115,7 @@ FLASHER = ROOT / "g2flash.py"
 DEFAULT_STOCK = ROOT / "g2_2.2.6.10.bin"
 DEFAULT_AUDIT = pathlib.Path.home() / "damagewm/reference/evenRealities-openCFW/g2/tools/thumb_branch_audit.py"
 DEFAULT_CORPUS = pathlib.Path.home() / "damagewm/reference/evenRealities-openCFW/g2/research/corpus/apollo-main/ghidra/decomp/functions.jsonl"
-DEFAULT_INSTALLED = "c1"                # the branch whose pin is the image installed on the glasses (DAMAGE.md: C1, 2026-11-18)
+DEFAULT_INSTALLED = "c2"                # the branch whose pin is the image installed on the glasses (DAMAGE.md: C2, 2026-11-19)
 LLVM_OBJDUMP = ["llvm-objdump", "/usr/lib/llvm/22/bin/llvm-objdump"]
 LLVM_OBJCOPY = ["llvm-objcopy", "/usr/lib/llvm/22/bin/llvm-objcopy"]
 
@@ -546,9 +546,12 @@ WORD_ARGS_READ = (1, "b3f044539d62a97b37a92686ecf754359ed883b67da87f1d1aac982d61
 
 # C2 F2 (C2-decisions B.8; FORK.md §3.1): the code sites the installed build lacks that a person has reviewed and
 # accepted, by run address, with the reason. Any other new site FAILS step 6, and so does a name here the build lacks.
-NAMED_NEW_SITES = {0x00443FB0: "bl damage_input_hook: the ui_task event loop's only call to the stock input dispatcher "
-                               "FUN_00442D86 (Damage FIRMWARE.md §6.1, §6.2), C2's one new site — an event loop, not a "
-                               "boot-time path (FORK.md §3.1); accepted 2026-11-17"}
+# C3 F0: empty. C2's one new site (0x00443FB0, `bl damage_input_hook`, the ui_task event loop's only call to the stock
+# input dispatcher FUN_00442D86; accepted 2026-11-17) is on the installed build since C2 was flashed (2026-11-19), so it
+# is no longer new; C3 adds no site (Damage FIRMWARE.md §7: "No new patch site"). The next build that needs one names
+# it here, in view.
+NAMED_NEW_SITES = {}
+C2_INPUT_SITE = {0x00443FB0: "bl damage_input_hook (C2's site, the self-test's example)"}
 
 # C2 F2: the input hook (Damage FIRMWARE.md §6.2: it never consumes) and the ui_task it runs on (§5.2's table)
 INPUT_HOOK = "damage_input_hook"
@@ -2330,11 +2333,15 @@ def selftest():
     t("limit 4: a vmov to two core registers writes the second", {v[0] for v in fl.values(2, "r1")}, {"unknown"})
     t("limit 4: an svc writes r0", {v[0] for v in fl.values(3, "r0")}, {"unknown"})
     # C2 F2: step 6's named new site — the one new site named passes; its entry removed, a second site, or a name with
-    # no such site FAILS
-    t("C2 F2: step 6: the one new site 0x00443FB0, named, passes", new_site_problems([0x00443FB0], NAMED_NEW_SITES), ([], []))
+    # no such site FAILS (C3 F0: on C2's site as the example, now that NAMED_NEW_SITES is empty)
+    t("C2 F2: step 6: the one new site 0x00443FB0, named, passes", new_site_problems([0x00443FB0], C2_INPUT_SITE), ([], []))
     t("C2 F2: step 6: its entry removed FAILS it", new_site_problems([0x00443FB0], {}), ([0x00443FB0], []))
-    t("C2 F2: step 6: a second new site FAILS", new_site_problems([0x00443FB0, 0x00450000], NAMED_NEW_SITES), ([0x00450000], []))
-    t("C2 F2: step 6: a name the build lacks FAILS", new_site_problems([], NAMED_NEW_SITES), ([], [0x00443FB0]))
+    t("C2 F2: step 6: a second new site FAILS", new_site_problems([0x00443FB0, 0x00450000], C2_INPUT_SITE), ([0x00450000], []))
+    t("C2 F2: step 6: a name the build lacks FAILS", new_site_problems([], C2_INPUT_SITE), ([], [0x00443FB0]))
+    # C3 F0: against the installed C2 build, C2's site is not new, and nothing is named: no new site passes, any new one FAILS
+    t("C3 F0: step 6: no new site and nothing named passes", new_site_problems([], NAMED_NEW_SITES), ([], []))
+    t("C3 F0: step 6: C2's site seen as new again (the reference left at c1) FAILS",
+      new_site_problems([0x00443FB0], NAMED_NEW_SITES), ([0x00443FB0], []))
     # C2 F2: the input hook's exits, on the hook as clang lays it out (the candidate's object, 2026-11-18) and on plants
     for name, rows, want in HOOK_PLANTS:
         got = input_hook_exits({INPUT_HOOK: rows})

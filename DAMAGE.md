@@ -354,6 +354,14 @@ commit.
   (it skipped `NAMED_NEW_SITES`). The summary gives the count of checks. `--selftest` adds 25 cases on the stock image
   and the committed set. Each case is made to FAIL by one changed byte (a preamble byte with the CRC-32Cs
   recomputed, the form the flasher accepts), by one moved, widened, doubled or removed patch, or by a wrong CRC.
+- **Build C2 installed (2026-11-19):** the image of branch `c2`, pin
+  **`b3f044539d62a97b37a92686ecf754359ed883b67da87f1d1aac982d61bf611d`**, was flashed to both lenses on 2026-11-19, on
+  Adam's go (Damage `HANDOFF.md`). Before it the glasses ran branch `c1`'s `0dab2154…` (build C1). From here
+  `tools/verify.py` compares a candidate's sites with `c2`'s by default (`DEFAULT_INSTALLED`). C2's one new site
+  (`0x00443FB0`, `bl damage_input_hook`) is on the installed build now, so `NAMED_NEW_SITES` is empty: a candidate that
+  adds any site FAILS step 6 until a person names it there (build C3 adds none, Damage `FIRMWARE.md` §7). The
+  self-test keeps C2's site as its example and adds two cases (nothing new and nothing named passes; C2's site seen as
+  new again, as with the reference left at `c1`, FAILS). No patch source changed.
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).
