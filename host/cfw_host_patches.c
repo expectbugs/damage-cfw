@@ -347,8 +347,8 @@ uint32_t host_fast_diff(uint32_t seed, uint32_t cases, uint32_t *first, uint32_t
         if (idx < total) { h = idx / w; if (h == 0u) { n--; continue; } total = w * h; }   /* the cap hit: a shorter record */
         /* re-walk to the stream's exact length for w x h (the cap may have cut a run) */
         damage_seg_start full;
-        uint32_t len;
-        if (!damage_rle_keep(diff_rec, pos, w, h, 0u, &full, &len)) { n--; continue; }
+        uint32_t len, span;
+        if (!damage_rle_keep(diff_rec, pos, w, h, 0u, &full, &len, 0u, 0u, &span)) { n--; continue; }
         damage_clip c;
         int32_t cl = (int32_t)diff_upto(640u), ct = (int32_t)diff_upto(480u);
         c.l = cl; c.t = ct; c.r = cl + 1 + (int32_t)diff_upto(640u - (uint32_t)cl); c.b = ct + 1 + (int32_t)diff_upto(480u - (uint32_t)ct);
@@ -365,13 +365,13 @@ uint32_t host_fast_diff(uint32_t seed, uint32_t cases, uint32_t *first, uint32_t
         uint32_t firstrow = r0 < r1 ? (H ? damage_scale_row((uint32_t)r0, h, H) : (uint32_t)r0) : h;
         uint32_t pick = diff_upto(3u), R = pick == 0u ? 0u : pick == 1u ? firstrow : diff_upto(firstrow + 1u);
         damage_seg_start keep;
-        damage_rle_keep(diff_rec, len, w, h, R, &keep, &len);
+        damage_rle_keep(diff_rec, len, w, h, R, &keep, &len, 0u, 0u, &span);
         for (uint32_t i = 0; i < sizeof diff_fb_a; i++) diff_fb_a[i] = (uint8_t)diff_next();
         for (uint32_t i = 0; i < sizeof diff_fb_a; i++) diff_fb_b[i] = diff_fb_a[i];
         if (H) damage_render_scaled(diff_fb_a, 320u, &c, x0, y0, diff_rec, len, w, h, H, lut, transparent);
         else damage_render_runs(diff_fb_a, 320u, &c, x0, y0, diff_rec, len, w, h, lut, transparent);
         uint8_t rowbuf[320];
-        damage_fast_draw(diff_fb_b, 320u, &c, x0, y0, diff_rec, &keep, w, h, H, lut, bt, rowbuf, transparent);
+        damage_fast_draw(diff_fb_b, 320u, &c, x0, y0, diff_rec, &keep, w, h, 0u, H, 0u, lut, bt, rowbuf, transparent);
         int same = 1;
         for (uint32_t i = 0; i < sizeof diff_fb_a && same; i++) same = diff_fb_a[i] == diff_fb_b[i];
         if (!same) { if (bad == 0u) *first = n; bad++; }

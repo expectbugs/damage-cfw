@@ -407,44 +407,52 @@ static int damage_cur_row(damage_rle_cur *k, uint32_t w, int32_t ca, int32_t cb,
 
 /* A record's stream (its bytes [0, len) at `rle`) validated whole as damage_image2_at does — every token, no count past
  * the pixels left, exactly w × h pixels — and, on the way, the position where source row R begins kept in `k` (R = h:
- * the stream's end, nothing kept to show). The walk that keeps it is the instance's one walk (or a RETARGET's). */
+ * the stream's end, nothing kept to show; `k` 0: nothing kept) and (C3 F5, §7.12's L) the bytes of the tokens that hold a
+ * pixel of source rows [s0, s1) in `*span`. The walk that keeps it is the instance's one walk (or a RETARGET's). */
 static int damage_rle_keep(const uint8_t *p, uint32_t available, uint32_t w, uint32_t h, uint32_t R, damage_seg_start *k,
-                           uint32_t *rle_len) {
-    uint32_t pos = 0, idx = 0, total = w * h, mark = R * w, marked = 0;
+                           uint32_t *rle_len, uint32_t s0, uint32_t s1, uint32_t *span) {
+    uint32_t pos = 0, idx = 0, total = w * h, mark = R * w, marked = 0, m0 = s0 * w, m1 = s1 * w, sp = 0;
     while (idx < total) {
         uint32_t used, count;
         uint8_t color;
         if (!cfw_texture_rle_token(p + pos, available - pos, &used, &count, &color) || count > total - idx) return 0;
-        if (!marked && mark < idx + count) { k->pos = pos; k->passed = (uint16_t)(mark - idx); marked = 1; }
+        if (k && !marked && mark < idx + count) { k->pos = pos; k->passed = (uint16_t)(mark - idx); marked = 1; }
+        if (idx < m1 && idx + count > m0) sp += used;
         pos += used;
         idx += count;
     }
+    *rle_len = pos;
+    *span = sp;
+    if (!k) return 1;
     if (!marked) { k->pos = pos; k->passed = 0; }
     k->row = (uint16_t)R;
     k->len = pos;
-    *rle_len = pos;
 #ifdef CFW_HOST
     if (host_keep_cut && k->len > host_keep_cut) k->len = host_keep_cut;
 #endif
     return 1;
 }
 
-/* The fast draw of a record's kept stream (w x h at `rle`) at (x0, y0) inside `c`, H rows tall (0: unscaled), its level
- * ramp `lut` (and its byte table `bt` for a scaled draw), transparency on the source level. `rowbuf` is the 320-B row
- * buffer. The keep's row is at or above every source row any step of its segment shows (the keep's construction); were it
- * below this step's first, the stream is read from its beginning — the same pixels. */
+/* The fast draw of a record's kept stream (w columns at `rle`; its rows wrow .. wrow + h - 1 the source — C3 F5's window,
+ * §7.5; wrow 0 and h the record's height without one) at (x0, y0) inside `c`, H rows tall (0: unscaled) and W columns wide
+ * (0: unscaled; output column c takes source column ⌊(2c + 1)·w / (2W)⌋, the row map's form), its level ramp `lut` (and
+ * its byte table `bt` when either axis scales), transparency on the source level. `rowbuf` is the 320-B row buffer (the
+ * context's scratch). The keep's row is at or above every source row any step of its segment shows (the keep's
+ * construction); were it below this step's first, the stream is read from its beginning — the same pixels. */
 static void damage_fast_draw(uint8_t *buf, uint32_t stride, const damage_clip *c, int32_t x0, int32_t y0, const uint8_t *rle,
-                             const damage_seg_start *keep, uint32_t w, uint32_t h, uint32_t H, const uint8_t *lut,
-                             const uint8_t *bt, uint8_t *rowbuf, int transparent) {
-    int32_t ca = c->l - x0 > 0 ? c->l - x0 : 0, cb = c->r - x0 < (int32_t)w ? c->r - x0 : (int32_t)w;
-    int32_t outH = (int32_t)(H ? H : h);
+                             const damage_seg_start *keep, uint32_t w, uint32_t h, uint32_t wrow, uint32_t H, uint32_t W,
+                             const uint8_t *lut, const uint8_t *bt, uint8_t *rowbuf, int transparent) {
+    int32_t outW = (int32_t)(W ? W : w), outH = (int32_t)(H ? H : h);
+    int32_t X0 = x0 > c->l ? x0 : c->l, X1 = x0 + outW < c->r ? x0 + outW : c->r;     /* the output columns inside */
     int32_t r0 = c->t - y0 > 0 ? c->t - y0 : 0, r1 = c->b - y0 < outH ? c->b - y0 : outH;
-    if (ca >= cb || r0 >= r1) return;
+    if (X0 >= X1 || r0 >= r1) return;
+    int32_t ca = X0 - x0, cb = X1 - x0;                       /* the source columns they take */
+    if (W) { ca = (int32_t)damage_scale_row((uint32_t)ca, w, W); cb = (int32_t)damage_scale_row((uint32_t)(cb - 1), w, W) + 1; }
     uint32_t sa = H ? damage_scale_row((uint32_t)r0, h, H) : (uint32_t)r0;
     uint32_t sb = H ? damage_scale_row((uint32_t)(r1 - 1), h, H) : (uint32_t)(r1 - 1);
     damage_rle_cur k = {rle, keep->len, keep->pos, 0, 0};
     uint32_t row = keep->row;
-    if (row > sa) {                                           /* not reached by the keep's construction: from the start */
+    if (row > wrow + sa) {                                    /* not reached by the keep's construction: from the start */
 #ifdef CFW_HOST
         host_fast_fallbacks++;
 #endif
@@ -455,18 +463,23 @@ static void damage_fast_draw(uint8_t *buf, uint32_t stride, const damage_clip *c
         if (keep->passed > k.left) return;
         k.left -= keep->passed;
     }
-    if (!damage_cur_skip(&k, (sa - row) * w)) return;
-    if (H == 0u) {                                            /* runs, as whole bytes */
+    if (!damage_cur_skip(&k, (wrow + sa - row) * w)) return;
+    if (H == 0u && W == 0u) {                                 /* runs, as whole bytes */
         for (uint32_t s = sa; s <= sb; s++)
             if (!damage_cur_row(&k, w, ca, cb, buf + (uint32_t)(y0 + (int32_t)s) * stride, x0, lut, transparent)) return;
         return;
     }
     uint32_t r = (uint32_t)r0;
     for (uint32_t s = sa; s <= sb; s++) {                     /* each source row shown decoded once */
-        if (damage_scale_row(r, h, H) != s) { if (!damage_cur_skip(&k, w)) return; continue; }
+        if ((H ? damage_scale_row(r, h, H) : r) != s) { if (!damage_cur_skip(&k, w)) return; continue; }
         if (!damage_cur_row(&k, w, ca, cb, rowbuf, 0, 0, 0)) return;
-        for (; r < (uint32_t)r1 && damage_scale_row(r, h, H) == s; r++)
-            damage_row_blit(buf + (uint32_t)(y0 + (int32_t)r) * stride, rowbuf, x0 + ca, x0 + cb, -x0, bt, transparent);
+        for (; r < (uint32_t)r1 && (H ? damage_scale_row(r, h, H) : r) == s; r++) {
+            uint8_t *d = buf + (uint32_t)(y0 + (int32_t)r) * stride;
+            if (W == 0u) { damage_row_blit(d, rowbuf, X0, X1, -x0, bt, transparent); continue; }
+            DMG_HOST_VISIT(X1 - X0);                          /* a width that scales: a pixel at a time, the column map */
+            for (int32_t X = X0; X < X1; X++)
+                damage_blit_pixel(d, rowbuf, X, (int32_t)damage_scale_row((uint32_t)(X - x0), w, W), bt, transparent);
+        }
     }
 }
 

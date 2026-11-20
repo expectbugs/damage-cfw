@@ -1817,15 +1817,15 @@ def v2_walk_checks(check, kf):
           plays(arm, [prog2(track([seg2(7, 4)], 2, A)), D(0, kind=3), D(0, kind=5),
                       prog2(track([seg2(REVEAL, 4, kind=5)], 2, A), flags=OWN),
                       prog2(track([seg2(FILL, 4, kind=5)], 0x22, A))]), [R5] * 5)
-    check("STAGE LIMITS (C3-spec §3; F4, F5 remove them): a GLYPHS segment, a DRAW's w0/w1 (two axes), its aux0/aux1 (the"
-          " window) and a scaled DRAW of `new` are refused 5; F3 built PIECES and SHRINK (a uniform layer new and an unscaled"
-          " SHRINK in an OWN program are taken)",
+    check("no stage limit is left (F5): a uniform layer new and an unscaled SHRINK in an OWN program, a DRAW with w0/w1 (two"
+          " axes), with a window (aux0 1, aux1 2 of the 4-row record) and a scaled DRAW of `new` are taken; a GLYPHS segment"
+          " naming no cell table is 5 (its walk)",
           plays(arm, [prog2(track([seg2(PIECES, 4, kind=4, aux0=0x0101)], 2, A), flags=OWN),
                       prog2(track([seg2(SHRINK, 4)], NONE, A), flags=OWN),
                       prog2(track([seg2(GLYPHS, 4)], 2, A)),
                       D(0, w0=8, w1=8), D(0, aux0=1, aux1=2),
                       prog2(track([seg2(DRAW, 4, kind=SRC_NEW, xL=10, y=10, lvl0=15, lvl1=15, h0=8, h1=4)], 2, A), flags=OWN)]),
-          [ok, ok] + [R5] * 4)
+          [ok, ok, R5, ok, ok, ok])
     check("a DRAW of `self` with a source window (aux0, aux1 not 0) is 5 whatever the stage (§7.5: kinds 2 and 4)",
           plays(arm, [prog2(track([seg2(DRAW, 4, kind=SRC_SELF, xL=10, y=10, lvl0=15, lvl1=15, aux1=2)], 2, A))]), [R5])
 
@@ -3160,6 +3160,194 @@ def f4_wide_checks(check, kf):
     check("48 random rain-in-place programs x 3 random schedules: every common step and step T alike (the fold invariant)",
           (taken, diff), (48, []))
 
+# ---- C3 F5 (Damage FIRMWARE.md §7.5): the two-axis DRAW and the source window — a model written from the text ----
+def draw2_model(base, area, pix, w, wrow, h, X0, Y0, H, W, anchor, lut, transparent):
+    """a source w wide whose rows wrow .. wrow + h - 1 are the source (the window; h its height), drawn W x H (0: unscaled)
+    at (X0, Y0) moved by the anchors (vertical bits 0-1, horizontal 2-3: 0 top/left, 1 centre (s - S) >> 1, 2 s - S),
+    output column c from source column (2c + 1)·w / (2W), row r from (2r + 1)·h / (2H), through `lut`, a source 0 not drawn
+    when transparent, clipped to the area"""
+    l, t, aw, ah = area
+    out = dict(base)
+    def off(a, s_, S): return ((s_ - S) >> 1) if a == 1 else (s_ - S) if a == 2 else 0
+    y = Y0 + (off(anchor & 3, h, H) if H else 0)
+    x = X0 + (off((anchor >> 2) & 3, w, W) if W else 0)
+    for r in range(H or h):
+        py = y + r
+        if not (t <= py < t + ah): continue
+        sr = wrow + (scale_row(r, h, H) if H else r)
+        for c in range(W or w):
+            px = x + c
+            if not (l <= px < l + aw): continue
+            v = pix[sr * w + (scale_row(c, w, W) if W else c)]
+            if transparent and v == 0: continue
+            out[(px, py)] = lut[v]
+    return out
+
+def rand_record(rnd, w, h):
+    pix, v = [], rnd.randint(0, 15)
+    while len(pix) < w * h:
+        if rnd.random() < 0.4: v = rnd.randint(0, 15)
+        pix += [v] * rnd.randint(1, 9)
+    return pix[:w * h]
+
+def f5_draw_checks(check, kf):
+    import random
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS
+    arm = lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf]
+    def val(lines, w): return [l.split()[1:] for l in lines if l.startswith(w + " ")]
+    def grid(hexs, area):
+        l, t, w, h = area
+        return {(l + c, t + r): int(hexs[r * w + c], 16) for r in range(h) for c in range(w)}
+    def flat(g, area):
+        l, t, w, h = area
+        return "".join("%x" % g[(l + c, t + r)] for r in range(h) for c in range(w))
+    rnd = random.Random(0xF5)
+    REC4 = 400                                                       # the record at off4 400 (byte 1600)
+    def run_draw(pix, w, h, A, back, sg, n, extra=(), flags=0):
+        rec = struct.pack("<HH", w, h) + rle1(pix)
+        pr = prog2(track([sg], back, A), flags=flags)
+        rd = "fpx %d %d %d %d" % A
+        lines = run(arm + list(extra) + [m19(REC4, rec), "px %d %d %d %d" % A, m19(16, pr), "tick 1000", play(0), rd] +
+                    [x for j in range(1, n) for x in (f"tick {1000 + 34 * j}", "wake", rd)])
+        return lines, [x[0] for x in val(lines, "fpx")]
+    def want_steps(pix, w, A, back, n, ease, x, y, dx, dy, lvl0, lvl1, h0, h1, w0, w1, aux0, aux1, anchor, opt, h):
+        wrow, wh = (aux0, aux1) if aux1 else (0, h)
+        base = {(A[0] + c, A[1] + r): back for r in range(A[3]) for c in range(A[2])}
+        out = []
+        for k in range(1, n + 1):
+            E = _E(ease, n, k)
+            H = h0 + _mul12(h1 - h0, E) if (h0 | h1) else 0
+            W = w0 + _mul12(w1 - w0, E) if (w0 | w1) else 0
+            lvl = lvl0 + _mul12(lvl1 - lvl0, E)
+            out.append(flat(draw2_model(base, A, pix, w, wrow, wh, x + _mul12(dx, E), y + _mul12(dy, E), H, W, anchor,
+                                        vlut((opt & 0x20) | lvl), opt & 0x10), A))
+        return out
+
+    print("-- C3 F5: the two-axis DRAW of a record against §7.5's maps, anchors and window (fixed cases)")
+    pix = rand_record(rnd, 23, 17)
+    A = (101, 83, 120, 90)
+    for what, kw in (("width 23 -> 61, centre-left anchor (0x04)", dict(w0=23, w1=61, anchor=0x04)),
+                     ("width 40 -> 7 right, height 17 -> 40 bottom (0x0A)", dict(w0=40, w1=7, h0=17, h1=40, anchor=0x0A)),
+                     ("both axes 5 -> 90 centred (0x05), transparent and inverse", dict(w0=5, w1=90, h0=5, h1=90, anchor=0x05, opt=0x30)),
+                     ("a window, rows 4..12 (aux0 4, aux1 9), unscaled, moving", dict(aux0=4, aux1=9, dx=13, dy=-7)),
+                     ("a window, rows 0..2, scaled 3 -> 50 tall and 23 -> 100 wide, past the area", dict(aux0=0, aux1=3, h0=3, h1=50, w0=23, w1=100, dx=60)),
+                     ("the last row only (aux0 16, aux1 1), 1 -> 30 tall, centred both", dict(aux0=16, aux1=1, h0=1, h1=30, w0=23, w1=11, anchor=0x05))):
+        n, ease = 6, kw.get("ease", 0)
+        args = dict(x=kw.get("x", 110), y=kw.get("y", 90), dx=kw.get("dx", 0), dy=kw.get("dy", 0), lvl0=15, lvl1=kw.get("lvl1", 9),
+                    h0=kw.get("h0", 0), h1=kw.get("h1", 0), w0=kw.get("w0", 0), w1=kw.get("w1", 0), aux0=kw.get("aux0", 0),
+                    aux1=kw.get("aux1", 0), anchor=kw.get("anchor", 0), opt=kw.get("opt", 0))
+        sg = seg2(DRAW, n, src=REC4, ease=ease, xL=args["x"], xR=args["x"], y=args["y"], dxL=args["dx"], dxR=args["dx"], dy=args["dy"],
+                  lvl0=15, lvl1=args["lvl1"], h0=args["h0"], h1=args["h1"], w0=args["w0"], w1=args["w1"], aux0=args["aux0"],
+                  aux1=args["aux1"], anchor=args["anchor"], opt=args["opt"])
+        lines, pics = run_draw(pix, 23, 17, A, 3, sg, n)
+        want = want_steps(pix, 23, A, 3, n, ease, h=17, **args)
+        check(f"DRAW v2, {what}: steps 1..{n} equal the text's function", (rcs(lines)[-1], pics == want), (0, True))
+
+    print("-- C3 F5: random two-axis DRAWs (records up to 64 x 48, windows, both scales, anchors, levels, eases)")
+    bad = []
+    for i in range(60):
+        w, h = rnd.randint(1, 64), rnd.randint(1, 48)
+        pix = rand_record(rnd, w, h)
+        A = (rnd.randint(0, 520), rnd.randint(0, 400), rnd.randint(8, 120), rnd.randint(8, 80))
+        n, ease = rnd.randint(1, 7), rnd.choice((0, 1))
+        aux1 = rnd.choice((0, rnd.randint(1, h)))
+        aux0 = rnd.randint(0, h - aux1) if aux1 else 0
+        sc = lambda: (rnd.randint(1, 160), rnd.randint(1, 160)) if rnd.random() < 0.6 else (0, 0)
+        (h0, h1), (w0, w1) = sc(), sc()
+        args = dict(x=A[0] + rnd.randint(-40, A[2]), y=A[1] + rnd.randint(-40, A[3]), dx=rnd.randint(-50, 50), dy=rnd.randint(-50, 50),
+                    lvl0=rnd.randint(0, 15), lvl1=rnd.randint(0, 15), h0=h0, h1=h1, w0=w0, w1=w1, aux0=aux0, aux1=aux1,
+                    anchor=rnd.choice((0, 1, 2)) | (rnd.choice((0, 1, 2)) << 2), opt=rnd.choice((0, 0x10, 0x20, 0x30)))
+        sg = seg2(DRAW, n, src=REC4, ease=ease, xL=args["x"], xR=args["x"], y=args["y"], dxL=args["dx"], dxR=args["dx"], dy=args["dy"],
+                  lvl0=args["lvl0"], lvl1=args["lvl1"], h0=h0, h1=h1, w0=w0, w1=w1, aux0=aux0, aux1=aux1, anchor=args["anchor"],
+                  opt=args["opt"])
+        back = rnd.randint(0, 15)
+        lines, pics = run_draw(pix, w, h, A, back, sg, n)
+        if rcs(lines)[-1] != 0 or pics != want_steps(pix, w, A, back, n, ease, h=h, **args): bad.append((i, rcs(lines)[-1]))
+    check("60 random two-axis DRAWs equal the text's function at every step", bad, [])
+
+    print("-- C3 F5: a scaled DRAW of `new` (§7.5: the source this lens's area of the shadow)")
+    stripes = "msg " + batch_hex(*[bytes([21]) + rect(150 + 3 * i, 120 + (i % 7), 2, 60) + bytes([(i * 5) % 16]) for i in range(30)])
+    A = (151, 121, 77, 49)
+    for what, kw in (("23 rows -> the area's 49 and 77 columns -> 30, centred both", dict(h0=23, h1=49, w0=77, w1=30, anchor=0x05)),
+                     ("1 -> 98 columns right, unscaled rows, transparent", dict(w0=1, w1=98, anchor=0x08, opt=0x10))):
+        n = 5
+        sg = seg2(DRAW, n, kind=SRC_NEW, xL=A[0], xR=A[0], y=A[1], lvl0=15, lvl1=15, h0=kw.get("h0", 0), h1=kw.get("h1", 0),
+                  w0=kw["w0"], w1=kw["w1"], anchor=kw["anchor"], opt=kw.get("opt", 0))
+        pr = prog2(track([sg], 6, A), flags=OWN)
+        rd = "fpx %d %d %d %d" % A
+        lines = run(arm + [stripes, "px %d %d %d %d" % A, m19(16, pr), "tick 1000", play(0), rd] +
+                    [x for j in range(1, n) for x in (f"tick {1000 + 34 * j}", "wake", rd)])
+        S = grid(val(lines, "px")[0][0], A)
+        spix = [S[(A[0] + c, A[1] + r)] for r in range(A[3]) for c in range(A[2])]
+        base = {q: 6 for q in S}
+        want = []
+        for k in range(1, n + 1):
+            E = _E(0, n, k)
+            H = kw.get("h0", 0) + _mul12(kw.get("h1", 0) - kw.get("h0", 0), E) if kw.get("h0") else 0
+            W = kw["w0"] + _mul12(kw["w1"] - kw["w0"], E)
+            want.append(flat(draw2_model(base, A, spix, A[2], 0, A[3], A[0], A[1], H, W, kw["anchor"], vlut(15), kw.get("opt", 0) & 0x10), A))
+        check(f"DRAW of `new`, {what}: steps 1..{n} equal the text's function", (rcs(lines)[-1], [x[0] for x in val(lines, "fpx")] == want),
+              (0, True))
+
+    print("-- C3 F5: a COMMIT of a version-2 program writes END on the fast path (the window and both scales)")
+    pix = rand_record(rnd, 30, 20)
+    A = (40, 40, 100, 60)
+    sg = seg2(DRAW, 4, src=REC4, xL=45, xR=45, y=44, lvl0=15, lvl1=12, h0=5, h1=33, w0=30, w1=71, aux0=6, aux1=9, anchor=0x05)
+    pr = prog2(track([sg], 2, A))
+    bnd = ["settings " + control(OP_FLAGS_SET, ALL | FLAG_BIND).hex(), M(bset(0, ANY, UP, 0, 1, 0)), M(blst(0, count=8, shift=0, mark=1))]
+    lines = run(arm + bnd + [m19(REC4, struct.pack("<HH", 30, 20) + rle1(pix)), m19(16, pr), M(commit_msg(0, 7, 0, 1)),
+                             "px %d %d %d %d" % A])
+    base = {(A[0] + c, A[1] + r): 2 for r in range(A[3]) for c in range(A[2])}
+    want = flat(draw2_model(base, A, pix, 30, 6, 9, 45, 44, 33, 71, 0x05, vlut(12), 0), A)
+    check("COMMIT of a version-2 DRAW (window rows 6..14, 9 -> 33 tall, 30 -> 71 wide, centred): END in the shadow equals the"
+          " text's step T", (rcs(lines)[-1], val(lines, "px")[0][0] == want), (0, True))
+
+    print("-- C3 F5: the window's edges and the W rules (§7.5; 5 at the walk, 12 at the values)")
+    REC = struct.pack("<HH", 8, 6) + rle1([(i * 3) % 16 for i in range(48)])
+    def plays(progs, extra=()):
+        cmds = list(arm) + [m19(REC4, REC)] + list(extra)
+        for pr in progs: cmds += [close(0xFF), m19(16, pr), play(0), "dmg"]
+        lines = run(cmds)
+        d = [dmg([l]) for l in lines if l.startswith("dmg ")]
+        r = rcs(lines)[-3 * len(progs) + 2::3]
+        return [x["refReason"] if rc else 0 for rc, x in zip(r, d)]
+    A = (10, 10, 60, 40)
+    D = lambda **kw: prog2(track([seg2(DRAW, 4, src=REC4, xL=12, y=12, lvl0=15, lvl1=15, **kw)], 2, A))
+    check("the window: aux0 + aux1 = h (2 + 4 of 6) taken, one past (3 + 4) 5, aux1 0 with aux0 1 5, the whole record (0, 0) taken;"
+          " aux0 substituted (pref 16) past the record 5",
+          plays([D(aux0=2, aux1=4), D(aux0=3, aux1=4), D(aux0=1), D(), D(aux1=4, pref0=pref(16, 1))]) +
+          [0], [0, 5, 5, 0, 0, 0])
+    check("W: 0 -> 5 and 5 -> 0 12, 1 -> 2049 12, 1 -> 2048 taken; `self` with w0/w1 12; REVEAL with w0 5; a table driving W"
+          " to 0 12", plays([D(w0=0, w1=5), D(w0=5, w1=0), D(w0=1, w1=2049), D(w0=1, w1=2048),
+                             prog2(track([seg2(DRAW, 4, kind=SRC_SELF, xL=12, y=12, lvl0=15, lvl1=15, w0=4, w1=4)], 2, A)),
+                             prog2(track([seg2(REVEAL, 4, src=REC4, xL=12, y=12, w0=4)], 2, A)),
+                             D(w0=2, w1=20, ease=2, table=300)], [m19(300, table(1000, -2000, 3000, 4096))]),
+          [12, 12, 12, 0, 12, 5, 12])
+    def set_fire(prg):
+        lines = run(arm + [m19(REC4, REC), "settings " + control(OP_FLAGS_SET, ALL | FLAG_BIND).hex(), m19(16, prg),
+                           M(bset(0, ANY, UP, 0, 1, 0, prog4=16)), M(blst(0, count=8, shift=0, mark=1)), f"input {ANY} {UP} 0", "inst 0"])
+        return rcs(lines)[-2], [int(l.split()[2]) for l in lines if l.startswith("inst ")][0]
+    check("a SET walks no record: a window past the record (5 + 4 of 6) is taken at the SET and refused at the fire's walk (no"
+          " instance opened); the same SET of a good window (2 + 4) fires and opens", [set_fire(D(aux0=5, aux1=4)), set_fire(D(aux0=2, aux1=4))],
+          [(0, 0), (0, 1)])
+
+    print("-- C3 F5: RETARGET restarts W from the width the track last drew (§7.2, §7.5)")
+    pix = rand_record(rnd, 20, 10)
+    A = (60, 60, 200, 40)
+    sg = seg2(DRAW, 6, src=REC4, xL=70, xR=70, y=62, lvl0=15, lvl1=15, w0=20, w1=140, pref1=pref(15, 0))
+    pr = prog2(track([sg], 2, A))
+    rd = "fpx %d %d %d %d" % A
+    lines = run(arm + [m19(REC4, struct.pack("<HH", 20, 10) + rle1(pix)), m19(16, pr), "tick 1000", play(0, P=(140, 0, 0, 0)), rd,
+                       "tick 1034", "wake", rd, "tick 1068", "wake", rd, retarget(0, P=(50, 0, 0, 0)), "tick 1068", rd] +
+                [x for j in range(1, 6) for x in (f"tick {1068 + 34 * j}", "wake", rd)])
+    pics = [x[0] for x in val(lines, "fpx")]
+    base = {(A[0] + c, A[1] + r): 2 for r in range(A[3]) for c in range(A[2])}
+    W3 = 20 + _mul12(120, _E(0, 6, 3))                                  # the width drawn at step 3
+    want = [flat(draw2_model(base, A, pix, 20, 0, 10, 70, 62, 0, W3 + _mul12(50 - W3, _E(0, 6, k)), 0, vlut(15), 0), A) for k in range(1, 7)]
+    check("a DRAW 20 -> 140 wide retargeted after step 3 (W %d) to w1 50: the restarted steps ease from %d to 50" % (W3, W3),
+          (rcs(lines)[-1], pics[3:] == want), (0, True))
+
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
 # owning instance open that path must stay byte-for-byte C2's"). Two things are pinned per present: with nothing open
@@ -3785,6 +3973,7 @@ def main():
     f3_wide_checks(check, kf)
     f4_checks(check, kf)
     f4_wide_checks(check, kf)
+    f5_draw_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

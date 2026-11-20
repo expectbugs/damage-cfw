@@ -104,6 +104,24 @@ typedef struct {
     uint16_t wspare;
 } damage_track_state;
 
+/* A program segment decoded with its parameters substituted (FIRMWARE.md §5.4), and a track's state at a step — the
+ * engine's (damage_motion.c); here so the context's scratch can hold the paint's (C3 F5, eng_eval). */
+typedef struct {
+    uint8_t  verb, steps, ease, kind, lvl0, lvl1, opt, z0, anchor, z1, bad;
+    uint16_t src, table, h0, h1;
+    uint16_t w0, w1, aux0, aux1;   /* C3: a version-2 segment's (0 for version 1) */
+    int32_t  x[2], y, dx[2], dy;   /* per lens: [0] LEFT (xL, dxL), [1] RIGHT (xR, dxR) */
+} damage_seg;
+
+typedef struct damage_eval_s {
+    damage_seg g;           /* the segment whose state is painted */
+    int32_t x[2], y, lvl, ext, F, sw, sh;
+    int32_t H;              /* C2: a scaled DRAW's rows, 1..2048; 0 unscaled (h0 = h1 = 0) */
+    int32_t W;              /* C3 F5 (§7.5): a version-2 DRAW's columns, 1..2048; 0 unscaled (w0 = w1 = 0) */
+    uint32_t seg;           /* C3 F2: the segment's index in its track (its kept start's) */
+    uint32_t j;             /* C3 F3: its local step */
+} damage_eval;
+
 /* C3 (FIRMWARE.md §7.12, F2): one DRAW or REVEAL segment of a record, kept by the walk that opened the instance (or a
  * RETARGET's): the stream position of the first source row any of its steps can show inside its area — a byte offset into
  * the RLE stream and the pixels of that token already passed — the source row it begins, and the stream's length (a
@@ -473,6 +491,7 @@ typedef struct {
                                              * PIECES layer old's done-row mark (eng_marks[0]) */
     uint8_t  eng_glyph_seen[9][32];         /* GLYPHS' walk (F4): per font met (a used byte, its off4), the 224 codes walked in
                                              * this walk — each (font, code) pair once a walk (damage_glyphs_slot) */
+    damage_eval eng_eval;                   /* the paint's track state (100 B), one track at a time (C3 F5) */
     uint8_t  eng_rowbuf[320];               /* the 320-B row buffer (a 640-px row): PIECES layer old and SHRINK (a source row before it is
                                              * overwritten), the fast DRAW path's scaled draw (a decoded source row) */
     damage_seg_start eng_start[DMG_ENG_SLOTS + 1u][DMG_ENG_SEGS];   /* F2 (§7.12): per slot, each DRAW/REVEAL segment of a
