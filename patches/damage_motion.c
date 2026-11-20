@@ -530,8 +530,11 @@ static int damage_motion_anchor_ok(const damage_seg *g, uint32_t v2) {
 static int damage_motion_seg2_ok(const damage_seg *g, uint32_t pflags) {
     uint32_t own = pflags & DMG_PROG_OWN, src = g->verb == DMG_VERB_DRAW || g->verb == DMG_VERB_REVEAL || g->verb == DMG_VERB_PIECES;
     uint32_t inplace = (g->verb == DMG_VERB_PIECES && g->kind == DMG_SRC_RECORD) || g->verb == DMG_VERB_SHRINK;
-    /* F1 STAGE LIMIT (C3-spec §3): GLYPHS is built by F4, its field rules with it */
-    if (g->verb == DMG_VERB_GLYPHS) return 0;
+    /* C3 F4 (§7.2's table, §7.6): GLYPHS — kind 0 CELLS or 1 RAIN, h1, w0, w1 and aux1 0, RAIN's aux0 0, opt bit 7 only */
+    if (g->verb == DMG_VERB_GLYPHS && g->kind > 1u) return 0;
+    if (g->verb == DMG_VERB_GLYPHS && (g->h1 | g->w0 | g->w1 | g->aux1) != 0u) return 0;
+    if (g->verb == DMG_VERB_GLYPHS && g->kind == 1u && g->aux0 != 0u) return 0;
+    if (g->verb == DMG_VERB_GLYPHS && (g->opt & ~0x80u) != 0u) return 0;
     if (g->verb <= DMG_VERB_REVEAL && g->verb != DMG_VERB_DRAW && (g->w0 | g->w1 | g->aux0 | g->aux1) != 0u) return 0;
     /* C3 F3 (§7.2's table, §7.4, §7.5): PIECES — kind 0 old or 4 new, h1 0, opt bits 4, 6, 7 only (layer old: not 4 or 6),
      * model 0..2, aux1 bits 2-7 zero; SHRINK — kind 0, opt 0, x, y, dx, dy, aux0, aux1 all 0. An in-place segment only in an
@@ -566,6 +569,9 @@ struct damage_eval_s;
 static int damage_motion_ease_rises(const uint8_t *cache, const damage_seg *g);
 static int damage_effects_values(customCfwContext *ctx, const damage_instance *in, uint32_t t, const damage_seg *g);
 static int damage_effects_track_ok(customCfwContext *ctx, const damage_instance *in, uint32_t t);
+static int damage_glyphs_walk(customCfwContext *ctx, const damage_seg *g, uint32_t pflags, uint32_t *lo, uint32_t *hi);
+static int damage_glyphs_rain_reveal(customCfwContext *ctx, const damage_seg *g);
+static int damage_glyphs_values(customCfwContext *ctx, const damage_seg *g);
 static void damage_effects_paint(customCfwContext *ctx, damage_instance *in, uint8_t *buf, const uint8_t *shadow, uint32_t t,
                                  uint32_t k, uint32_t lens, const struct damage_eval_s *e);
 
@@ -601,6 +607,7 @@ static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uin
     if ((pflags & DMG_PROG_OWN) && !(use & DMG_WALK_OWN_OK)) return 0;     /* an OWN program only by PLAY or PLAY-AFTER */
     in->version = (uint8_t)(v2 ? 2u : 1u);
     in->pflags = (uint8_t)pflags;
+    if (names) for (uint32_t i = 0; i < 8u; i++) ctx->eng_glyph_seen[i][0] = 0;   /* C3 F4: GLYPHS' (font, code) marks, per walk */
     in->tracks = (uint8_t)tracks;
     for (uint32_t t = 0; t < tracks; t++) {
         damage_track *tr = &in->track[t];
@@ -648,6 +655,12 @@ static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uin
                 if (to < lo) lo = to;
                 if (to + 2u + 2u * n > hi) hi = to + 2u + 2u * n;
             }
+            /* C3 F4 (§7.6): a GLYPHS segment's records — the cell table and list or the rain record, the alphabet, the fonts
+             * and every glyph its codes name, each (font, code) once this walk; rain with reveal 1 or 2 is in place, OWN
+             * only (5 in the walk), reveal 1 reads the shadow */
+            if (g.verb == DMG_VERB_GLYPHS && !damage_glyphs_walk(ctx, &g, pflags, &lo, &hi)) return 0;
+            if (g.verb == DMG_VERB_GLYPHS && g.kind == 1u && damage_glyphs_rain_reveal(ctx, &g) > 0) inplace = s + 1u;
+            if (g.verb == DMG_VERB_GLYPHS && g.kind == 1u && damage_glyphs_rain_reveal(ctx, &g) == 1) reads = 1;
             /* the record after the table (C3 F2: a fast instance's keep evaluates the segment's states, which read it) */
             if ((g.verb == DMG_VERB_DRAW || g.verb == DMG_VERB_REVEAL) && g.kind == DMG_SRC_RECORD && in->fast && (use & DMG_WALK_KEEP) &&
                 !damage_fast_keep(ctx, in, t, s, (uint32_t)g.src * 4u, &lo, &hi)) return 0;
@@ -805,6 +818,7 @@ static int damage_motion_values(customCfwContext *ctx, damage_instance *in) {
             total += g.steps;
             if (g.verb == DMG_VERB_FILL && g.kind > 15u) return 0;
             if ((g.verb == DMG_VERB_PIECES || g.verb == DMG_VERB_SHRINK) && !damage_effects_values(ctx, in, t, &g)) return 0;   /* C3 F3 */
+            if (g.verb == DMG_VERB_GLYPHS && !damage_glyphs_values(ctx, &g)) return 0;                          /* C3 F4 */
             if (g.verb == DMG_VERB_DRAW)
                 for (uint32_t j = 0; j <= g.steps; j++) {
                     int32_t v = damage_motion_ease(g.lvl0, (int32_t)g.lvl1 - (int32_t)g.lvl0, damage_motion_E(ctx->texture_cache, &g, j));
@@ -894,7 +908,7 @@ static void damage_motion_value(customCfwContext *ctx, const damage_instance *in
         }
     } else {
         e->x[0] = g->x[0]; e->x[1] = g->x[1]; e->y = g->y;
-        if (g->verb == DMG_VERB_PIECES) e->lvl = damage_motion_ease(g->lvl0, (int32_t)g->lvl1 - (int32_t)g->lvl0, E);   /* C3: as DRAW's */
+        if (g->verb == DMG_VERB_PIECES || g->verb == DMG_VERB_GLYPHS) e->lvl = damage_motion_ease(g->lvl0, (int32_t)g->lvl1 - (int32_t)g->lvl0, E);   /* C3: as DRAW's */
         if (g->verb == DMG_VERB_REVEAL) {
             damage_motion_source_size(ctx, tr, g, &e->sw, &e->sh, in->fast);
             e->F = (g->opt & 3u) < 2u ? e->sh : e->sw;
@@ -1134,7 +1148,7 @@ static void damage_motion_paint(customCfwContext *ctx, damage_instance *in, uint
         if (!damage_motion_eval(ctx, in, t, k, &e)) continue;
         const damage_seg *g = &e.g;
         int32_t x = e.x[lens], y = e.y, rows = 0;
-        if (g->verb == DMG_VERB_PIECES || g->verb == DMG_VERB_SHRINK) {    /* C3 F3 (§7.4, §7.5): damage_effects.c */
+        if (g->verb >= DMG_VERB_PIECES) {                                  /* C3 F3, F4 (§7.4-§7.6): damage_effects.c */
             damage_effects_paint(ctx, in, buf, shadow, t, k, lens, &e);
             continue;
         }

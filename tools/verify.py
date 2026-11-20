@@ -55,7 +55,7 @@ patch list turns it into the custom image. This script proves, on this machine:
      against its stack; (C1-R5 A-N7) a call through a register in Damage's own code under
      the thread whose constant is not found FAILS, and the copy hook and the refresh hook,
      with the stock code they call walked the same way, are each checked against
-     0x800 - 56 - 210; (C1-R6 A6-2) the object is disassembled with its relocations, so a call to
+     0x800 - 56 - 212; (C1-R6 A6-2) the object is disassembled with its relocations, so a call to
      a global function is in every call graph, a call whose target is not read FAILS, a call
      register's constant is read along every path (resolved only when every path gives the one
      constant), and RECORD_CALLS binds only to the call loaded through the record's entry
@@ -123,7 +123,15 @@ LLVM_OBJCOPY = ["llvm-objcopy", "/usr/lib/llvm/22/bin/llvm-objcopy"]
 TASK_STACK = 0x800        # V: the display task FUN_00473C44's stack, attr 0x0075381C, created at 0x00473962
 TASK_FRAME = 56           # V: its frame at the copy call (push {r4,lr}; sub sp,#0x30)
 STOCK_COPY_CHAIN = 1512   # I: the stock copy FUN_0046CA14's deepest static chain (an 832-B log formatter, FUN_0044D25C)
-EXC_FRAMES = 210          # I: exception and context frames
+EXC_FRAMES = 212          # V (C3-decisions M, read at instruction level on the installed image): what an exception
+                          # and a context switch leave on a task's own stack at its deepest point. Tasks run on the
+                          # PSP (CONTROL = 2 at the first task's start, 0x005FA066); an exception taken in a task
+                          # stacks its hardware frame there — 104 B with FP state live, ASPEN set (FPCCR |= 0xC0000000
+                          # at 0x004420B4; am_hal's writer 0x0044B07E keeps bit 31), FPCCR.TS never set, the image
+                          # secure only (EXC_RETURN 0xFFFFFFFD, 0x004421D4) — plus at most 4 B of alignment; the
+                          # handler and every nested exception then run on the MSP. A switch away (PendSV,
+                          # 0x005FA0C8) adds s16-s31 (64 B, when FP state is live, 0x005FA0D2) and PSPLIM, EXC_RETURN,
+                          # r4-r11 (40 B, 0x005FA0DC): 104 + 4 + 64 + 40. (Without FP state: 32 + 4 + 40 = 76 B.)
 STOCK_COPY = 0x0046CA15   # the stock copy's entry (Thumb bit set), the hook's tail call
 HOOK = "display_copy_hook"
 REFRESH_HOOK = "damage_refresh_hook"
@@ -1231,7 +1239,7 @@ def stack_check(b, r):
                f"(§5.2's figure, used above: {STOCK_COPY_CHAIN})")
         # C1-R5 A-N7: the Damage code the display task calls at its copy and refresh sites (both in the task's
         # FUN_00473C44, frame TASK_FRAME), with the stock code it calls at a constant address walked the same way,
-        # is checked against the task's stack, as the thread is: 0x800 - 56 - 210
+        # is checked against the task's stack, as the thread is: 0x800 - 56 - 212
         bound = TASK_STACK - TASK_FRAME - EXC_FRAMES
         for root in (HOOK, REFRESH_HOOK):
             if root not in fr:
@@ -1240,7 +1248,7 @@ def stack_check(b, r):
             r.note(f"{root} with the stock code it calls at a constant address walked: {dw[0]} B = "
                    + " -> ".join(dw[1]) + f"; {len(dw[2])} stock sites listed, not followed")
             r.check(f"{root}'s walked depth {dw[0]} B <= {bound} B = 0x{TASK_STACK:x} - {TASK_FRAME} task frame - "
-                    f"{EXC_FRAMES} exception frames (an estimate, graded I as §5.2's), every call through a register in "
+                    f"{EXC_FRAMES} exception frames (V, read on the installed image: C3-decisions M), every call through a register in "
                     f"its Damage code walked ({len(dw[3])} not)", dw[0] <= bound and not dw[3],
                     (f"{dw[0] - bound} B over; " if dw[0] > bound else "") + "; ".join(dw[3]))
         # C2 F2: the input hook on the ui_task (§6.2): its Damage chain and the stock code it calls at a constant address
@@ -1254,7 +1262,7 @@ def stack_check(b, r):
             r.note(f"{INPUT_HOOK} with the stock code it calls at a constant address walked: {iw[0]} B = " + " -> ".join(iw[1])
                    + f"; {len(iw[2])} stock sites listed, not followed")
             r.check(f"{INPUT_HOOK}'s walked depth on the ui_task: {UI_TASK_FRAME} B its frame at the site + {iw[0]} B + "
-                    f"{EXC_FRAMES} exception frames = {total} B <= 0x{UI_TASK_STACK:x} (an estimate, graded I as §5.2's), every "
+                    f"{EXC_FRAMES} exception frames = {total} B <= 0x{UI_TASK_STACK:x} (the frames V: C3-decisions M), every "
                     f"call through a register in its Damage code walked ({len(iw[3])} not)", total <= UI_TASK_STACK and not iw[3],
                     (f"{total - UI_TASK_STACK} B over; " if total > UI_TASK_STACK else "") + "; ".join(iw[3]))
         r.note(f"the stock walk decoded {len(code.insn):,} instructions in {code.decodes} windows")

@@ -124,7 +124,8 @@
  *                    `visits` (the output pixels the engine's renderers visited since the last ask; then reset)
  *   C3 F2: `fastforce 0|1|2` (every opening walk on its own choice, the fast path, C2's), `keepcut N`, `walked`,
  *                    `fastdiff SEED N` (the renderers' differential test), and `own N` gains the path bit;
- *                    `destroy` (the C3 destroy site, then common_image_destroy's stand-in), `create`, `ctxcrc`
+ *                    `destroy` (the C3 destroy site, then common_image_destroy's stand-in), `create`, `ctxcrc`;
+ *   C3 F4: `glyphcut N` (every glyph's stream cut to N bytes), `glyphwalks` (glyph records walked; then reset)
  * Every message the patch code sends answers "send TYPE SID HEX" — from the RIGHT lens
  * only: the stock senders refuse on the left lens (FUN_00475b14 -> FUN_0046f258 -> 8), and
  * so does h_send, so a test sees what the phone would.
@@ -189,6 +190,7 @@ extern volatile uint32_t host_walked, host_fast_force, host_keep_cut, host_fast_
 uint32_t host_keep(uint32_t n, uint32_t t, uint32_t s, uint32_t *out);
 void damage_container_destroy(void *handle);        /* zlib_glue.c's neighbour: the C3 destroy site (damage_motion.c) */
 uint32_t host_ctx_crc(void);
+extern volatile uint32_t host_glyph_cut, host_glyph_walks;   /* damage_effects.c, host only (C3 F4) */
 uint32_t host_fast_diff(uint32_t seed, uint32_t cases, uint32_t *first, uint32_t *scaled, uint32_t *rows);
 int damage_input_hook(const uint8_t *record, uint32_t len);   /* damage_input.c: the patched site's target */
 
@@ -893,6 +895,11 @@ int main(void) {
             host_snap_door = h_snap_door;
         } else if (!strncmp(line, "fastforce ", 10)) {
             host_fast_force = (uint32_t)strtoul(line + 10, 0, 10);   /* C3 F2: 1 the fast path at every opening walk, 2 C2's */
+        } else if (!strncmp(line, "glyphcut ", 9)) {
+            host_glyph_cut = (uint32_t)strtoul(line + 9, 0, 10);     /* C3 F4: every glyph's stream cut to N bytes (0: none) */
+        } else if (!strncmp(line, "glyphwalks", 10)) {
+            printf("glyphwalks %u\n", host_glyph_walks);    /* C3 F4: glyph records walked since the last ask; then reset */
+            host_glyph_walks = 0;
         } else if (!strncmp(line, "keepcut ", 8)) {
             host_keep_cut = (uint32_t)strtoul(line + 8, 0, 10);      /* C3 F2: every kept length cut to N bytes (0: none) */
         } else if (!strncmp(line, "fastfall", 8)) {

@@ -471,6 +471,8 @@ typedef struct {
      * present are drawn in turn), so no two users meet. */
     uint8_t  eng_marks[4][80];              /* SHRINK's kept-index marks (rows at k and b, columns at k and b; 640 bits each);
                                              * PIECES layer old's done-row mark (eng_marks[0]) */
+    uint8_t  eng_glyph_seen[9][32];         /* GLYPHS' walk (F4): per font met (a used byte, its off4), the 224 codes walked in
+                                             * this walk — each (font, code) pair once a walk (damage_glyphs_slot) */
     uint8_t  eng_rowbuf[320];               /* the 320-B row buffer (a 640-px row): PIECES layer old and SHRINK (a source row before it is
                                              * overwritten), the fast DRAW path's scaled draw (a decoded source row) */
     damage_seg_start eng_start[DMG_ENG_SLOTS + 1u][DMG_ENG_SEGS];   /* F2 (§7.12): per slot, each DRAW/REVEAL segment of a

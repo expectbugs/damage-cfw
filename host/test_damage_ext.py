@@ -2762,6 +2762,367 @@ def f3_wide_checks(check, kf):
     print(f"  note  {runs} schedule runs of 70 random programs, {taken} taken")
     check("every taken run equals the text's function at every present, whatever steps its schedule folds", same, taken)
 
+# ---- C3 F4 (Damage FIRMWARE.md §7.6, §7.2): GLYPHS — a model of the schedule and of the rain written from the text, the
+# fold invariant for rain in place, the walk's refusals ----
+def _glyph(w, h, pix): return bytes([w, h]) + rle1(pix)
+def _font(entries):
+    """224 off4 entries, code c at c - 32; `entries` maps code -> off4 (others 0)"""
+    return b"".join(struct.pack("<H", entries.get(c, 0)) for c in range(32, 256))
+def _alpha(codes):
+    b = bytes([len(codes)] + list(codes))
+    return b + bytes((-len(b)) % 4)
+def _cells(cells, alpha4, noise, z=(0, 0, 0)):
+    return struct.pack("<HHB", len(cells), alpha4, noise) + bytes(z) + b"".join(
+        struct.pack("<hhBBHBBBB", bx, by, bw, bh, f4, old, new, fill, opt) for bx, by, bw, bh, f4, old, new, fill, opt in cells)
+def _rain(cols, trail, cw, ch, f4, a4, head, tail, reveal, fill, spread, flicker, z=0):
+    return struct.pack("<BBBBHHBBBBBBH", cols, trail, cw, ch, f4, a4, head, tail, reveal, fill, spread, flicker, z)
+
+GLYPHS_DEF = {65: (5, 7), 66: (4, 6), 67: (6, 5), 68: (3, 8), 69: (7, 7), 70: (5, 5)}
+def glyph_pixels(code):
+    w, h = GLYPHS_DEF[code]
+    return [((x * 3 + y * 5 + code) % 16) if (x + y + code) % 4 else 0 for y in range(h) for x in range(w)]
+
+def glyphs_setup():
+    """the cache: glyph records at byte 8192.., the font at 4096 (code 32's entry outside the cache: never read), alphabet A
+    (65..70) at 5120, alphabet B (65, 32, 67, 70) at 5184; returns (writes, font off4, alphabet A off4, alphabet B off4)"""
+    writes, ent, at = [], {32: 0xFFFF}, 8192
+    for code in GLYPHS_DEF:
+        w, h = GLYPHS_DEF[code]
+        rec = _glyph(w, h, glyph_pixels(code))
+        writes.append(m19(at // 4, rec)); ent[code] = at // 4
+        at += (len(rec) + 3) & ~3
+    writes += [m19(4096 // 4, _font(ent)), m19(5120 // 4, _alpha([65, 66, 67, 68, 69, 70])), m19(5184 // 4, _alpha([65, 32, 67, 70]))]
+    return writes, 4096 // 4, 5120 // 4, 5184 // 4
+
+def cells_model(base, area, cells, alpha, noise, n, seed, t, lvl, X=0, Y=0):
+    """§7.6's CELLS at local step t over `base` (dict); X, Y the eased offsets"""
+    l, tt, w, h = area
+    out = dict(base)
+    for c, (bx, by, bw, bh, f4, old, new, fill, opt) in enumerate(cells):
+        bx, by = bx + X, by + Y
+        sc = 1 + H2(seed, c) % (n - noise)
+        code = old if t < sc else alpha[H3(seed, c, t) % len(alpha)] if t < sc + noise else new
+        if fill != 0xFF and not (t >= sc + noise and new != 0):
+            for y in range(max(by, tt), min(by + bh, tt + h)):
+                for x in range(max(bx, l), min(bx + bw, l + w)): out[(x, y)] = fill
+        if code in (0, 32): continue
+        top = opt & 15; lut = [((15 - i if opt & 0x20 else i) * ((top * lvl) // 15)) // 15 for i in range(16)]
+        gw, gh = GLYPHS_DEF[code]
+        for i, v in enumerate(glyph_pixels(code)):
+            x, y = bx + i % gw, by + i // gw
+            if v and l <= x < l + w and tt <= y < tt + h: out[(x, y)] = lut[v]
+    return out
+
+def rain_model(base, shadow, area, rec, alpha, seed, t, e, lvl, X=0, Y=0):
+    cols, trail, cw, ch, headL, tailL, reveal, fill, spread, flicker = rec
+    l, tt, w, h = area
+    R = -(-h // ch)
+    out = dict(base)
+    def box(x0, y0, x1, y1):
+        return [(x, y) for y in range(max(y0, tt), min(y1, tt + h)) for x in range(max(x0, l), min(x1, l + w))]
+    for c in range(cols):
+        xc = l + X + c * cw; oc = H2(seed, c) % (spread + 1)
+        head = -oc + (_s32((R + oc + trail) * e) >> 12)
+        for r in range(R):
+            yr = tt + Y + r * ch
+            cell = box(xc, yr, xc + cw, yr + ch)
+            if r > head: continue
+            if r <= head - trail:
+                for q in cell: out[q] = shadow[q] if reveal == 1 else fill if reveal == 2 else out[q]
+                continue
+            u = head - r
+            Lu = headL if trail == 1 else (headL * (trail - 1 - u) + tailL * u) // (trail - 1)
+            for q in cell: out[q] = fill
+            code = alpha[H3(seed, c, r * 256 + t // flicker) % len(alpha)]
+            if code == 32: continue
+            lut = [(i * ((Lu * lvl) // 15)) // 15 for i in range(16)]
+            gw, gh = GLYPHS_DEF[code]
+            cs = set(cell)
+            for i, v in enumerate(glyph_pixels(code)):
+                q = (xc + i % gw, yr + i // gw)
+                if v and q in cs: out[q] = lut[v]
+    return out
+
+def f4_checks(check, kf):
+    import random
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS
+    LV = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15]
+    paint = "msg " + batch_hex(bytes([21]) + rect(0, 0, 640, 480) + bytes([2]),
+                               *[bytes([21]) + rect(30 + 5 * i + (i % 3), 20 + (i * 7) % 40, 1 + i % 4, 200) + bytes([LV[i % 14]]) for i in range(60)])
+    writes, F4, AA, AB = glyphs_setup()
+    arm = lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf, paint] + writes
+    def val(lines, w): return [l.split()[1:] for l in lines if l.startswith(w + " ")]
+    def grid(hexs, area):
+        l, t, w, h = area
+        return {(l + c, t + r): int(hexs[r * w + c], 16) for r in range(h) for c in range(w)}
+    def flat(g, area):
+        l, t, w, h = area
+        return "".join("%x" % g[(l + c, t + r)] for r in range(h) for c in range(w))
+    A = (40, 40, 96, 48)
+    rnd = random.Random(4)
+    cells = []
+    for c in range(14):
+        cells.append((A[0] + (c % 7) * 13 - 3, A[1] + (c // 7) * 20 + 2, 9, 10, F4, rnd.choice((0, 32, 65, 66, 67)),
+                      rnd.choice((0, 32, 68, 69, 70)), rnd.choice((0xFF, 1, 7, 12)), rnd.choice((15, 9, 0x2F, 0x28))))
+    print("-- C3 F4: CELLS against §7.6's schedule (codes 0 and 32 by phase only, the fill by phase, the LUT, transparency)")
+    n, noise, seed = 7, 2, 0x3333
+    CT = struct.pack("<HHH", 1, 0, 6000 // 4) + bytes(2)                         # a cell table of one list, at byte 5888
+    LST = _cells(cells, AA, noise)
+    pr = prog2(track([seg2(GLYPHS, n, kind=0, src=5888 // 4, h0=seed, lvl0=15, lvl1=10, aux0=0)], 3, A))
+    rd = "fpx %d %d %d %d" % A
+    lines = run(arm + [m19(5888 // 4, CT), m19(6000 // 4, LST), "glyphwalks", m19(16, pr), "tick 1000", play(0), "glyphwalks", rd] +
+                [x for j in range(1, n) for x in (f"tick {1000 + 34 * j}", "wake", rd)])
+    base = {(A[0] + c, A[1] + r): 3 for r in range(A[3]) for c in range(A[2])}
+    want = [flat(cells_model(base, A, cells, [65, 66, 67, 68, 69, 70], noise, n, seed, k, 15 + _mul12(10 - 15, _E(0, n, k))), A)
+            for k in range(1, n + 1)]
+    check("CELLS: 14 cells over a level backdrop, steps 1..7 equal the text's schedule (noise 2, the level 15 -> 10)",
+          (rcs(lines)[-1], [x[0] for x in val(lines, "fpx")] == want), (0, True))
+    print("  note  CELLS: distinct pictures over the 7 steps %d; pixels not the backdrop at each step %s" % (
+          len(set(want)), [sum(ch != "3" for ch in w) for w in want]))
+    check("each (font, code) pair walked once a message: 6 codes of one font (the alphabet's six; cells' 0 and 32 name none)",
+          [int(x[0]) for x in val(lines, "glyphwalks")][1], 6)
+
+    print("-- C3 F4: RAIN against §7.6's heads, lit cells, trail levels, flicker; reveal 0, and in place 1 and 2")
+    B = (60, 50, 80, 60)
+    for reveal, (cw, ch) in ((0, (10, 12)), (1, (10, 12)), (2, (10, 12)), (0, (4, 5)), (1, (4, 5)), (2, (3, 4))):
+        n, seed = 8, 0x5150
+        rec = (8, 3, cw, ch, 15, 4, reveal, 1, 3, 2)
+        RR = _rain(8, 3, cw, ch, F4, AB, 15, 4, reveal, 1, 3, 2)
+        back, flags = (2, 0) if reveal == 0 else (NONE, OWN)
+        pr = prog2(track([seg2(GLYPHS, n, kind=1, src=5888 // 4, h0=seed, lvl0=15, lvl1=15)], back, B), flags=flags)
+        rd = "fpx %d %d %d %d" % B
+        # after step 1 a phone frame paints stripes over the area: held in an owner's rect (the panel keeps step 1), in the
+        # shadow — reveal 1 then copies the new shadow's cells above the trail (§7.3's `new` read from the live shadow)
+        frame = "msg " + batch_hex(*[bytes([21]) + rect(B[0] + 3 + 9 * i, B[1], 4, B[3]) + bytes([13 - i]) for i in range(8)])
+        lines = run(arm + [m19(5888 // 4, RR), rd, "px %d %d %d %d" % B, m19(16, pr), "tick 1000", play(0), rd, frame,
+                           "px %d %d %d %d" % B] + [x for j in range(1, n) for x in (f"tick {1000 + 34 * j}", "wake", rd)])
+        pics = [x[0] for x in val(lines, "fpx")]
+        shadows = [grid(x[0], B) for x in val(lines, "px")]
+        base = grid(pics[0], B) if reveal else {(B[0] + c, B[1] + r): 2 for r in range(B[3]) for c in range(B[2])}
+        want = []
+        for k in range(1, n + 1):
+            out = rain_model(base, shadows[0 if k == 1 else 1], B, rec, [65, 32, 67, 70], seed, k, _E(0, n, k), 15)
+            want.append(flat(out, B))
+            if reveal: base = out
+            else: base = {(B[0] + c, B[1] + r): 2 for r in range(B[3]) for c in range(B[2])}
+        check(f"RAIN reveal {reveal}: steps 1..{n} equal the text's function (8 columns, trail 3, {cw} x {ch} cells, spread 3,"
+              " flicker 2; a glyph clipped to its cell)", (rcs(lines)[-1], pics[1:] == want), (0, True))
+        print("  note  reveal %d: pixels changed from the first picture at steps 1..%d: %s; distinct pictures %d; the new"
+              " shadow's pixels on the panel at T %d" % (reveal, n, [sum(a != b for a, b in zip(pics[0], q)) for q in pics[1:]],
+              len(set(pics[1:])), sum(grid(pics[-1], B)[q] == v != shadows[0][q] for q, v in shadows[1].items())))
+
+    print("-- C3 F4: the fold invariant for rain in place (still offsets, glyphs inside cells, §7.2)")
+    alike = []
+    for reveal in (1, 2):
+        for spread, trail, cw, ch in ((0, 1, 10, 12), (5, 4, 10, 12), (12, 9, 10, 12), (3, 2, 4, 5), (7, 5, 3, 4)):
+            n = 9
+            RR = _rain(8, trail, cw, ch, F4, AB, 15, 3, reveal, 6, spread, 3)
+            pr = prog2(track([seg2(GLYPHS, n, kind=1, src=5888 // 4, h0=77, lvl0=15, lvl1=11, ease=1)], NONE, B),
+                       track([seg2(FILL, n, kind=0)], NONE, (B[0] + 4, B[1] + 4, 6, 6)), flags=OWN)
+            ticks = [1000 + 34 * j for j in range(1, n)]
+            def sched(sub):
+                cmds = arm + [m19(5888 // 4, RR), m19(16, pr), "tick 1000", play(0), "crc"]
+                for tk in sub: cmds += [f"tick {tk}", "wake", "crc"]
+                return [l.split()[2] for l in run(cmds) if l.startswith("crc ")]
+            full = sched(ticks)
+            ok = True
+            for trial in range(5):
+                sub = sorted(rnd.sample(ticks[:-1], rnd.randint(0, n - 2))) + [ticks[-1]]
+                got = sched(sub)
+                ks = lambda tk: min(n, 1 + (tk - 1000) // 34)
+                for i, tk in enumerate(sub): ok &= len(got) == len(sub) + 1 and got[i + 1] == full[ks(tk) - 1]   # full[k - 1]: step k
+            alike.append(ok)
+    check("rain in place (reveal 1 and 2; spread 0..12, trail 1..9, cells 10 x 12 and smaller than the glyphs, 4 x 5 and"
+          " 3 x 4, the columns short of the area; a later FILL repainted every step): 5 random schedules each equal the"
+          " every-step schedule at every common step and at T", alike, [True] * 10)
+
+    print("-- C3 F4: the walk's and the values' refusals (§7.2, §7.6)")
+    def plays(progs, extra=()):
+        cmds = list(arm) + list(extra)
+        for pr in progs: cmds += [close(0xFF), m19(16, pr), play(0), "dmg"]
+        lines = run(cmds)
+        d = [dmg([l]) for l in lines if l.startswith("dmg ")]
+        r = rcs(lines)[-3 * len(progs) + 2::3]
+        return [x["refReason"] if rc else 0 for rc, x in zip(r, d)]
+    CEL = lambda steps=7, **kw: prog2(track([seg2(GLYPHS, steps, **{**dict(kind=0, src=5888 // 4, lvl0=15, lvl1=15), **kw})], 3, A))
+    def tbl(n=1, z=0, off=6000): return m19(5888 // 4, struct.pack("<HHH", n, z, off // 4) + bytes(2))
+    good = [tbl(), m19(6000 // 4, _cells(cells[:3], AA, 2))]
+    one = lambda c: m19(6000 // 4, _cells([c], AA, 1))
+    C0 = (A[0], A[1], 9, 10, F4, 65, 66, 1, 15)
+    check("CELLS taken; the walk's 5s: a table n 0, n 1025, its reserved u16, the index past n, a list count 0, its reserved"
+          " bytes, an alphabet n 0, an alphabet code 31, a cell's old 31, a fill 16, a cell opt bit 4, a font outside the cache",
+          [plays([CEL()], good)[0], plays([CEL()], [tbl(n=0)] + good[1:])[0], plays([CEL()], [tbl(n=1025)] + good[1:])[0],
+           plays([CEL()], [tbl(z=1)] + good[1:])[0], plays([CEL(aux0=1)], good)[0],
+           plays([CEL()], [good[0], m19(6000 // 4, struct.pack("<HHB", 0, AA, 1) + bytes(3))])[0],
+           plays([CEL()], [good[0], m19(6000 // 4, _cells([C0], AA, 1, z=(0, 1, 0)))])[0],
+           plays([CEL()], [good[0], m19(6000 // 4, _cells([C0], 6400 // 4, 1)), m19(6400 // 4, bytes([0, 0, 0, 0]))])[0],
+           plays([CEL()], [good[0], m19(6000 // 4, _cells([C0], 6400 // 4, 1)), m19(6400 // 4, _alpha([65, 31]))])[0],
+           plays([CEL()], [good[0], one(C0[:5] + (31,) + C0[6:])])[0], plays([CEL()], [good[0], one(C0[:7] + (16, 15))])[0],
+           plays([CEL()], [good[0], one(C0[:8] + (0x1F,))])[0], plays([CEL()], [good[0], one(C0[:4] + (0x3FFF,) + C0[5:])])[0]],
+          [0] + [5] * 12)
+    check("the values' 12s: the noise at the steps (n - N = 0), an eased level 16; the field rules' 5s: kind 2, h1, w0, aux1,"
+          " opt bit 6", plays([CEL(steps=2), CEL(lvl1=16), CEL(kind=2), CEL(h1=1), CEL(w0=1), CEL(aux1=1), CEL(opt=0x40)],
+                            [tbl(), m19(6000 // 4, _cells(cells[:3], AA, 2))]), [12, 12, 5, 5, 5, 5, 5])
+    RN = lambda back=2, flags=0, **kw: prog2(track([seg2(GLYPHS, 8, **{**dict(kind=1, src=5888 // 4, lvl0=15, lvl1=15), **kw})],
+                                                back, B), flags=flags)
+    rr = lambda **kw: m19(5888 // 4, _rain(**{**dict(cols=8, trail=3, cw=10, ch=12, f4=F4, a4=AB, head=15, tail=4, reveal=0, fill=1,
+                                                       spread=3, flicker=2), **kw}))
+    check("RAIN taken; the walk's 5s: cols 0, cols 129, trail 0, trail 33, cw 0, ch 0, headLvl 16, reveal 3, flicker 0, the"
+          " reserved u16, a RAIN aux0; reveal 1 and reveal 2 outside OWN; in place over a level backdrop",
+          [plays([RN()], [rr()])[0]] + [plays([RN()], [rr(**kw)])[0] for kw in
+           (dict(cols=0), dict(cols=129), dict(trail=0), dict(trail=33), dict(cw=0), dict(ch=0), dict(head=16), dict(reveal=3),
+            dict(flicker=0), dict(z=1))] + [plays([RN(aux0=1)], [rr()])[0], plays([RN(back=NONE)], [rr(reveal=1)])[0],
+           plays([RN()], [rr(reveal=2)])[0], plays([RN(back=2, flags=OWN)], [rr(reveal=2)])[0]], [0] + [5] * 14)
+    check("rain in place with moving offsets (a dx, a dy): 12; still: taken",
+          [plays([RN(back=NONE, flags=OWN, dxL=4, dxR=4)], [rr(reveal=2)])[0], plays([RN(back=NONE, flags=OWN, dy=3)], [rr(reveal=2)])[0],
+           plays([RN(back=NONE, flags=OWN)], [rr(reveal=2)])[0]], [12, 12, 0])
+
+    print("-- C3 F4: codes 0 and 32 name nothing; a write over a glyph closes; a glyph cut short ends inside its cell")
+    lines = run(arm + [tbl(), m19(6000 // 4, _cells([(A[0], A[1], 9, 10, F4, 0, 32, 7, 15)], AA, 1)), "glyphwalks", m19(16, CEL(steps=3)),
+                       "tick 1000", play(0), "glyphwalks", "tick 1102", "wake", "fpx %d %d 9 10" % A[:2]])
+    check("a cell whose codes are 0 and 32 (the font's code-32 entry outside the cache: never read) is taken, walks the"
+          " alphabet's six glyphs only, and shows its fill (7) until its new code's phase, then nothing of a glyph",
+          (rcs(lines)[-1], [int(x[0]) for x in val(lines, "glyphwalks")][1]), (0, 6))
+    ent = {}
+    at = 8192
+    for code in GLYPHS_DEF:
+        ent[code] = at // 4; at += (len(_glyph(*GLYPHS_DEF[code], glyph_pixels(code))) + 3) & ~3
+    fonts = [m19((12288 + 448 * i) // 4, _font(ent)) for i in range(10)]
+    ten = [(A[0] + 9 * i, A[1], 9, 10, (12288 + 448 * i) // 4, 65, 70, 1, 15) for i in range(10)]
+    two = prog2(track([seg2(GLYPHS, 7, kind=0, src=5888 // 4, lvl0=15, lvl1=15)], 3, A),
+                track([seg2(GLYPHS, 7, kind=0, src=5888 // 4, lvl0=15, lvl1=15)], 3, (A[0], A[1] + 20, A[2], 20)))
+    lines = run(arm + fonts + [tbl(), m19(6000 // 4, _cells(ten, AA, 1)), "glyphwalks", m19(16, CEL()), play(0), "glyphwalks",
+                               close(0xFF), m19(16, two), play(0), "glyphwalks"])
+    check("ten fonts in one list: each (font, code) walked once a segment (60 = 10 x the alphabet's 6, the cells' codes in it);"
+          " two segments of that list in one program: 72 (the first eight fonts' pairs once a walk, the ninth slot's again)",
+          (rcs(lines)[-1], [int(x[0]) for x in val(lines, "glyphwalks")][1:]), (0, [60, 72]))
+    lines = run(arm + good + [m19(16, CEL()), "tick 1000", play(0), "inst 0", m19(8192 // 4, _glyph(5, 7, glyph_pixels(65))), "inst 0"])
+    st = [int(l.split()[2]) for l in lines if l.startswith("inst ")]
+    check("a cache write over one glyph record the instance read closes it (close-on-meet over the read range)", st, [1, 0])
+    def cut_run(cut):
+        lines = run(arm + [rr(), "fpx 0 0 640 480", f"glyphcut {cut}", m19(16, RN()), "tick 1000", play(0)] +
+                    [x for j in range(1, 4) for x in (f"tick {1000 + 34 * j}", "wake")] + ["fpx 0 0 640 480"])
+        before, after = [x[0] for x in val(lines, "fpx")]               # after: step 4 of 8 (at T no cell is lit)
+        inside = lambda i: B[0] <= i % 640 < B[0] + B[2] and B[1] <= i // 640 < B[1] + B[3]
+        return (rcs(lines)[-1], all(before[i] == after[i] for i in range(640 * 480) if not inside(i)),
+                sum(after[i] not in "12" for i in range(640 * 480) if inside(i)))   # glyph pixels: not the backdrop, not fillLvl
+    cuts = [cut_run(c) for c in (0, 1, 3)]
+    print("  note  the cut runs (rc, outside unchanged, pixels changed inside): uncut %s, 1 B %s, 3 B %s" % tuple(cuts))
+    check("a glyph whose stream is cut short (a host door: 1 B, 3 B) ends its draw: the run to step 4 draws nothing outside the"
+          " area, and fewer glyph pixels the shorter the stream (a 1-B token may hold a run)", (all(c[1] for c in cuts), cuts[0][2] > cuts[2][2] > cuts[1][2]),
+          (True, True))
+
+def f4_wide_checks(check, kf):
+    """random GLYPHS programs against the text's function at every step, and the fold invariant for random rain in place"""
+    import random
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    writes, F4, AA, AB = glyphs_setup()
+    arm = lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS).hex(), "msg " + kf] + writes
+    ALPHA = {AA: [65, 66, 67, 68, 69, 70], AB: [65, 32, 67, 70]}
+    rnd = random.Random(0xF4)
+    def val(lines, w): return [l.split()[1:] for l in lines if l.startswith(w + " ")]
+    def grid(hexs, area):
+        l, t, w, h = area
+        return {(l + c, t + r): int(hexs[r * w + c], 16) for r in range(h) for c in range(w)}
+    def flat(g, area):
+        l, t, w, h = area
+        return "".join("%x" % g[(l + c, t + r)] for r in range(h) for c in range(w))
+    def rarea(): return (rnd.randint(0, 500), rnd.randint(0, 380), rnd.randint(8, 120), rnd.randint(8, 90))
+    print("-- C3 F4: random CELLS and RAIN programs against §7.6's text at every step (offsets moving, levels eased, tags mixed)")
+    bad, runs, cells_n, rain_n = [], 0, 0, 0
+    for i in range(72):
+        kind = i % 3                                        # 0 CELLS, 1 RAIN reveal 0 moving, 2 RAIN in place (OWN, still)
+        A = rarea()
+        n = rnd.randint(2, 9); ease = rnd.choice((0, 1)); lvl0, lvl1 = rnd.randint(0, 15), rnd.randint(0, 15)
+        mix = rnd.random() < 0.5; h0 = rnd.randint(0, 0xFFFF); seed = h0 ^ (0x1234 if mix else 0)
+        x, y = rnd.randint(-12, 12), rnd.randint(-12, 12)
+        dx, dy = (rnd.randint(-30, 30), rnd.randint(-30, 30)) if kind != 2 else (0, 0)
+        back = rnd.randint(0, 15)
+        if kind == 0:
+            a4 = rnd.choice((AA, AB))
+            cells = [(A[0] + rnd.randint(-8, A[2]), A[1] + rnd.randint(-8, A[3]), rnd.randint(1, 14), rnd.randint(1, 14), F4,
+                      rnd.choice((0, 32, 65, 66, 67, 68, 69, 70)), rnd.choice((0, 32, 65, 66, 67, 68, 69, 70)),
+                      rnd.choice((0xFF, 0, 5, 15)), rnd.randint(0, 15) | rnd.choice((0, 0x20))) for _ in range(rnd.randint(1, 24))]
+            noise = rnd.randint(0, n - 1)
+            data = [m19(5888 // 4, struct.pack("<HHH", 1, 0, 6000 // 4) + bytes(2)), m19(6000 // 4, _cells(cells, a4, noise))]
+            sg = seg2(GLYPHS, n, kind=0, src=5888 // 4, ease=ease, xL=x, xR=x, y=y, dxL=dx, dxR=dx, dy=dy, lvl0=lvl0, lvl1=lvl1,
+                      h0=h0, opt=0x80 if mix else 0)
+            pr, flags = prog2(track([sg], back, A)), 0
+            cells_n += 1
+        else:
+            a4 = rnd.choice((AA, AB)); reveal = 0 if kind == 1 else rnd.choice((1, 2))
+            rec = (rnd.randint(1, 14), rnd.randint(1, 7), rnd.randint(2, 12), rnd.randint(2, 12), rnd.randint(0, 15), rnd.randint(0, 15),
+                   reveal, rnd.randint(0, 15), rnd.randint(0, 10), rnd.randint(1, 4))
+            cols, trail, cw, ch, hl, tl, rv, fl, sp, fk = rec
+            data = [m19(5888 // 4, _rain(cols, trail, cw, ch, F4, a4, hl, tl, rv, fl, sp, fk))]
+            sg = seg2(GLYPHS, n, kind=1, src=5888 // 4, ease=ease, xL=x, xR=x, y=y, dxL=dx, dxR=dx, dy=dy, lvl0=lvl0, lvl1=lvl1,
+                      h0=h0, opt=0x80 if mix else 0)
+            pr, flags = (prog2(track([sg], back, A)), 0) if reveal == 0 else (prog2(track([sg], NONE, A), flags=OWN), OWN)
+            rain_n += 1
+        rd = "fpx %d %d %d %d" % A
+        paint = "msg " + batch_hex(bytes([21]) + rect(0, 0, 640, 480) + bytes([rnd.randint(0, 15)]),
+                                   *[bytes([21]) + rect(A[0] + rnd.randint(0, A[2] - 1), A[1] + rnd.randint(0, A[3] - 1), rnd.randint(1, 20),
+                                                        rnd.randint(1, 20)) + bytes([rnd.randint(0, 15)]) for _ in range(6)])
+        lines = run(arm + [paint] + data + [rd, "px %d %d %d %d" % A, m19(16, pr), "tick 1000", play(0), rd] +
+                    [x_ for j in range(1, n) for x_ in (f"tick {1000 + 34 * j}", "wake", rd)])
+        runs += 1
+        pics = [x_[0] for x_ in val(lines, "fpx")]
+        if rcs(lines)[-1] != 0 or len(pics) != n + 1:
+            bad.append((i, "rc", rcs(lines)[-1])); continue
+        shadow = grid(val(lines, "px")[0][0], A)
+        base0 = grid(pics[0], A)
+        prev = base0
+        for k in range(1, n + 1):
+            E = _E(ease, n, k); X, Y = x + _mul12(dx, E), y + _mul12(dy, E); lvl = lvl0 + _mul12(lvl1 - lvl0, E)
+            if kind == 0:
+                b = {q: back for q in base0}
+                out = cells_model(b, A, cells, ALPHA[a4], noise, n, seed, k, lvl, X, Y)
+            elif kind == 1:
+                b = {q: back for q in base0}
+                out = rain_model(b, shadow, A, rec, ALPHA[a4], seed, k, E, lvl, X, Y)
+            else:
+                out = rain_model(prev, shadow, A, rec, ALPHA[a4], seed, k, E, lvl, X, Y)
+            prev = out
+            if flat(out, A) != pics[k]:
+                bad.append((i, kind, k)); break
+    print("  note  %d programs (%d CELLS, %d RAIN), %d host runs; the first differing (program, kind, step): %s" % (
+          72, cells_n, rain_n, runs, bad[:3]))
+    check("72 random GLYPHS programs (CELLS with moving offsets and tags; RAIN moving; RAIN in place, still, OWN) equal the"
+          " text's function at every step", bad, [])
+
+    print("-- C3 F4: the fold invariant for random rain in place (still offsets; any cell size, glyphs larger than cells)")
+    diff, taken, total = [], 0, 0
+    for i in range(48):
+        A = rarea(); n = rnd.randint(3, 10)
+        cols, trail, cw, ch = rnd.randint(1, 14), rnd.randint(1, 8), rnd.randint(2, 12), rnd.randint(2, 12)
+        rv = rnd.choice((1, 2))
+        RR = _rain(cols, trail, cw, ch, F4, rnd.choice((AA, AB)), rnd.randint(0, 15), rnd.randint(0, 15), rv, rnd.randint(0, 15),
+                   rnd.randint(0, 12), rnd.randint(1, 4))
+        x, y = rnd.randint(-12, 12), rnd.randint(-12, 12)
+        sg = seg2(GLYPHS, n, kind=1, src=5888 // 4, ease=rnd.choice((0, 1)), xL=x, xR=x, y=y, lvl0=rnd.randint(0, 15),
+                  lvl1=rnd.randint(0, 15), h0=rnd.randint(0, 0xFFFF))
+        pr = prog2(track([sg], NONE, A), flags=OWN)
+        ticks = [1000 + 34 * j for j in range(1, n)]
+        def sched(sub):
+            cmds = arm + [RR and m19(5888 // 4, RR), m19(16, pr), "tick 1000", play(0), "crc"]
+            for tk in sub: cmds += [f"tick {tk}", "wake", "crc"]
+            lines = run(cmds)
+            return rcs(lines)[-1 - len(sub)], [l.split()[2] for l in lines if l.startswith("crc ")]
+        rc, full = sched(ticks)
+        if rc != 0: diff.append((i, "rc", rc)); continue
+        taken += 1
+        for trial in range(3):
+            sub = sorted(rnd.sample(ticks[:-1], rnd.randint(0, max(0, n - 2)))) + [ticks[-1]]
+            _, got = sched(sub)
+            total += 1
+            ks = lambda tk: min(n, 1 + (tk - 1000) // 34)
+            if len(got) != len(sub) + 1 or any(got[j + 1] != full[ks(tk) - 1] for j, tk in enumerate(sub)):
+                diff.append((i, trial))
+    print("  note  %d programs, %d taken, %d schedule runs; differing: %s" % (48, taken, total, diff[:4]))
+    check("48 random rain-in-place programs x 3 random schedules: every common step and step T alike (the fold invariant)",
+          (taken, diff), (48, []))
+
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
 # owning instance open that path must stay byte-for-byte C2's"). Two things are pinned per present: with nothing open
@@ -3385,6 +3746,8 @@ def main():
     f3_checks(check, kf)
     f3_refusal_checks(check, kf)
     f3_wide_checks(check, kf)
+    f4_checks(check, kf)
+    f4_wide_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
