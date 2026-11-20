@@ -3411,8 +3411,8 @@ def f5_after_checks(check, kf):
     check("PLAY-AFTER at 1010 after a drawing owner (t0 1000, T 3, P 34): opened drawing, owning, d 0, t0 = 1000 + 3·34 = 1102;"
           " its own present draws nothing (the out half's step 1 stays); a phone frame at 1050 draws nothing of it either",
           (I[0][:3], I[0][4], px[1] == px[0] == "9" * 800, I[1][2]), ([1, 2, 0], 1102, True, 0))
-    check("after the out half's step T (1068) the plan's wait is t0 - now = 34; field 40 shows slot 1 drawing with d 0 (bits"
-          " 0-1 the two owners, bit 5)", (I[2][0], I[3][2], pl[1], tv[0], tv[1]), (2, 0, "34", 0x23, 0x23))
+    check("after the out half's step T (1068) nothing is due (act 0) and the plan's wait is t0 - now = 34; field 40 shows slot 1"
+          " drawing with d 0 (bits 0-1 the two owners, bit 5)", (I[2][0], I[3][2], pl[:2], tv[0], tv[1]), (2, 0, ["0", "34"], 0x23, 0x23))
     check("at 1102 the in half draws its step 1 and empties the out half silently (no 114 for it then: its outcome-0 body"
           " went at its step T); field 40 then shows the owner only", (I[4][0], I[5][2], px[2], [x.get(4) for x in b if x.get(2) == 0],
           tv[2]), (0, 1, "c" * 800, [0], 0x02))
@@ -3425,6 +3425,15 @@ def f5_after_checks(check, kf):
           " began); the next draws the in half's step 2 (k from t0, step 1 folded) and empties the out half",
           (I[0][0], I[1][2], px[0], val(lines, "plan")[0][0], I[2][0], I[3][:3], px[1]), (2, 0, "9" * 800, "1", 0, [2, 2, 2], "c" * 800))
 
+    lines = run(arm + [play(0, prog4=16), "tick 1010", play_after(1, 0, period=20), "tick 1300", "plan"])
+    check("a late out half (P 34, its step T due) and its in half (P 20) past t0: the plan's period is the out half's 34 —"
+          " the waiting in half is not due (§7.7's plan, one period on)", val(lines, "plan")[0][:2], ["1", "34"])
+    AF = (300, 300, 20, 10)
+    lines = run(arm + [m19(200, prog2(track([seg2(FILL, 1, kind=4)], 4, AF), flags=OWN)), play(0, prog4=16), "tick 1010",
+                       play_after(1, 0), close(0), play(0, prog4=200, tag=0x3333), "tick 1102", "wake", "inst 0", "inst 1"])
+    I = insts(lines)
+    check("the recorded owner closed by the phone and another owner played into its slot (another area): the in half's first"
+          " step empties nothing though that owner is done as the present begins (the triple differs)", (I[0][0], I[1][2]), (2, 1))
     print("-- C3 F5: PLAY-AFTER after a done owner, a non-owner, an empty slot; a close of a waiting one")
     lines = run(arm + [play(0, prog4=16), "tick 1034", "wake", "tick 1068", "wake", "tick 1200", play_after(1, 0), "inst 0", "inst 1", rd])
     I = insts(lines)
@@ -3490,7 +3499,7 @@ def f5_ring_checks(check, kf):
                              f"input {ANY} {UP if step > 0 else DOWN} 0", "blist 0"])
         b = m115s(lines)[-1]
         return (b.get(5), b.get(6), b.get(8), [b.get(f) for f in (10, 11, 12, 13)], b.get(18), blists(lines)[-1][2])
-    s16 = lambda v: v - 65536 if v > 32767 else v
+    s16 = lambda v: v - 65536 if v is not None and v > 32767 else v
     got = fire(4, 1)
     check("past the end (cursor 4, step +1, count 5): c' 0, v 5 — kind 1 the item at 5 mod 5 (100), kind 2 5·7 + 3 = 38, kind 3"
           " the cursor before + 5 = 9, kind 1 + 2 at 7 mod 5 (102); field 18 = 1; the list's cursor 0",
@@ -3527,8 +3536,9 @@ def f5_late_checks(check, kf):
     base = lambda f: arm(f) + [play(0, prog4=16), "tick 1034"]
     lines = run(base(ON) + ["puttick 34", "wake", "inst 0"])
     check("EFFECTS, progress (d 1 -> 2) and step 3 due at d + 1 after the put: the wait is 1 tick", (waits(lines), d_of(lines)), ([1], [2]))
-    lines = run(base(ON) + ["puttick 34", "eng claim", "wake", "eng letdown", "inst 0"])
-    check("the copy hook lost the word (a door), so the present drew nothing: one period (34)", (waits(lines), d_of(lines)), ([34], [1]))
+    lines = run(base(ON) + ["eng claim", "wake", "eng letdown", "inst 0"])
+    check("the copy hook lost the word (a door), so the present drew nothing (step 2 still due at d + 1): one period (34)",
+          (waits(lines), d_of(lines)), ([34], [1]))
     lines = run(base(ON) + ["puttick 68", "wake", "inst 0"])
     check("a real overrun (the present took two periods: k = d + 2 after it): one period", (waits(lines), d_of(lines)), ([34], [2]))
     lines = run(base(OFF) + ["puttick 34", "wake", "inst 0"])
@@ -3686,6 +3696,9 @@ def f5_budget_checks(check, kf):
            plays_at([(16, 0, half(5_000_000, 0), 0, P), (200, 1, half(3_000_000, 240), 0, P)])]
     check("a second instance (another area) taking the sum to 8,000,001: 12; to 8,000,000: taken",
           [g[1][:2] for g in got], [[5_000_000, 0], [5_000_000, 3_000_000]])
+    got = plays_at([(16, 0, half(5_000_000, 0), 0, P), (150, 1, half(5_000_000, 0), 0, P)])
+    check("a PLAY whose area meets another slot's instance does not count the instance its close set closes: 5,000,000 in"
+          " slot 0, then 5,000,000 over the same area in slot 1 taken (slot 0 closed): both refusal reasons 0", got[0], [0, 0])
     done = lambda slot, p4: [play(slot, prog4=p4), "tick 1034", "wake", "tick 1068", "wake", "tick 1102", "wake"]
     got = plays_at([(16, 0, half(5_000_000, 0), 0, done), (200, 1, half(3_000_001, 240), 0, P)])
     check("a done instance is not counted: 5,000,000 done, then 3,000,001 taken", got[1][:2], [5_000_000, 3_000_001])

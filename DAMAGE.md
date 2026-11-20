@@ -430,6 +430,50 @@ commit.
   Host: `glyphcut N`, `glyphwalks`; a model of CELLS' schedule and of the rain's heads written from the text; the fold
   invariant for rain in place. Not built here: the step budget's GLYPHS terms (F5, with the budget). The patch set is
   not regenerated in this stage.
+- **Build C3, its fifth patch stage and its checks (F5, 2026-11-20; Damage `FIRMWARE.md` §7.5, §7.7–§7.10, §7.12), not
+  flashed — on `c3`; the candidate `cdb9c14f08d8f3a4a45bd62a1df35839584e5ecbc0250aa79504e2ef89e9ee0c` (`OUT_SHA256`).**
+  The two-axis DRAW (w0/w1, the column map, the horizontal anchor), the source window (aux0/aux1, decided at the record in
+  the walk), a scaled `new`; a version-2 instance always on the fast path (a COMMIT's END too, from the starts its walk
+  kept); RETARGET restarts W from the width last drawn. PLAY-AFTER (mode 26 sub 8): PLAY's close pass keeping an owner in
+  slot `after`, which it records; t0 after a drawing owner's last step; nothing due while t0 is ahead or the recorded owner
+  draws (the plan; the copy hook on the slot states as its present began, on every path); its first step empties a done
+  recorded owner silently. The ring list (mode 27 sub 4), SET's kind 3, field 18. The plan's late step (1 tick after a
+  present that drew with every due slot one step late). The step budget: each instance's C from its naming walk (64-bit,
+  both lenses' rects, §7.12's terms; the glyph marks keep each walked code's RLE length), the sum over the slots drawing
+  after the operation's closes with f(i) = max(C_i, Σ f(waiters)), 8,000,000. Telemetry 41: the display task's own stack
+  margin (its 0xA5 fill counted up from TCB->pxStack, read by the display task in the refresh hook, EFFECTS only).
+  `verify.py` 44 of 44: step 6 C2's sites plus `0x00493DAC`; step 7 the engine path 908 B; step 8's records re-read
+  by hand at instruction level —
+  - **UNREAD_ARGS 30 -> 92.** One resolved (`damage_motion_value`'s call of `damage_motion_seg`). The 63 call sites added,
+    by what the register holds at the call (followed through its stack slot to the source's argument):
+    `display_copy_hook` -> `damage_engine_present` r0 the context, r2 0 or the job's shadow (`ctx->direct_shadow`);
+    -> `cfw_draw_flags` r0 the context, r1 the framebuffer; `blx 0x0047510F` r2 a 16-bit field or 0.
+    `damage_engine_present` -> `damage_motion_paint` r0, `cfw_draw_flags` r0, `damage_engine_decide` r0 the context;
+    -> `damage_engine_note_done` r0 the context, r1 the slot. `damage_motion_paint` -> `damage_effects_paint`,
+    `damage_motion_value`, `damage_motion_source`: r0 the context, r1 the instance (an entry argument) or the track
+    (`&in->track[t]`, inside eng_inst[0..3] or a message's candidate on the ui_task's stack), r2 the buffer, the track
+    index or the context's eval (ctx + 0x2754), r3 the shadow or the buffer. `damage_effects_paint` -> `damage_mover_of`
+    r2 the track index; -> `damage_pieces_old`/`damage_shrink` r3 the lens. `damage_pieces_old`/`damage_shrink` ->
+    `damage_mover_G` r1 the mover (a local of `damage_effects_paint`), r2 b, r3 k; `damage_pieces_old`/`damage_pieces_new`
+    -> `damage_pieces_D` r0 the mover's segment, r2 the lens. `damage_motion_source` -> `damage_motion_fast` r3 the clip (a
+    local of the paint); -> `damage_row_blit` r2 a column. `damage_motion_fast` -> `damage_row_blit` r2 a column.
+    `damage_motion_value` -> `damage_motion_source_size` r2 the eval's segment, r3 the eval's width field. `damage_glyphs_walk`
+    -> `damage_glyphs_alphabet`/`_alpha_in`/`_glyph` r2/r3 the walk's `lo` and `hi` (locals of `damage_motion_walk_as`).
+    `damage_op_motion` -> `damage_budget_ok` r2 the slot; -> `damage_motion_closes` r2 the slot, r3 `after` or 0xFF.
+    `damage_refresh_hook` -> the panel refresh `0x004CA565` r2/r3 its own arguments or 0 and the hint's first row. None
+    is the busy word's address, which only the claim, the let-down and `damage_engine_decide` form (ctx + 0xF18, the
+    first byte past eng_inst[3]).
+  - **WORD_ARGS_READ 1 -> 3**: `damage_container_destroy`'s calls of `damage_motion_send_ui` (it writes r1 before any
+    read, and with no context returns without reading it) and of the gate's give `FUN_0047386A` (pushes r2/r3, calls the
+    IPSR test `FUN_00442228`, writes r1 on every path before its next call), the word's address left in r1 by the
+    inlined let-down.
+  - **STORES_READ (new, 3)**: the deferred empty's state byte (`eng_inst[after]`, after below 4 tested first), the
+    refresh hook's `eng_owed_mask` (ctx + 0x185C, spilled), `damage_motion_seg`'s first store (its fifth argument, a
+    damage_seg: a local, an eval's on a stack, or ctx->eng_eval.g).
+  Step 7 watched to FAIL with a planted 1 KiB array in `damage_glyphs_paint` (the worst path 2,276 B); step 8 with a plain
+  store of the word there (the source rule and the object's plain store). Host: `ring N`, `puttick N`, `cost N`,
+  `stackplant USED`. `tools/mutate.py`: `damage_effects.c` and C3's validators in its lists, `--new REF` (the sites a
+  stage added).
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).

@@ -71,17 +71,26 @@ SOURCES = ["damage_draw.c", "damage_ext.c", "texture_cache.c", "zlib_glue.c",
            # patches_main.c hold declarations and includes only)
            "damage_motion.c", "cfw_context.c", "malloc.c", "settings_ext.c",
            # C2 (Damage FIRMWARE.md §6): the input hook and mode 27; debug.c for the overlay's context (C2 F2)
-           "damage_input.c", "debug.c"]
+           "damage_input.c", "debug.c",
+           # C3 (Damage FIRMWARE.md §7): PIECES, SHRINK, GLYPHS and the hash
+           "damage_effects.c"]
 # a guard and its refusal on one line: `if (COND) { [call(...); ...] damage_refuse(...); return -1; }  [/* ... */]`
 GUARD = re.compile(r"^(\s*)if\s*\((?P<cond>.+?)\)\s*\{\s*(?:[A-Za-z_]\w*\([^;{}]*\)\s*;\s*)*"
                    r"damage_refuse\([^;]*\)\s*;\s*return\s+-1\s*;\s*\}\s*(?:/\*.*?\*/\s*)?$")
 # a validator's one-line check: `if (COND) return 0;  [/* ... */]`, only inside CHECK_FUNCS; C2 F2: or `return DMG_x;`,
 # the input fire's one-line refusals and edge (damage_input.c: §6.2 steps 7-11, its reason the value returned)
 CHECK = re.compile(r"^(\s*)if\s*\((?P<cond>.+)\)\s*return\s+(?:0|DMG_[A-Z0-9_]+)\s*;\s*(?:/\*.*?\*/\s*)?$")
-CHECK_FUNCS = {"damage_motion.c": ("damage_motion_name_record", "damage_motion_walk", "damage_motion_areas",
+CHECK_FUNCS = {"damage_motion.c": ("damage_motion_name_record", "damage_motion_walk_as", "damage_motion_areas",
                                    "damage_motion_backdrops", "damage_motion_values", "damage_motion_captures",
-                                   "damage_motion_shape", "damage_motion_scale_ok"),
-               "damage_input.c": ("damage_input_decide", "damage_input_params")}
+                                   "damage_motion_shape", "damage_motion_scale_ok",
+                                   # C3: the version-2 rules, the fast path's keep, the in-place ease
+                                   "damage_motion_seg2_ok", "damage_motion_anchor_ok", "damage_fast_keep",
+                                   "damage_motion_ease_rises", "damage_motion_reveal_keeps"),
+               "damage_input.c": ("damage_input_decide", "damage_input_params"),
+               # C3: the effects' walks and values (§7.4-§7.6)
+               "damage_effects.c": ("damage_effects_values", "damage_effects_track_ok", "damage_glyphs_alphabet",
+                                    "damage_glyphs_glyph", "damage_glyphs_alpha_in", "damage_glyphs_walk",
+                                    "damage_glyphs_values")}
 # a call in a condition: a name followed by `(` (not `sizeof`); a cast's `)(` does not match
 CALL = re.compile(r"\b(?!sizeof\b)[A-Za-z_]\w*\s*\(")
 
@@ -699,10 +708,18 @@ def main():
                     help="seconds a single gate may take before the mutant is reported as hung (default 300)")
     ap.add_argument("--tmp", help="the directory the temporary copy is made under (default: the system's)")
     ap.add_argument("--json", help="write every verdict to this file")
+    ap.add_argument("--new", metavar="REF", help="only the one-line sites whose text the source at git REF does not have "
+                    "(C3 F5: a stage's new guards; EXTRA entries are chosen with --id)")
     a = ap.parse_args()
     kinds = tuple(a.only or (("extra",) if a.id else ("guard", "check", "extra")))
     files = a.file or SOURCES
     found = sites(files, kinds)
+    if a.new:                                              # C3 F5: the sites a stage added, by their text at REF
+        def old_lines(name):
+            r = subprocess.run(["git", "show", f"{a.new}:patches/{name}"], cwd=ROOT, capture_output=True, text=True)
+            return {l.strip() for l in r.stdout.splitlines()} if r.returncode == 0 else set()
+        olds = {n: old_lines(n) for n in files}
+        found = [x for x in found if x[3] not in olds[x[1]]]
     extra = [x for x in EXTRA if "extra" in kinds and x["file"] in files and (not a.id or x["id"] in a.id)]
     if a.id:
         unknown = sorted(set(a.id) - {x["id"] for x in EXTRA})
