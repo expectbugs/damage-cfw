@@ -726,7 +726,9 @@ static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uin
         uint64_t a0 = (uint64_t)(uint32_t)(b0[2] - b0[0]) * (uint32_t)(b0[3] - b0[1]), a1 = (uint64_t)(uint32_t)(b1[2] - b1[0]) * (uint32_t)(b1[3] - b1[1]);
         C += a0 > a1 ? a0 : a1;
     }
-    in->cost[0] = (uint32_t)C; in->cost[1] = (uint32_t)(C >> 32);     /* kept (8 B); a SET's walk names nothing: 0 */
+    in->cost[0] = (uint32_t)C; in->cost[1] = (uint32_t)(C >> 32);     /* kept (8 B). A SET's walk names no record: it keeps
+                                                                       * Σ (1,024 + the backdrop's term), every segment term 0,
+                                                                       * and its probe is discarded (a SET judges no budget) */
     if ((pflags & DMG_PROG_OWN) && (reads || (pflags & DMG_PROG_LAND))) in->pflags = (uint8_t)(pflags | DMG_PROG_READS);
     return 1;
 }
@@ -1321,7 +1323,8 @@ static int damage_boxes_meet(const int32_t *p, const int32_t *q) { return p[0] <
 
 /* "Meets" (§5.5): the bounding boxes of two tracks' pairs intersect — one decision on both lenses. C3 (§7.3): an owning
  * instance meets another when the other's areas meet its owned rect; two owning instances meet when their owned rects
- * intersect (`owns` is read only on open instances and on a PLAY's candidate, which carries it from its walk). */
+ * intersect (`owns` is read only on open instances and on a PLAY's or PLAY-AFTER's candidate, which carries it from just
+ * before the step budget's close set on: damage_motion_check sets it there, the apply again before its close pass). */
 static int damage_motion_areas_meet(const damage_instance *a, const damage_instance *b) {
     if (a->owns || b->owns) {
         int32_t oa[4], ob[4];
@@ -1432,18 +1435,15 @@ static void damage_motion_prepare(customCfwContext *ctx, const uint8_t *src, dam
  * cache ends them all); the walk would refuse it (5). */
 static int damage_motion_shape(customCfwContext *ctx, const damage_instance *in) {
     if (ctx->texture_cache == 0) return 1;
-    if (in->pflags & DMG_PROG_OWN) return 0;                         /* C3 (§7.2): an OWN program */
+    /* C3 (§7.2): an OWN program — and with it every `new` source or backdrop, which the walk takes only in one */
+    if (in->pflags & DMG_PROG_OWN) return 0;
     for (uint32_t t = 0; t < in->tracks; t++) {
         const damage_track *tr = &in->track[t];
         const uint8_t *sp = damage_motion_segp(ctx, in, tr, 0), *sq = damage_motion_segp(ctx, in, tr, 1);
         if (tr->segs > 2u) return 0;
         if (tr->segs == 2u && (sp[0] != DMG_VERB_WAIT || sq[0] == DMG_VERB_WAIT)) return 0;
-        if (tr->backdrop == DMG_BACK_NEW) return 0;                  /* C3: the backdrop `new` */
-        for (uint32_t s = 0; s < tr->segs; s++) {
-            const uint8_t *g = damage_motion_segp(ctx, in, tr, s);
-            if (g[0] >= DMG_VERB_PIECES) return 0;                   /* C3: a PIECES, SHRINK or GLYPHS segment */
-            if ((g[0] == DMG_VERB_DRAW || g[0] == DMG_VERB_REVEAL) && g[3] == DMG_SRC_NEW) return 0;   /* C3: the source `new` */
-        }
+        for (uint32_t s = 0; s < tr->segs; s++)
+            if (damage_motion_segp(ctx, in, tr, s)[0] >= DMG_VERB_PIECES) return 0;   /* C3: a PIECES, SHRINK or GLYPHS segment */
     }
     return 1;
 }
@@ -1574,6 +1574,9 @@ static int damage_motion_check(customCfwContext *ctx, const uint8_t *src, damage
     /* C3 F5 (§7.12): the step budget (12) — a PLAY's or PLAY-AFTER's close set leaves, a RETARGET restarts its own slot */
     if (m->cand.by_after == 0u && after) m->cand.by_after = 1u;        /* the candidate records `after` at its apply */
     if (after) m->cand.after = (uint8_t)m->after;
+    /* C3 X2 (§7.3, §7.12; V1F A-1): an OWN program being opened meets by its meeting box from its close pass on — set its
+     * owns mark before the budget's close set is built, as the apply sets it before its own, so both decide alike */
+    if (opens) m->cand.owns = (m->cand.pflags & DMG_PROG_OWN) ? 1u : 0u;
     if (!damage_budget_ok(ctx, &m->cand, m->slot, opens ? damage_motion_closes(ctx, &m->cand, m->slot, m->after) : 0u)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (!cap_ok) { damage_refuse(src, DMG_REF_RECORD); return -1; }
     if (m->sub == DMG_MOTION_RETARGET && damage_ranges_meet(m->cand.first_lo, m->cand.first_hi, m->cand.cap_lo, m->cand.cap_hi)) { damage_refuse(src, DMG_REF_RECORD); return -1; }

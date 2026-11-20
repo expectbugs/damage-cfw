@@ -176,7 +176,10 @@ static __attribute__((noinline)) void damage_pieces_new(customCfwContext *ctx, u
  * their order and grow apart under a non-decreasing ease and f >= 0 (§7.4's informative order), so no row is read after
  * it is written. A destination row: the source row copied into the row buffer, the row's area columns set to the vacate
  * level, then each piece's columns whose source lies in its base rect written through G's byte table, in index order
- * (the higher index wins). The vacate level is not passed through G. */
+ * (the higher index wins). The vacate level is not passed through G. Each piece's columns (its moved columns cut to its
+ * base columns, and its horizontal move) depend on its grid row, not on the destination row: they are worked out once a
+ * band into the context's scratch (eng_piece, cfw_context.h), only the pieces that write a column, in index order, so a
+ * present makes gw·gh displacement computations, not Ha·gw (C3 X2). */
 static __attribute__((noinline)) void damage_pieces_old(customCfwContext *ctx, uint8_t *fb, const damage_track *tr, uint32_t lens, const damage_mover *m,
                               uint32_t b, uint32_t k, uint32_t tag) {
     const damage_seg *g = &m->g;
@@ -184,6 +187,7 @@ static __attribute__((noinline)) void damage_pieces_old(customCfwContext *ctx, u
     damage_grid_of(tr, lens, g, tag, &G);
     const uint8_t *bt = damage_mover_G(ctx, m, b, k);
     uint8_t vac = (uint8_t)g->src, *rowbuf = ctx->eng_rowbuf, *done = ctx->eng_marks[0];   /* scratch (cfw_context.h) */
+    damage_piece_cols *pc = ctx->eng_piece;                        /* scratch: one band's pieces, gw <= 64 */
     uint32_t jb = damage_mover_j(m, b), jk = damage_mover_j(m, k);
     int32_t fB = damage_pieces_f(g, damage_motion_E(ctx->texture_cache, g, jb));
     int32_t fK = damage_pieces_f(g, damage_motion_E(ctx->texture_cache, g, jk));
@@ -200,6 +204,20 @@ static __attribute__((noinline)) void damage_pieces_old(customCfwContext *ctx, u
             int32_t y0 = damage_grid_y(&G, j), y1 = damage_grid_y(&G, j + 1u);
             int32_t mt = y0 + Dyk > G.t ? y0 + Dyk : G.t, mb = y1 + Dyk < ab ? y1 + Dyk : ab;   /* moved rows, clipped */
             int32_t bt0 = y0 + Dyb > G.t ? y0 + Dyb : G.t, bb = y1 + Dyb < ab ? y1 + Dyb : ab;  /* base rows, clipped */
+            /* the band's pieces, once: those whose moved columns cut to their base columns hold a column, in index order.
+             * Kept only when lo < hi: then lo, hi, lo - dX and hi - dX all lie in the area [l, l + w] (x + w <= 640, the
+             * areas rule), so each of lo, hi and dX fits s16 */
+            uint32_t np = 0;
+            for (uint32_t i = 0; mt < mb && i < G.gw; i++) {
+                damage_pieces_D(g, &G, lens, i, j, fK, jk, &Dxk, &Dyk);
+                damage_pieces_D(g, &G, lens, i, j, fB, jb, &Dxb, &Dyb);
+                int32_t x0 = damage_grid_x(&G, i), x1 = damage_grid_x(&G, i + 1u), dX = Dxk - Dxb;
+                int32_t lo = x0 + Dxk > G.l ? x0 + Dxk : G.l, hi = x1 + Dxk < ar ? x1 + Dxk : ar;   /* moved columns */
+                int32_t bl = x0 + Dxb > G.l ? x0 + Dxb : G.l, br = x1 + Dxb < ar ? x1 + Dxb : ar;   /* base columns */
+                if (lo < bl + dX) lo = bl + dX;
+                if (hi > br + dX) hi = br + dX;
+                if (lo < hi) { pc[np].lo = (int16_t)lo; pc[np].hi = (int16_t)hi; pc[np].dx = (int16_t)dX; np++; }
+            }
             for (int32_t q = 0; q < mb - mt; q++) {
                 int32_t Y = pass == 0u ? mt + q : mb - 1 - q, S = Y - dY;
                 if (S < bt0 || S >= bb) continue;                  /* its source left the area earlier: vacated below */
@@ -207,16 +225,7 @@ static __attribute__((noinline)) void damage_pieces_old(customCfwContext *ctx, u
                 const uint8_t *src = fb + (uint32_t)S * DMG_STRIDE;
                 for (uint32_t x = (uint32_t)G.l >> 1; x < ((uint32_t)ar + 1u) >> 1; x++) rowbuf[x] = src[x];
                 damage_run_fill(d, G.l, ar, vac);
-                for (uint32_t i = 0; i < G.gw; i++) {
-                    damage_pieces_D(g, &G, lens, i, j, fK, jk, &Dxk, &Dyk);
-                    damage_pieces_D(g, &G, lens, i, j, fB, jb, &Dxb, &Dyb);
-                    int32_t x0 = damage_grid_x(&G, i), x1 = damage_grid_x(&G, i + 1u), dX = Dxk - Dxb;
-                    int32_t lo = x0 + Dxk > G.l ? x0 + Dxk : G.l, hi = x1 + Dxk < ar ? x1 + Dxk : ar;   /* moved columns */
-                    int32_t bl = x0 + Dxb > G.l ? x0 + Dxb : G.l, br = x1 + Dxb < ar ? x1 + Dxb : ar;   /* base columns */
-                    if (lo < bl + dX) lo = bl + dX;
-                    if (hi > br + dX) hi = br + dX;
-                    if (lo < hi) damage_row_blit(d, rowbuf, lo, hi, -dX, bt, 0);
-                }
+                for (uint32_t i = 0; i < np; i++) damage_row_blit(d, rowbuf, pc[i].lo, pc[i].hi, -pc[i].dx, bt, 0);
                 uint32_t r = (uint32_t)(Y - G.t);
                 done[r >> 3] = (uint8_t)(done[r >> 3] | (1u << (r & 7u)));
             }
@@ -378,15 +387,15 @@ static int damage_effects_moves(const damage_seg *g) {
 }
 
 /* §7.2's in-place track rules (12): WAITs and exactly one non-WAIT segment; the program's first track and its only
- * in-place track; no later track meeting its area while it moves pixels (one box over both lenses, as every meeting). */
+ * in-place track; no later track meeting its area while it moves pixels (one box over both lenses, as every meeting).
+ * Called only for an in-place track t (damage_motion_values). */
 static int damage_effects_track_ok(customCfwContext *ctx, const damage_instance *in, uint32_t t) {
     const damage_track *tr = &in->track[t];
     uint32_t movers = 0;
     for (uint32_t s = 0; s < tr->segs; s++) movers += damage_motion_segp(ctx, in, tr, s)[0] != DMG_VERB_WAIT;
     if (movers != 1u) return 0;                                                    /* exactly one non-WAIT segment */
-    if (t != 0u) return 0;                                                         /* the first track */
-    for (uint32_t u = 1; u < in->tracks; u++)
-        if (damage_motion_track_in_place(ctx, in, &in->track[u])) return 0;       /* the only in-place track */
+    for (uint32_t u = 1; u < in->tracks; u++)        /* the first and only in-place track: a track t past the first meets */
+        if (damage_motion_track_in_place(ctx, in, &in->track[u])) return 0;       /* itself here (u = t), a second one too */
     damage_mover m;
     if (!damage_mover_of(ctx, in, t, &m) || !damage_effects_moves(&m.g)) return 1;
     int32_t a[4], b[4];

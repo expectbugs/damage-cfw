@@ -226,8 +226,9 @@ DISPLAY_REFRESH_BL_SITES = {
 INPUT_DISPATCH_BL_SITE = (0x443fb0, "fe f7 e9 fe")
 # C3 (Damage FIRMWARE.md §7.3, §7.1; C3-decisions I; C3-F2-facts.md): evenhub_container_list_destroy FUN_00493D02's call
 # of common_image_destroy FUN_004DCA3C -- the only way to stock's one free of the image container's buffer A
-# (0x004DCB24) -- redirected to damage_container_destroy, which with EFFECTS clear (or no context) calls the stock
-# function and nothing else, and armed ends every owning instance and withdraws the published shadow pointer first.
+# (0x004DCB24) -- redirected to damage_container_destroy, which keys on an owning instance being open, not on EFFECTS
+# (C3-decisions K.2): with none open (or no context) it calls the stock function and nothing else; with one open,
+# whatever EFFECTS says, it ends every owning instance and withdraws the published shadow pointer first, then calls it.
 # C3's one new site: it runs only when an EvenHub page is rebuilt or left (the rebuild, a failed build's cleanup, the
 # shutdown, the timeout page, the main event handler), not on a start path (FORK.md Sec 3.1; accepted 2026-11-19).
 # Stock bytes read from the image (Damage research/fwread.py, the lane's whole-app disassembly; calls 0x4dca3c finds this

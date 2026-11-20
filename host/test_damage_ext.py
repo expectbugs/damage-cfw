@@ -3849,6 +3849,61 @@ def x1_effects_checks(check, kf):
     for k in want:
         check(f"EFFECTS clear: {k} -> {want[k]}", got[k], want[k])
 
+# ---- C3 X2 (the fix round after V1F; Damage FIRMWARE.md §7.3, §7.12) ----
+def x2_budget_box_checks(check, kf):
+    """V1F A-1: an OWN program being opened meets by its meeting box in its close pass, and the step budget sums the
+    instances drawing after that close pass — so its close set is built with the candidate's owns mark set. X (version 1,
+    eight DRAW tracks in rows 200..280, C 5,606,128) draws in slot 0; the OWN candidate's two DRAW-`new` tracks are rows
+    0..200 and 280..480 (C 2,818,048; the pair 8,424,176 is over the cap): X meets its meeting box (the whole panel) and
+    neither track. Taken, X closed — by a PLAY and by a PLAY-AFTER. Control: X in rows 150..230 meets track 0 itself."""
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS
+    arm = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf]
+    def bigrec(w=640, h=400):                     # one token a run of up to 15 px, the level stepping 1..15
+        total, toks, lv = w * h, bytearray(), 1
+        while total > 0:
+            n = min(15, total); toks.append((n << 4) | lv); total -= n; lv = lv % 15 + 1
+        return struct.pack("<HH", w, h) + bytes(toks)
+    REC4 = 0x200
+    X = lambda y: prog(*[track([seg(DRAW, 4, kind=0, src=REC4, xL=0, y=y, lvl0=15, lvl1=15)], 0, (0, y, 640, 80))] * 8)
+    tr = lambda y: track([seg2(DRAW, 4, kind=SRC_NEW, src=0, xL=0, y=y, lvl0=15, lvl1=15, w0=640, w1=320)], BNEW, (0, y, 640, 200))
+    CAND = prog2(tr(0), tr(280), flags=OWN)
+    def go(y, opener):
+        lines = run(arm + [m19(REC4, bigrec()), m19(16, X(y)), m19(128, CAND), play(0, prog4=16, tag=0x1111), "cost 0", opener,
+                           "own 0", "own 1", "cost 1", "dmg"])
+        own = {int(l.split()[1]): [int(v) for v in l.split()[2:4]] for l in lines if l.startswith("own ")}
+        c = [int(l.split()[2]) for l in lines if l.startswith("cost ")]
+        return rcs(lines)[-1], dmg([l for l in lines if l.startswith("dmg ")])["refReason"], own[0][0], own[1], c
+    print("-- C3 X2 (V1F A-1): the budget's close set at a PLAY or PLAY-AFTER of an OWN program meets by its meeting box")
+    for name, opener in (("a PLAY", play(1, prog4=128, tag=0x2222)), ("a PLAY-AFTER (after an empty slot)", play_after(1, 2, prog4=128))):
+        check(f"{name} of an OWN program whose meeting box (not a track) meets a drawing X, the pair over the cap: taken, X"
+              " closed (rc, reason, X's state, the candidate's state and owns, X's C then the candidate's)",
+              go(200, opener), (0, 0, 0, [1, 1], [5606128, 2818048]))
+        check(f"control, {name} with X meeting the candidate's track 0 itself: taken, X closed", go(150, opener)[:4], (0, 0, 0, [1, 1]))
+
+def x2_removal_checks(check, kf):
+    """V1F B-2.5: three lines removed, the same refusal at the same place — RETARGET's shape on an OWN program with a `new`
+    backdrop or a `new` source (12: the OWN test covers both), and a non-first in-place track (12 at the values: the
+    "only in-place track" loop meets the track itself)."""
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS
+    arm = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf]
+    A, B = (10, 10, 40, 20), (200, 200, 40, 20)
+    def last(cmds):
+        lines = run(arm + cmds + ["dmg"])
+        return rcs(lines)[-1], dmg([l for l in lines if l.startswith("dmg ")])["refReason"]
+    NB = prog2(track([seg2(FILL, 4, kind=5)], BNEW, A), flags=OWN)
+    NS = prog2(track([seg2(DRAW, 4, kind=SRC_NEW, xL=10, xR=10, y=10, lvl0=15, lvl1=15)], 2, A), flags=OWN)
+    PC = lambda area, f1=4096: track([seg2(PIECES, 4, kind=0, src=3, xL=0, xR=0, y=0, dxL=4, dxR=4, lvl0=15, lvl1=15, w1=f1,
+                                           aux0=0x0101)], NONE, area)
+    FL = lambda area: track([seg2(FILL, 4, kind=5)], 2, area)
+    print("-- C3 X2 (V1F B-2.5): the removed lines' refusals, unchanged")
+    check("RETARGET of an OWN program with a `new` backdrop, and with a `new` source: 12 (RETARGET's shape)",
+          [last([m19(16, NB), play(0), retarget(0)]), last([m19(16, NS), play(0), retarget(0)])], [(-1, 12), (-1, 12)])
+    check("an in-place track first, a FILL elsewhere: taken; the in-place track second: 12 (the values); a still one (f1 = 0,"
+          " no later track meets it) second: 12",
+          [last([m19(16, prog2(PC(A), FL(B), flags=OWN)), play(0)]), last([m19(16, prog2(FL(B), PC(A), flags=OWN)), play(0)]),
+           last([m19(16, prog2(FL(B), PC(A, 0), flags=OWN)), play(0)])],
+          [(0, 0), (-1, 12), (-1, 12)])
+
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
 # owning instance open that path must stay byte-for-byte C2's"). Two things are pinned per present: with nothing open
@@ -4481,6 +4536,8 @@ def main():
     f5_budget_checks(check, kf)
     f5_stack_checks(check, kf)
     x1_effects_checks(check, kf)
+    x2_budget_box_checks(check, kf)
+    x2_removal_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

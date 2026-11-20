@@ -132,6 +132,12 @@ typedef struct damage_eval_s {
     uint32_t j;             /* C3 F3: its local step */
 } damage_eval;
 
+/* C3 X2 (FIRMWARE.md §7.4): one piece of a piece row of PIECES layer old that writes a column — its destination columns
+ * [lo, hi) and its horizontal move dx (its source columns [lo - dx, hi - dx)); every one of them lies inside the track's
+ * area (x + w <= 640), so each fits s16. One band's pieces at a time, at most gw <= 64 (§7.4's grid, 12 at the values). */
+#define DMG_PIECES_GW_MAX 64u
+typedef struct { int16_t lo, hi, dx; } damage_piece_cols;
+
 /* C3 (FIRMWARE.md §7.12, F2): one DRAW or REVEAL segment of a record, kept by the walk that opened the instance (or a
  * RETARGET's): the stream position of the first source row any of its steps can show inside its area — a byte offset into
  * the RLE stream and the pixels of that token already passed — the source row it begins, and the stream's length (a
@@ -485,9 +491,11 @@ typedef struct {
     uint8_t  eng_bytetab[256];              /* §7.12's byte table: two pixels a byte through a track's level ramp, built
                                              * per track and step by the copy hook (display task only, under the word) */
     const uint8_t *eng_live_shadow;         /* C3 (§7.3): the shadow pointer present_shadow last published (the ui_task, holding
-                                             * the gate); withdrawn (0) by an armed container destroy (damage_container_destroy,
-                                             * the one new site, under the gate and the engine word) and at mode 11; read by the
-                                             * copy hook under the word — it names a live buffer A whenever it is read */
+                                             * the gate); withdrawn (0) by a container destroy that finds an owner open
+                                             * (damage_container_destroy, the one new site) — under the gate when its take
+                                             * succeeded, without it when the take failed, and under the engine word, or under no
+                                             * word in the guard branch where the claim fails — and at mode 11; read by the copy
+                                             * hook under the word — it names a live buffer A whenever it is read */
     uint8_t  own_q_n;                       /* the queued job's owned rects (§7.3): how many; written by present_shadow (the
                                              * image worker, holding the gate) before the job is published, read once by the
                                              * copy hook's direct path */
@@ -507,6 +515,9 @@ typedef struct {
     uint8_t  disp_stack_seen, disp_spare;
     uint8_t  eng_rowbuf[320];               /* the 320-B row buffer (a 640-px row): PIECES layer old and SHRINK (a source row before it is
                                              * overwritten), the fast DRAW path's scaled draw (a decoded source row) */
+    damage_piece_cols eng_piece[DMG_PIECES_GW_MAX];   /* C3 X2: PIECES layer old's pieces of one band, worked out once a band
+                                             * and read by every destination row of it (384 B a lens; written and read inside
+                                             * one damage_pieces_old call, under the engine word; nothing outlives the call) */
     damage_seg_start eng_start[DMG_ENG_SLOTS + 1u][DMG_ENG_SEGS];   /* F2 (§7.12): per slot, each DRAW/REVEAL segment of a
                                              * record's kept start; row 4 the candidate of the message or fire whose walk
                                              * keeps them, copied into its slot's row when the instance opens (3.75 KiB a
