@@ -2184,6 +2184,23 @@ def ownfree_checks(check, kf):
         alike[lens] = all(c[i][0] == c[i][1] for i in idle)
     check("C3 F1, the first risk: with no instance open every present's framebuffer equals the shadow over the whole panel,"
           " both lenses", alike, {"R": True, "L": True})
+    # C3 F1 (added with the owner, same class): after owners existed — one landed, one closed by a CLOSE, one by a cache
+    # write, one by the stock path — with nothing open every present's framebuffer equals the shadow again, both lenses
+    AREA = (101, 100, 39, 21)
+    PO = prog2(track([seg2(FILL, 4, kind=9)], 2, AREA), flags=OWN)
+    PL = prog2(track([seg2(FILL, 2, kind=9)], 2, (3, 5, 40, 9)), flags=OWN | LAND)
+    after = {}
+    for lens in "RL":
+        cmds = [f"lens {lens}", "tick 1000", "settings " + FC_ACQUIRE.hex(),
+                "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS).hex(), "msg " + kf,
+                m19(16, PO), m19(64, PL), play(0), play(1, prog4=64), "tick 1034", "wake", odd, "crc", close(0), "crc", odd, "crc",
+                play(0), elsewhere, m19(16, PO), hinted, "crc", play(0, prog4=16), "fb 0", odd, "fb 1", odd, "crc",
+                close(0xFF), elsewhere, "crc", "refresh", "crc"]
+        c = crcs(run(cmds))
+        after[lens] = [a == b for a, b in c[1:]]
+    check("C3 F1, the first risk after owners: with every owner ended (LAND, CLOSE, a cache write, the stock path) every"
+          " present's framebuffer equals the shadow, both lenses (a cache write's close takes effect at the next present)",
+          after, {"R": [True] * 6, "L": [True] * 6})
     if OWNFREE_GOLD is None:
         print("  note  OWNFREE_GOLD = " + repr(got))
     else:
