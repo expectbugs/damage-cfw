@@ -120,7 +120,8 @@
  *                    `page 0|1`, `kcount`, `sendfail 0|1`, `sendword`, `bind`, `blist N`, `bentry N`, `loc N`, `ctxany`,
  *                    `bindseq N`, `door HEX`, `doorword` — each described where it is handled (host/README.md lists them)
  *   C3 F1 (Damage FIRMWARE.md §7.3): `own N` (slot N's owns mark, version, record flags, owned rect), `pfail` (present_shadow's
- *                    next claim fails), `snapdoor HEX` (a request between the owned rects' snapshot and the job's publication)
+ *                    next claim fails), `snapdoor HEX` (a request between the owned rects' snapshot and the job's publication),
+ *                    `visits` (the output pixels the engine's renderers visited since the last ask; then reset)
  * Every message the patch code sends answers "send TYPE SID HEX" — from the RIGHT lens
  * only: the stock senders refuse on the left lens (FUN_00475b14 -> FUN_0046f258 -> 8), and
  * so does h_send, so a test sees what the phone would.
@@ -180,6 +181,7 @@ extern void (*volatile host_word_door)(void);   /* damage_input.c, host only: ru
 extern volatile uint32_t host_present_claim_fail;   /* zlib_glue.c, host only (C3): present_shadow's claim fails once */
 extern void (*volatile host_snap_door)(void);       /* zlib_glue.c, host only (C3): run between the rects' snapshot and the publication */
 uint32_t host_own(uint32_t n, uint32_t *out);
+extern volatile uint32_t host_visits;               /* damage_draw.c, host only (C3): output pixels the renderers visited */
 int damage_input_hook(const uint8_t *record, uint32_t len);   /* damage_input.c: the patched site's target */
 
 /* ---- fixed regions (addresses from the patch sources) ---- */
@@ -845,6 +847,9 @@ int main(void) {
             /* C3 F1: a request run between present_shadow's snapshot of the owned rects and the job's publication */
             if (!unhex(line + 9, snap_msg, sizeof snap_msg, &snap_len)) { printf("error snapdoor hex\n"); continue; }
             host_snap_door = h_snap_door;
+        } else if (!strncmp(line, "visits", 6)) {
+            printf("visits %u\n", host_visits);          /* C3 F1: since the last ask, then reset */
+            host_visits = 0;
         } else if (!strncmp(line, "pfail", 5)) {
             host_present_claim_fail = 1;                 /* C3 F1: present_shadow's next claim fails (a whole copy, 33 + 1) */
         } else if (!strncmp(line, "own ", 4)) {

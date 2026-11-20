@@ -2127,6 +2127,27 @@ def owned_fire_checks(check, kf):
     check("a report-only tap fire with an owner in its slot is not tested (outcome 0, no fields 10-14), and closes nothing",
           (a115(lines), owns(lines)), ([applied(1, RING, TAP, 2000, entry=4).split()[3]], [[1, 1]]))
 
+# ---- C3 F1 (Damage FIRMWARE.md §7.12): renderers visit only the output pixels inside their area (a counting door) ----
+def clip_checks(check, kf):
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    WREC = bytes([40, 0, 4, 0]) + rle1([15] * 160)                      # a 40x4 record of level 15, at off4 4
+    arm = lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE).hex(), "msg " + kf, m19(4, WREC)]
+    A = (10, 10, 8, 6)
+    def visits(lines): return [int(l.split()[1]) for l in lines if l.startswith("visits ")]
+    def fpx(lines): return [l.split()[1] for l in lines if l.startswith("fpx ")]
+    print("-- C3 F1: renderers clipped to their area before they walk (§7.12)")
+    SC = prog(track([seg(DRAW, 2, src=4, xL=0, y=0, lvl0=15, lvl1=15, h0=600, h1=2048)], 2, A))   # 40 wide, 600..2048 rows tall
+    UN = prog(track([seg(DRAW, 2, src=4, xL=-20, y=8, lvl0=15, lvl1=15)], 2, A))                   # 40 wide over an 8-wide area
+    for name, pr, n in (("a scaled DRAW 40 px wide and 600..2048 rows tall", SC, 48 + 48),
+                        ("an unscaled DRAW 40 px wide, 2 of its rows inside", UN, 48 + 2 * 8)):
+        lines = run(arm + [m19(16, pr), "tick 1000", "visits", play(0), "visits", "fpx 10 10 8 6", "tick 1034", "visits", "wake",
+                           "visits"])
+        v = visits(lines)
+        check(f"{name} over an 8x6 area: a paint visits the area's 48 pixels for the backdrop and, for the draw, only its output"
+              " pixels inside the area — the PLAY (END into the shadow, then step 1) twice, a step once", (v[1], v[3]), (2 * n, n))
+    lines = run(arm + [m19(16, SC), "tick 1000", play(0), "fpx 10 10 8 6"])
+    check("the scaled draw covers the area (15 over the backdrop's 2)", fpx(lines), ["f" * 48])
+
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
 # owning instance open that path must stay byte-for-byte C2's"). Two things are pinned per present: with nothing open
@@ -2727,6 +2748,7 @@ def main():
     own_checks(check, kf)
     new_checks(check, kf)
     owned_fire_checks(check, kf)
+    clip_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

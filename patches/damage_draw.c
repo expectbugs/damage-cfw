@@ -175,6 +175,16 @@ static int damage_image1_at(customCfwContext *ctx, uint32_t off, cfw_cached_imag
 
 /* ---- the clip and the rendering --------------------------------------------------------- */
 
+/* C3 (Damage FIRMWARE.md §7.12): every renderer clips its output rect to its area before it walks it. A host-only door
+ * counts the output pixels each renderer visits (`visits`), so a host pin can show that a draw larger than its area
+ * visits none outside it. Nothing on the glasses: the glasses build is byte-identical without it. */
+#ifdef CFW_HOST
+volatile uint32_t host_visits;
+#define DMG_HOST_VISIT(n) (host_visits += (uint32_t)(n))
+#else
+#define DMG_HOST_VISIT(n) ((void)0)
+#endif
+
 /* The area a v2 draw may touch: the panel, cut down by the batch's clip when one is set.
  * Right and bottom are exclusive. */
 typedef struct { int32_t l, t, r, b; } damage_clip;
@@ -204,7 +214,8 @@ static uint8_t damage_get_nibble(const uint8_t *shadow, uint32_t stride, int32_t
 
 /* Render a validated run stream of `width` x `height` pixels at (x0, y0), clipped to `c`.
  * Transparency tests the source level before the LUT, as the v1 renderer does. Runs that
- * fall outside the clip are skipped a row at a time. */
+ * fall outside the clip are skipped a row at a time; C3 (§7.12): each run is cut to the clip's columns before its
+ * pixels are written, so no output pixel outside the clip is visited. */
 static void damage_render_runs(uint8_t *shadow, uint32_t stride, const damage_clip *c,
                                int32_t x0, int32_t y0, const uint8_t *rle, uint32_t rle_len,
                                uint32_t width, uint32_t height, const uint8_t *lut, int transparent) {
@@ -223,9 +234,9 @@ static void damage_render_runs(uint8_t *shadow, uint32_t stride, const damage_cl
             uint32_t room = width - (uint32_t)x;         /* pixels left in this image row */
             uint32_t take = count < room ? count : room;
             if (!skip && py >= c->t && py < c->b) {
-                int32_t px = x0 + x;
-                for (uint32_t i = 0; i < take; i++, px++)
-                    if (px >= c->l && px < c->r) damage_put_nibble(shadow, stride, px, py, mapped);
+                int32_t px = x0 + x, lo = px > c->l ? px : c->l, hi = px + (int32_t)take < c->r ? px + (int32_t)take : c->r;
+                if (lo < hi) DMG_HOST_VISIT(hi - lo);
+                for (int32_t q = lo; q < hi; q++) damage_put_nibble(shadow, stride, q, py, mapped);
             }
             count -= take;
             x += (int32_t)take;
@@ -243,15 +254,18 @@ static uint32_t damage_scale_row(uint32_t r, uint32_t h, uint32_t H) {
 /* A validated run stream of `width` x `height` pixels drawn H rows tall at (x0, y0), clipped to `c`, columns as
  * stored, transparency on the source level before the LUT as damage_render_runs. The stream is read front to back
  * once: a source row no output row takes is passed over, and one that several take is read again from its start
- * for each. No row buffer, so the copy hook's stack (the engine's scaled DRAW) does not grow by a row. */
+ * for each. No row buffer, so the copy hook's stack (the engine's scaled DRAW) does not grow by a row. C3 (§7.12): the
+ * output rows are cut to the clip's rows and each run to its columns before they are walked — no output pixel outside
+ * the clip is visited, whatever H. */
 static void damage_render_scaled(uint8_t *shadow, uint32_t stride, const damage_clip *c,
                                  int32_t x0, int32_t y0, const uint8_t *rle, uint32_t rle_len,
                                  uint32_t width, uint32_t height, uint32_t H, const uint8_t *lut, int transparent) {
     uint32_t pos = 0, left = 0, sy = 0;      /* source row sy starts with `left` pixels of the token before pos */
     uint8_t color = 0;
-    for (uint32_t r = 0; r < H; r++) {
+    uint32_t r0 = y0 < c->t ? (uint32_t)(c->t - y0) : 0u, r1 = H;      /* the output rows inside the clip */
+    if (y0 + (int32_t)H > c->b) r1 = c->b > y0 ? (uint32_t)(c->b - y0) : 0u;
+    for (uint32_t r = r0; r < r1; r++) {
         int32_t py = y0 + (int32_t)r;
-        if (py >= c->b) return;
         uint32_t want = damage_scale_row(r, height, H);
         uint32_t skip = (want - sy) * width;   /* the rows before it (the map never goes back) */
         while (skip) {
@@ -266,7 +280,6 @@ static void damage_render_scaled(uint8_t *shadow, uint32_t stride, const damage_
             skip -= take;
         }
         sy = want;
-        if (py < c->t) continue;
         uint32_t p = pos, l = left, x = 0;
         uint8_t col = color;
         while (x < width) {
@@ -279,9 +292,9 @@ static void damage_render_scaled(uint8_t *shadow, uint32_t stride, const damage_
             uint32_t take = l < width - x ? l : width - x;
             if (!(transparent && col == 0)) {
                 uint8_t mapped = lut[col];
-                int32_t px = x0 + (int32_t)x;
-                for (uint32_t i = 0; i < take; i++, px++)
-                    if (px >= c->l && px < c->r) damage_put_nibble(shadow, stride, px, py, mapped);
+                int32_t px = x0 + (int32_t)x, lo = px > c->l ? px : c->l, hi = px + (int32_t)take < c->r ? px + (int32_t)take : c->r;
+                if (lo < hi) DMG_HOST_VISIT(hi - lo);
+                for (int32_t q = lo; q < hi; q++) damage_put_nibble(shadow, stride, q, py, mapped);
             }
             x += take;
             l -= take;

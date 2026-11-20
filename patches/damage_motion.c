@@ -882,6 +882,7 @@ static void damage_motion_fill(uint8_t *buf, const damage_clip *c, int32_t l, in
     uint8_t pair = (uint8_t)(level * 0x11u);
     for (int32_t y = t; y < b; y++) {
         int32_t x = l;
+        if (l < r) DMG_HOST_VISIT(r - l);
         if (x < r && (x & 1)) { damage_put_nibble(buf, DMG_STRIDE, x, y, level); x++; }
         uint8_t *row = buf + (uint32_t)y * DMG_STRIDE;
         while (x + 1 < r) { row[(uint32_t)x >> 1] = pair; x += 2; }
@@ -890,17 +891,19 @@ static void damage_motion_fill(uint8_t *buf, const damage_clip *c, int32_t l, in
 }
 
 /* Tight packed rows (w+1)/2 bytes, high nibble first, drawn at (x0, y0) inside `c`: through `lut`
- * (0 = as stored), the transparency tested on the source nibble. The `self` source and backdrop. */
+ * (0 = as stored), the transparency tested on the source nibble. The `self` source and backdrop. C3 (§7.12): the rows
+ * and columns cut to the clip before they are walked. */
 static void damage_motion_blit(uint8_t *buf, const damage_clip *c, int32_t x0, int32_t y0, const uint8_t *rows,
                                uint32_t w, uint32_t h, const uint8_t *lut, int transparent) {
     uint32_t rb = (w + 1u) >> 1;
-    for (uint32_t r = 0; r < h; r++) {
-        int32_t py = y0 + (int32_t)r;
-        if (py < c->t || py >= c->b) continue;
-        const uint8_t *row = rows + r * rb;
-        for (uint32_t q = 0; q < w; q++) {
-            int32_t px = x0 + (int32_t)q;
-            if (px < c->l || px >= c->r) continue;
+    int32_t r0 = c->t - y0 > 0 ? c->t - y0 : 0, r1 = c->b - y0 < (int32_t)h ? c->b - y0 : (int32_t)h;
+    int32_t q0 = c->l - x0 > 0 ? c->l - x0 : 0, q1 = c->r - x0 < (int32_t)w ? c->r - x0 : (int32_t)w;
+    for (int32_t r = r0; r < r1; r++) {
+        int32_t py = y0 + r;
+        const uint8_t *row = rows + (uint32_t)r * rb;
+        if (q0 < q1) DMG_HOST_VISIT(q1 - q0);
+        for (int32_t q = q0; q < q1; q++) {
+            int32_t px = x0 + q;
             uint8_t v = (q & 1u) ? (uint8_t)(row[q >> 1] & 0x0fu) : (uint8_t)(row[q >> 1] >> 4);
             if (transparent && v == 0u) continue;
             damage_put_nibble(buf, DMG_STRIDE, px, py, lut ? lut[v] : v);
@@ -942,6 +945,7 @@ static void damage_new_draw(uint8_t *buf, const damage_clip *c, int32_t x, int32
         const uint8_t *s = shadow + (uint32_t)((int32_t)a[1] + Y - y) * DMG_STRIDE;
         uint8_t *d = buf + (uint32_t)Y * DMG_STRIDE;
         int32_t X = X0;
+        if (X0 < X1) DMG_HOST_VISIT(X1 - X0);
         if (X < X1 && (X & 1)) { damage_new_pixel(buf, s, X, Y, X + off, bt, transparent); X++; }
         for (; X + 1 < X1; X += 2) {
             uint32_t sx = (uint32_t)(X + off);
