@@ -3040,6 +3040,18 @@ def f4_checks(check, kf):
     check("a second CELLS segment of the same font with another alphabet walks that alphabet's glyphs: code 72's record (its"
           " stream runs out) is 5; with code 66 (walked by the first) taken (F4 walked an alphabet only at a font's first meeting)",
           got, [5, 0])
+    bad72 = [m19(2496, bytes([5, 5]) + rle1([1, 1, 1])), m19(4096 // 4, _font(ent2))]
+    check("a RAIN record's alphabet with n 0 is 5; one naming code 72 (its record's stream runs out) is 5; a cell whose old or"
+          " new code is 72 is 5 (F5's sweep: each answer of these walks read, not only made) — each program also eases a level to"
+          " 16, so a walk that took the record shows as the values' 12 and nothing is drawn",
+          [plays([RN(lvl1=16)], [rr(a4=6700 // 4), m19(6700 // 4, bytes([0, 0, 0, 0]))])[0],
+           plays([RN(lvl1=16)], bad72 + [rr(a4=6700 // 4), m19(6700 // 4, _alpha([65, 72]))])[0],
+           plays([CEL(lvl1=16)], bad72 + [tbl(), one(C0[:5] + (72,) + C0[6:])])[0],
+           plays([CEL(lvl1=16)], bad72 + [tbl(), one(C0[:6] + (72,) + C0[7:])])[0]],
+          [5, 5, 5, 5])
+    lines = run(arm + good + [m19(16, CEL()), play(0), "inst 0", retarget(0), "dmg", "inst 0"])
+    check("a RETARGET of a bound GLYPHS program is 12 (§7.2's shape rule), the instance as it was",
+          (dmg([l for l in lines if l.startswith("dmg ")])["refReason"], len({tuple(l.split()[2:11]) for l in lines if l.startswith("inst ")}) == 1), (12, True))
     lines = run(arm + good + [m19(16, CEL()), "tick 1000", play(0), "inst 0", m19(8192 // 4, _glyph(5, 7, glyph_pixels(65))), "inst 0"])
     st = [int(l.split()[2]) for l in lines if l.startswith("inst ")]
     check("a cache write over one glyph record the instance read closes it (close-on-meet over the read range)", st, [1, 0])
@@ -3330,6 +3342,14 @@ def f5_draw_checks(check, kf):
           " aux0 substituted (pref 16) past the record 5",
           plays([D(aux0=2, aux1=4), D(aux0=3, aux1=4), D(aux0=1), D(), D(aux1=4, pref0=pref(16, 1))]) +
           [0], [0, 5, 5, 0, 0, 0])
+    NW = lambda **kw: prog2(track([seg2(DRAW, 4, kind=SRC_NEW, xL=12, y=12, lvl0=15, lvl1=15, **kw)], 2, A), flags=OWN)
+    check("a DRAW of `new` with a window (aux0 1, aux1 2; or aux1 alone) is 5 (§7.5: kinds 2 and 4); without one taken",
+          plays([NW(aux0=1, aux1=2), NW(aux1=2), NW()]), [5, 5, 0])
+    lines = run(arm + [m19(REC4, REC), m19(16, D(aux0=1, aux1=4, pref0=pref(16, 0))), play(0, P=(1, 0, 0, 0)), "inst 0",
+                       retarget(0, P=(3, 0, 0, 0)), "dmg", "inst 0"])
+    check("a RETARGET whose new P moves a window past its record (aux0 1 -> 3, aux1 4 of 6) is 5 at its walk, the instance as it"
+          " was", (dmg([l for l in lines if l.startswith("dmg ")])["refReason"], [l.split()[2:6] for l in lines if l.startswith("inst ")]),
+          (5, [["1", "4", "1", "0"]] * 2))
     check("W: 0 -> 5 and 5 -> 0 12, 1 -> 2049 12, 1 -> 2048 taken; `self` with w0/w1 12; REVEAL with w0 5; a table driving W"
           " to 0 12", plays([D(w0=0, w1=5), D(w0=5, w1=0), D(w0=1, w1=2049), D(w0=1, w1=2048),
                              prog2(track([seg2(DRAW, 4, kind=SRC_SELF, xL=12, y=12, lvl0=15, lvl1=15, w0=4, w1=4)], 2, A)),
