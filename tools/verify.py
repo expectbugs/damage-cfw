@@ -657,6 +657,22 @@ INPUT_DISPATCH = 0x00442D87   # FUN_00442D86, the stock input dispatcher, Thumb 
 UI_TASK_STACK = 0xC000        # V: the ui_task FUN_004437E0's stack, attr 0x0075378C, created at 0x00444842 (§5.2)
 UI_TASK_FRAME = 40            # V: its frame at the dispatcher's call, `push.w {r1-r9, lr}` at 0x004437E0 (read with
                               # research/fwread.py dis); I: no sp move between it and 0x00443FB0 (not walked)
+# C3 X2 (C3-decisions U, carried item 2): the one new site's function on the ui_task, walked as the input hook is. Every
+# call of evenhub_container_list_destroy FUN_00493D02 (the site's function) lies under one stock function, the EvenHub
+# event handler at 0x004E1490 (its address held only in the record at 0x006A4528: it is reached through a register).
+# Read with research/fwread.py dis/calls/refs (2026-11-20), each frame at its call — push (and sub sp) at the entry, no
+# other sp move before the call: 0x004E1490 56 B (push.w 7 regs, sub sp #0x1c) at 0x004E16EC -> 0x00496544 80 B (push.w 7
+# regs, sub sp #0x34; the shutdown and timeout-page handler, its own calls at 0x00496BA6/0x00496D2E) at 0x00496BB2 ->
+# 0x004955B4 3,480 B (push.w 7 regs, sub.w sp #0xd00, sub sp #0x7c; the page create) at 0x0049575E -> FUN_00493AB6 24 B
+# (push 6 regs) at 0x00493B0E -> FUN_00493D02 32 B (push 8 regs) at the site 0x00493DAC: 3,672 B, the deepest of its
+# paths (0x004E1490 -> FUN_00493D02 directly 88; -> 0x00496544 -> it 168; -> 0x00494BEC 3,480 -> 0x00493BDC 24 -> it
+# 3,592). V for those frames. NOT counted (I, not read): the ui_task's frames above 0x004E1490 — whatever calls it
+# through the register; the check below prints the room the ui_task's stack leaves them.
+DESTROY_FN = "damage_container_destroy"
+DESTROY_SITE_FRAME = 3672
+UI_TASK_ROOTS = ((INPUT_HOOK, UI_TASK_FRAME, "its frame at the site"),
+                 (DESTROY_FN, DESTROY_SITE_FRAME, "the stock frames from the EvenHub event handler 0x004E1490 to the site "
+                                                  "(the frames above that handler, reached through a register, not read)"))
 
 def new_site_problems(new_runs, named):
     """C2 F2: (the new code sites not named in `named`, the names `named` holds that are not new sites) — run addresses."""
@@ -1220,6 +1236,26 @@ def static_chain(f, calls, fr, memo=None, onpath=None):
     memo[f] = (size + best[0], [f"{f} {size}"] + best[1])
     return memo[f]
 
+def ui_task_check(r, calls, fr, flows, walk, named, roots=None):
+    """Step 7 on the ui_task (C2 F2; C3 X2, C3-decisions U): each Damage root that runs there — the input hook, and the one
+    new site's damage_container_destroy — with its Damage chain and the stock code it calls at a constant address walked as
+    the copy hook's is (a stock function it tail-calls counted inside its frame, which is more than it uses: a tail call
+    releases the frame first), against the ui_task's stack less the stock frames above its site and the exception frames.
+    `walk` makes a fresh stock walk per root (None: no stock code walked, the self-test's plants); `named` the records'
+    entries (RECORD_CALLS)."""
+    for root, above, what in (UI_TASK_ROOTS if roots is None else roots):
+        if root not in fr:
+            r.check(f"{root} has a frame in the build", False, "no -fstack-usage frame"); continue
+        w = damage_worst(root, calls, fr, flows, walk() if walk else None, named)
+        total = above + w[0] + EXC_FRAMES
+        r.note(f"{root} with the stock code it calls at a constant address walked: {w[0]} B = " + " -> ".join(w[1])
+               + f"; {len(w[2])} stock sites listed, not followed; the ui_task's stack leaves {UI_TASK_STACK - total} B "
+               "for any frame this total does not count")
+        r.check(f"{root}'s walked depth on the ui_task: {above} B {what} + {w[0]} B + {EXC_FRAMES} exception frames = "
+                f"{total} B <= 0x{UI_TASK_STACK:x} (the frames V: C3-decisions M), every call through a register in its "
+                f"Damage code walked ({len(w[3])} not)", total <= UI_TASK_STACK and not w[3],
+                (f"{total - UI_TASK_STACK} B over; " if total > UI_TASK_STACK else "") + "; ".join(w[3]))
+
 def stack_check(b, r):
     fr = frames(b["su"])
     dis = parse_dis(b["dis"])
@@ -1337,20 +1373,8 @@ def stack_check(b, r):
                     f"{EXC_FRAMES} exception frames (V, read on the installed image: C3-decisions M), every call through a register in "
                     f"its Damage code walked ({len(dw[3])} not)", dw[0] <= bound and not dw[3],
                     (f"{dw[0] - bound} B over; " if dw[0] > bound else "") + "; ".join(dw[3]))
-        # C2 F2: the input hook on the ui_task (§6.2): its Damage chain and the stock code it calls at a constant address
-        # walked as the copy hook's is — the stock dispatcher it tail-calls counted inside the hook's frame, which is
-        # more than it uses (a tail call releases the frame first) — against the ui_task's stack less its frame at the site
-        if INPUT_HOOK not in fr:
-            r.check(f"{INPUT_HOOK} has a frame in the build", False, "no -fstack-usage frame")
-        else:
-            iw = damage_worst(INPUT_HOOK, calls, fr, flows, StockWalk(code), record_calls(code))
-            total = UI_TASK_FRAME + iw[0] + EXC_FRAMES
-            r.note(f"{INPUT_HOOK} with the stock code it calls at a constant address walked: {iw[0]} B = " + " -> ".join(iw[1])
-                   + f"; {len(iw[2])} stock sites listed, not followed")
-            r.check(f"{INPUT_HOOK}'s walked depth on the ui_task: {UI_TASK_FRAME} B its frame at the site + {iw[0]} B + "
-                    f"{EXC_FRAMES} exception frames = {total} B <= 0x{UI_TASK_STACK:x} (the frames V: C3-decisions M), every "
-                    f"call through a register in its Damage code walked ({len(iw[3])} not)", total <= UI_TASK_STACK and not iw[3],
-                    (f"{total - UI_TASK_STACK} B over; " if total > UI_TASK_STACK else "") + "; ".join(iw[3]))
+        # C2 F2: the input hook on the ui_task (§6.2); C3 X2: and the destroy site's function (§7.3)
+        ui_task_check(r, calls, fr, flows, lambda: StockWalk(code), record_calls(code))
         r.note(f"the stock walk decoded {len(code.insn):,} instructions in {code.decodes} windows")
     except (RuntimeError, KeyError, subprocess.CalledProcessError, OSError) as exc:
         r.check("the engine thread's stack walk", False, f"{type(exc).__name__}: {exc}")
@@ -2480,6 +2504,23 @@ def selftest():
     fr[ENGINE_FN] = (96 + 1024, "static")
     t("C2 F2: step 7: a planted 1 KiB array in damage_engine_present takes it past (the check FAILS)",
       static_chain(ENGINE_FN, calls, fr)[0] <= STOCK_COPY_CHAIN, False)
+    # C3 X2 (C3-decisions U): step 7 walks the destroy site's root on the ui_task as it walks the input hook — on the
+    # candidate's frames it passes; with a 48 KiB array planted under it (in damage_motion_send) the check FAILS, which
+    # it cannot if the root is not walked
+    class Quiet(Report):
+        def check(self, label, ok, detail=""):
+            if not ok: self.fails.append(label)
+        def note(self, text): pass
+    fr = {INPUT_HOOK: (40, "static"), DESTROY_FN: (32, "static"), "damage_motion_send_ui": (24, "static"),
+          "damage_motion_send": (96, "static"), "damage_send_package": (40, "static")}
+    calls = {DESTROY_FN: {"damage_motion_send_ui"}, "damage_motion_send_ui": {"damage_motion_send"},
+             "damage_motion_send": {"damage_send_package"}}
+    q = Quiet(); ui_task_check(q, calls, fr, {}, None, {})
+    t("C3 X2: step 7: the ui_task roots (the input hook, damage_container_destroy) on the candidate's frames pass", q.fails, [])
+    fr["damage_motion_send"] = (96 + 0xC000, "static")
+    q = Quiet(); ui_task_check(q, calls, fr, {}, None, {})
+    t("C3 X2: step 7: a 48 KiB array planted under damage_container_destroy FAILS its ui_task check (the root is walked)",
+      [f.split("'")[0] for f in q.fails], [DESTROY_FN])
     header_selftest(t)
     print(f"selftest: {sum(ok)} of {len(ok)} pass")
     return 0 if all(ok) else 1
