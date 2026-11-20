@@ -916,11 +916,60 @@ static int32_t damage_motion_anchor(uint32_t anchor, int32_t h, int32_t H) {
     return 0;
 }
 
-/* One source (a record, the capture, a level) at (x, y) inside `c`; a scaled DRAW's (e->H, C2; its source is always a
- * record, §6.6) H rows tall at its anchor. Returns the rows it is drawn tall (a DRAW's restart state, §5.5). */
+/* C3 (§7.12): the 256-entry byte table of a 16-entry LUT — byte b maps to lut[b >> 4] << 4 | lut[b & 15] — built per
+ * track and step into the context (256 B a lens; the display task's, under the word). */
+static const uint8_t *damage_bytetab(customCfwContext *ctx, const uint8_t *lut) {
+    for (uint32_t i = 0; i < 256u; i++) ctx->eng_bytetab[i] = (uint8_t)((lut[i >> 4] << 4) | lut[i & 15u]);
+    return ctx->eng_bytetab;
+}
+
+/* C3 (§7.3, §7.12): the source `new` — this lens's track area a (l, t, w, h) of the shadow, a w x h source whose pixel
+ * (c, r) is the shadow's (l + c, t + r) — drawn at (x, y) inside `c`: only the output pixels inside the clip are visited;
+ * two pixels a byte through the byte table `bt` (0: as stored), transparency by a mask from the source byte (a source
+ * pixel of 0 is not drawn), an odd offset between the source and the output by combining two source bytes, a nibble at
+ * each odd edge through the byte table's low half (bt[v] & 15 = lut[v]). The pixels are the per-pixel definition's. */
+static void damage_new_pixel(uint8_t *buf, const uint8_t *s, int32_t X, int32_t Y, int32_t sx, const uint8_t *bt, int transparent) {
+    uint8_t v = (sx & 1) ? (uint8_t)(s[(uint32_t)sx >> 1] & 0x0Fu) : (uint8_t)(s[(uint32_t)sx >> 1] >> 4);
+    if (transparent && v == 0u) return;
+    damage_put_nibble(buf, DMG_STRIDE, X, Y, bt ? (uint8_t)(bt[v] & 0x0Fu) : v);
+}
+static void damage_new_draw(uint8_t *buf, const damage_clip *c, int32_t x, int32_t y, const uint8_t *shadow,
+                            const uint16_t *a, const uint8_t *bt, int transparent) {
+    int32_t X0 = x > c->l ? x : c->l, X1 = x + (int32_t)a[2] < c->r ? x + (int32_t)a[2] : c->r;
+    int32_t Y0 = y > c->t ? y : c->t, Y1 = y + (int32_t)a[3] < c->b ? y + (int32_t)a[3] : c->b;
+    int32_t off = (int32_t)a[0] - x;                     /* the source column of output column X: X + off */
+    for (int32_t Y = Y0; Y < Y1; Y++) {
+        const uint8_t *s = shadow + (uint32_t)((int32_t)a[1] + Y - y) * DMG_STRIDE;
+        uint8_t *d = buf + (uint32_t)Y * DMG_STRIDE;
+        int32_t X = X0;
+        if (X < X1 && (X & 1)) { damage_new_pixel(buf, s, X, Y, X + off, bt, transparent); X++; }
+        for (; X + 1 < X1; X += 2) {
+            uint32_t sx = (uint32_t)(X + off);
+            uint8_t sb = (sx & 1u) ? (uint8_t)((s[sx >> 1] << 4) | (s[(sx + 1u) >> 1] >> 4)) : s[sx >> 1];
+            uint8_t v = bt ? bt[sb] : sb;
+            if (transparent) {
+                uint8_t m = (uint8_t)(((sb & 0xF0u) ? 0xF0u : 0u) | ((sb & 0x0Fu) ? 0x0Fu : 0u));
+                v = (uint8_t)((v & m) | (d[(uint32_t)X >> 1] & (uint8_t)~m));
+            }
+            d[(uint32_t)X >> 1] = v;
+        }
+        if (X < X1) damage_new_pixel(buf, s, X, Y, X + off, bt, transparent);
+    }
+}
+
+/* One source (a record, the capture, a level; C3: `new`) at (x, y) inside `c`; a scaled DRAW's (e->H, C2; its source is
+ * always a record, §6.6) H rows tall at its anchor. Returns the rows it is drawn tall (a DRAW's restart state, §5.5). */
 static int32_t damage_motion_source(customCfwContext *ctx, const damage_track *tr, const damage_eval *e, uint8_t *buf,
-                                    const damage_clip *c, int32_t x, int32_t y, const uint8_t *lut, int transparent) {
+                                    const damage_clip *c, int32_t x, int32_t y, const uint8_t *lut, int transparent,
+                                    const uint8_t *shadow, uint32_t lens) {
     const damage_seg *g = &e->g;
+    if (g->kind == DMG_SRC_NEW) {
+        /* C3: a DRAW through the byte table built from its level ramp; a REVEAL (no LUT: `lut` 0) as stored, a byte copy at
+         * the same place. Unscaled only in this stage (F1's limit at the walk). `shadow` is never 0 for an owner (the
+         * hook's guard); an END never paints `new` (an OWN program writes none) */
+        if (shadow) damage_new_draw(buf, c, x, y, shadow, tr->area[lens], lut ? damage_bytetab(ctx, lut) : 0, transparent);
+        return tr->area[lens][3];
+    }
     if (g->kind == DMG_SRC_RECORD) {
         damage_image2 img;
         if (!damage_image2_at(ctx, (uint32_t)g->src * 4u, &img)) return 0;   /* validated, and closed if overwritten */
@@ -946,7 +995,6 @@ static int32_t damage_motion_source(customCfwContext *ctx, const damage_track *t
  * kept (`last`, the copy hook's; a RETARGET restarts from it). */
 static void damage_motion_paint(customCfwContext *ctx, damage_instance *in, uint8_t *buf, const uint8_t *shadow, uint32_t k,
                                 uint32_t lens, int record) {
-    (void)shadow;   /* C3: the source and the backdrop `new` read it (build 4) */
     for (uint32_t t = 0; t < in->tracks; t++) {
         damage_track *tr = &in->track[t];
         const uint16_t *a = tr->area[lens];
@@ -955,6 +1003,8 @@ static void damage_motion_paint(customCfwContext *ctx, damage_instance *in, uint
         if (tr->backdrop <= 15u) damage_motion_fill(buf, &c, c.l, c.t, c.r, c.b, tr->backdrop);
         else if (tr->backdrop == DMG_BACK_SELF)
             damage_motion_blit(buf, &c, c.l, c.t, ctx->texture_cache + (uint32_t)tr->cap4 * 4u, a[2], a[3], 0, 0);
+        else if (tr->backdrop == DMG_BACK_NEW && shadow)                 /* C3 (§7.3): the shadow's own area, a byte copy */
+            damage_copy_rect(buf, shadow, c.l, c.t, c.r, c.b);
         damage_eval e;
         if (!damage_motion_eval(ctx, in, t, k, &e)) continue;
         const damage_seg *g = &e.g;
@@ -964,7 +1014,7 @@ static void damage_motion_paint(customCfwContext *ctx, damage_instance *in, uint
         } else if (g->verb == DMG_VERB_DRAW) {
             uint8_t lut[16];
             cfw_texture_make_lut((uint8_t)((g->opt & DMG_OPT_DRAW) | (uint32_t)e.lvl), lut);
-            rows = damage_motion_source(ctx, tr, &e, buf, &c, x, y, lut, (g->opt & CFW_TEXTURE_OPT_TRANSPARENT) != 0);
+            rows = damage_motion_source(ctx, tr, &e, buf, &c, x, y, lut, (g->opt & CFW_TEXTURE_OPT_TRANSPARENT) != 0, shadow, lens);
         } else {
             /* REVEAL: wipe — the source at rest, visible in the e rows or columns at its edge; slide — moved
              * in from the edge by F - e, visible in the same window */
@@ -980,7 +1030,8 @@ static void damage_motion_paint(customCfwContext *ctx, damage_instance *in, uint
             else           { if (lo > w.l) w.l = lo; if (hi < w.r) w.r = hi; }
             uint8_t ident[16];
             cfw_texture_make_lut(0x0fu, ident);           /* the source as stored: REVEAL has no level (§5.4) */
-            if (w.l < w.r && w.t < w.b) damage_motion_source(ctx, tr, &e, buf, &w, x, y, ident, 0);
+            if (w.l < w.r && w.t < w.b)
+                damage_motion_source(ctx, tr, &e, buf, &w, x, y, g->kind == DMG_SRC_NEW ? 0 : ident, 0, shadow, lens);
         }
         if (record) {
             tr->last.x[0] = e.x[0]; tr->last.x[1] = e.x[1]; tr->last.y = e.y;

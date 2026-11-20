@@ -2011,6 +2011,81 @@ def own_checks(check, kf):
            int([l for l in lines if l.startswith("engstat")][0].split()[8]), dmg(lines)["directActive"]),
           ("1", True, 0, "3" * 70, 1, 0))
 
+# ---- C3 F1 (Damage FIRMWARE.md §7.3, §7.12): the source and the backdrop `new` — against a per-pixel model of the text ----
+def new_checks(check, kf):
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    arm = lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS).hex(), "msg " + kf]
+    # a varied shadow: 47 stripes 1..3 px wide at odd and even x, each starting a row lower, levels 0..15 (0 included)
+    stripes = [bytes([21]) + rect(60 + 3 * i + (i % 2), 60 + (i % 5), 1 + i % 3, 70) + bytes([(i * 7) % 16]) for i in range(47)]
+    rows = [bytes([21]) + rect(60, 100 + 2 * j, 150, 1) + bytes([(j * 5 + 3) % 16]) for j in range(6)]
+    paint = "msg " + batch_hex(*(stripes + rows))
+    A = (81, 70, 57, 41)                                               # an odd left edge and an odd width
+    l, t, w, h = A
+    rd = "fpx %d %d %d %d" % A
+    def val(lines, word): return [x.split()[1] for x in lines if x.startswith(word + " ")]
+    def grid(sx): return [list(sx[r * w:(r + 1) * w]) for r in range(h)]
+    def lutf(opt, lvl): return [((15 - i if opt & 0x20 else i) * lvl) // 15 for i in range(16)]
+    def model(back, S, x, y, lut, transparent, win=None, grid0=None):
+        """the area after one step: the backdrop (a level, or `new`: the shadow), then `new` (S, the area's own shadow pixels)
+        drawn at (x, y) through `lut` (None: as stored), transparency on the source level, clipped to the area (and `win`)"""
+        F = [list(r) for r in S] if back == "new" else [["%x" % back] * w for _ in range(h)]
+        cl, ct, cr, cb = win or (l, t, l + w, t + h)
+        for Y in range(max(y, ct, t), min(y + h, cb, t + h)):
+            for X in range(max(x, cl, l), min(x + w, cr, l + w)):
+                v = int(S[Y - y][X - x], 16)
+                if transparent and v == 0: continue
+                F[Y - t][X - l] = "%x" % (lut[v] if lut else v)
+        return "".join("".join(r) for r in F)
+    def ease(v0, d, k, n=4): return v0 + ((d * (4096 * k // n) + 2048) >> 12)
+    def DN(dx, dy, opt, lvl0, lvl1, back=5):
+        return prog2(track([seg2(DRAW, 4, kind=SRC_NEW, xL=l, y=t, dxL=dx, dy=dy, lvl0=lvl0, lvl1=lvl1, opt=opt)], back, A), flags=OWN)
+    steps = ["tick 1034", "wake", rd, "tick 1068", "wake", rd, "tick 1102", "wake", rd]
+
+    print("-- C3 F1: DRAW of `new` (§7.3, §7.12's byte table)")
+    lines = run(arm + [paint, m19(16, DN(0, 0, 0, 15, 15)), "px %d %d %d %d" % A, play(0), rd])
+    check("a DRAW of `new` at rest (x, y the rect's corner, no move, level 15, unscaled) paints the shadow's own picture",
+          val(lines, "fpx")[0], val(lines, "px")[0])
+    for dx, dy, opt, l0, l1, what in ((3, -2, 0, 15, 6, "an odd move right and up, the level eased 15 -> 6"),
+                                      (-5, 1, 0x10, 15, 9, "an odd move left, transparent (a source 0 not drawn)"),
+                                      (2, 3, 0x30, 12, 15, "an even move, transparent and inverse"),
+                                      (-1, 0, 0x20, 7, 7, "one column left, inverse at level 7")):
+        lines = run(arm + [paint, m19(16, DN(dx, dy, opt, l0, l1)), "px %d %d %d %d" % A, play(0), rd] + steps)
+        S = grid(val(lines, "px")[0])
+        want = [model(5, S, ease(l, dx, k), ease(t, dy, k), lutf(opt, ease(l0, l1 - l0, k)), opt & 0x10) for k in (1, 2, 3, 4)]
+        check(f"DRAW `new`, {what}: steps 1-4 equal the per-pixel model (clipped to the area, nibble-exact)", val(lines, "fpx"), want)
+
+    print("-- C3 F1: the backdrop `new` and REVEAL of `new` (§7.3: byte copies)")
+    BR = prog2(track([seg2(REVEAL, 4, kind=3, src=12, xL=l, y=t, dxL=w, dy=h)], BNEW, A), flags=OWN)
+    lines = run(arm + [paint, m19(16, BR), "px %d %d %d %d" % A, play(0), rd])
+    S = grid(val(lines, "px")[0])
+    e1 = ease(0, h, 1)
+    check("the backdrop `new` under a level REVEAL: the revealed rows at 12, the rest the shadow's own pixels",
+          val(lines, "fpx")[0], "".join("".join("c" * w if r < e1 else "".join(S[r])) for r in range(h)))
+    RW = prog2(track([seg2(REVEAL, 4, kind=SRC_NEW, xL=l, y=t)], 2, A), flags=OWN)            # wipe from the top
+    RS = prog2(track([seg2(REVEAL, 4, kind=SRC_NEW, xL=l, y=t, opt=0x06)], 2, A), flags=OWN)  # slide in from the left (edge 2)
+    lines = run(arm + [paint, m19(16, RW), "px %d %d %d %d" % A, play(0), rd, "tick 1034", "wake", rd])
+    S = grid(val(lines, "px")[0])
+    want = [model(2, S, l, t, None, 0, win=(l, t, l + w, t + ease(0, h, k))) for k in (1, 2)]
+    check("REVEAL of `new`, a wipe from the top: the shadow's own rows in the e rows at the edge, the backdrop level below",
+          val(lines, "fpx"), want)
+    lines = run(arm + [paint, m19(16, RS), "px %d %d %d %d" % A, play(0), rd, "tick 1034", "wake", rd])
+    S = grid(val(lines, "px")[0])
+    want = []
+    for k in (1, 2):
+        ex = ease(0, w, k)
+        want.append(model(2, S, l - (w - ex), t, None, 0, win=(l, t, l + ex, t + h)))
+    check("REVEAL of `new`, a slide in from the left: the source moved in by F - e (odd offsets), inside the e columns",
+          val(lines, "fpx"), want)
+
+    print("-- C3 F1: `new` reads the live shadow; an owner draws only at k > d (§7.3)")
+    lines = run(arm + [paint, m19(16, DN(0, 0, 0, 15, 15)), play(0), "msg " + batch_hex(bytes([21]) + rect(70, 75, 80, 9) + bytes([13])),
+                       rd, "px %d %d %d %d" % A, "tick 1034", "wake", rd])
+    f0, f1 = val(lines, "fpx")
+    p1 = val(lines, "px")[0]
+    check("a phone frame at the step the owner already drew (k = d) changes the shadow under it, and the owned rect keeps step"
+          " d (no redraw over the held rect); the next step draws `new` from the live shadow (the frame's rows at 13)",
+          (f0 != p1, f1 == p1, p1[5 * w:6 * w].count("d") > 0), (True, True, True))
+
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
 # owning instance open that path must stay byte-for-byte C2's"). Two things are pinned per present: with nothing open
@@ -2609,6 +2684,7 @@ def main():
     effects_flag_checks(check, kf)
     v2_walk_checks(check, kf)
     own_checks(check, kf)
+    new_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
