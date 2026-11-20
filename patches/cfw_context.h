@@ -318,7 +318,10 @@ typedef struct {
     uint8_t  wear_notify_buf[12];          /* stable storage for sid-0x10 wear notify */
     /* Direct-framebuffer job. The EvenHub worker holds the stock display gate
      * before it mutates the shadow and until the display task consumes this
-     * pointer, so no second snapshot or full-size display buffer is required. */
+     * pointer, so no second snapshot or full-size display buffer is required.
+     * C3 (Damage FIRMWARE.md §7.3; V2F E-2): the worker's take (FUN_0047381E, 1,000 ticks) can end without the gate,
+     * and the job is then published without it; a container destroy that finds an owner open withdraws a pending job
+     * (this pointer and the mark cleared) whichever way its own take went, so no copy reads a freed buffer A. */
     const uint8_t *direct_shadow;
     volatile uint8_t direct_pending;
     uint8_t direct_failed;

@@ -15,6 +15,7 @@ guard nothing proves.
     python3 tools/mutate.py --file damage_draw.c --limit 20
     python3 tools/mutate.py --list          # just enumerate the sites, build nothing
     python3 tools/mutate.py --only extra --id claim-exchange --tmp DIR --json OUT.json
+    python3 tools/mutate.py --wrap "LIMITER 6 1800" --json OUT.json   # each gate script under a machine's limit wrapper
 
 The 2026-09-16 run found 39 of 106 sites caught and 55 reachable ones caught by nothing — the
 largest being the lease (3) and DRAW2 (9) checks of six of the eight v2 modes, which
@@ -79,7 +80,10 @@ GUARD = re.compile(r"^(\s*)if\s*\((?P<cond>.+?)\)\s*\{\s*(?:[A-Za-z_]\w*\([^;{}]
                    r"damage_refuse\([^;]*\)\s*;\s*return\s+-1\s*;\s*\}\s*(?:/\*.*?\*/\s*)?$")
 # a validator's one-line check: `if (COND) return 0;  [/* ... */]`, only inside CHECK_FUNCS; C2 F2: or `return DMG_x;`,
 # the input fire's one-line refusals and edge (damage_input.c: §6.2 steps 7-11, its reason the value returned)
-CHECK = re.compile(r"^(\s*)if\s*\((?P<cond>.+)\)\s*return\s+(?:0|DMG_[A-Z0-9_]+)\s*;\s*(?:/\*.*?\*/\s*)?$")
+# C3 X3 (V2F F-2 c): the check may be a loop's whole body — `for (...) if (COND) return 0;` (the alphabet's codes, §7.6) —
+# whose loop header is kept and whose condition is the site
+CHECK = re.compile(r"^(\s*)(?:for\s*\((?:[^()]|\([^()]*\))*\)\s*)?if\s*\((?P<cond>.+)\)\s*return\s+(?:0|DMG_[A-Z0-9_]+)\s*;\s*"
+                   r"(?:/\*.*?\*/\s*)?$")
 CHECK_FUNCS = {"damage_motion.c": ("damage_motion_name_record", "damage_motion_walk_as", "damage_motion_areas",
                                    "damage_motion_backdrops", "damage_motion_values", "damage_motion_captures",
                                    "damage_motion_shape", "damage_motion_scale_ok",
@@ -166,9 +170,10 @@ EXTRA = [
                                  "    return 0;\n}")],   # C2 F2: follows C2's lines (the answers' branches, SETTLE's `show`)
       "the word let down before the message's present is queued",
       "T 'step 1 is drawn by the PLAY's own present'; v3-play (step 1 on the panel at the PLAY)"),
-    X("ui-sends-before-present", M, [("    if (m.sub == DMG_MOTION_PLAY || m.sub == DMG_MOTION_RETARGET) DMG_OS_FLAGS_SET(ctx->eng_flags, DMG_ENG_FLAG_BIT);",
+    # C3 X3 (V2F F-2): retargeted to C3's line (PLAY-AFTER also wakes the thread); the same mechanism
+    X("ui-sends-before-present", M, [("    if (m.sub == DMG_MOTION_PLAY || m.sub == DMG_MOTION_RETARGET || m.sub == DMG_MOTION_PLAY_AFTER) DMG_OS_FLAGS_SET(",
                                       "    damage_motion_send_ui(ctx);\n"
-                                      "    if (m.sub == DMG_MOTION_PLAY || m.sub == DMG_MOTION_RETARGET) DMG_OS_FLAGS_SET(ctx->eng_flags, DMG_ENG_FLAG_BIT);")],
+                                      "    if (m.sub == DMG_MOTION_PLAY || m.sub == DMG_MOTION_RETARGET || m.sub == DMG_MOTION_PLAY_AFTER) DMG_OS_FLAGS_SET(")],
       "the ui_task's notify captures sent at the end of image_worker, after the present is queued (A.2, R1.20d)",
       "T 'the order of sends within one message is the host's'; v3-mech 19, v3-rulings 41"),
     X("worker-sends-nothing", Z, [("    if (ctx && (ctx->eng_ui_mask || ctx->eng_commit_mask)) damage_motion_send_ui(ctx);", "")],
@@ -211,8 +216,13 @@ EXTRA = [
       "the refresh hook sends the owed bodies on its pass-through path (an engine refresh)",
       "T 'the last step: ... its notify'"),
     # -- the plan (§5.2; ruling 7) --
+    # C3 X3 (V2F F-2): C3 declares r once for a PLAY-AFTER's wait and step d + 1's; step d + 1's difference is made unsigned
+    # in its own variable (the PLAY-AFTER's r is positive, so its unsigned compare with `best` is unchanged)
     X("plan-unsigned", M, [("    int32_t best = 0;", "    uint32_t best = 0;"),
-                           ("int32_t r = (int32_t)(s->t0 + d * P - now);", "uint32_t r = s->t0 + d * P - now;"),
+                           ("        r = (int32_t)(s->t0 + d * P - now);                          /* step d + 1 */\n"
+                            "        if (!have || r < best) { best = r; have = 1; }",
+                            "        uint32_t ru = s->t0 + d * P - now;                          /* step d + 1 */\n"
+                            "        if (!have || ru < best) { best = ru; have = 1; }"),
                            ("out->wait = best < 1 ? 1u : (uint32_t)best;", "out->wait = best < 1u ? 1u : best;")],
       "the plan's wait from the SIGNED difference (int32_t)(due - now)",
       "T 'the tick across 2^32'; expected equivalent: with k <= d the difference is in [1, d*P]"),
@@ -251,9 +261,10 @@ EXTRA = [
     X("hook-lost-claim-partial", M, [("        return path == DMG_PATH_DIRECT ? DMG_PRESENT_DREW : 0u;", "        return 0u;")],
       "a direct present whose hook lost the claim goes whole",
       "T 'a phone frame whose copy hook finds the word held goes whole too'"),
-    X("hook-mark-kept-on-loss", M, [("    ctx->eng_outstanding = 0;\n    uint32_t drawing = 0;", "    uint32_t drawing = 0;"),
-                                    ("    uint32_t r = 0;\n    /* the direct path draws only",
-                                     "    uint32_t r = 0;\n    ctx->eng_outstanding = 0;\n    /* the direct path draws only")],
+    # C3 X3 (V2F F-2): retargeted to C3's lines (the owning hint beside `drawing`, the slot states read after the claim)
+    X("hook-mark-kept-on-loss", M, [("    ctx->eng_outstanding = 0;\n    uint32_t drawing = 0, owning = 0;", "    uint32_t drawing = 0, owning = 0;"),
+                                    ("    uint32_t r = 0;\n    uint8_t st0[DMG_ENG_SLOTS];",
+                                     "    uint32_t r = 0;\n    ctx->eng_outstanding = 0;\n    uint8_t st0[DMG_ENG_SLOTS];")],
       "the outstanding mark cleared on every run of the hook, claimed or not",
       "T 'a copy hook that finds the word held folds (33), clears the outstanding mark'"),
     X("hook-no-thread-check", M, [("    if (ctx->eng_thread == 0u) return 0;\n", "")],
@@ -271,9 +282,16 @@ EXTRA = [
     X("last-no-stale-engine", M, [("        if (r & DMG_PRESENT_LAST) ctx->dmg_panel_stale = 1;\n", "")],
       "a present that draws an instance's last step sets the stale mark (A.12; the preserve path's own)",
       "unknown on the preserve path; the direct path latches it in the copy hook too (next entry)"),
-    X("last-no-stale-latch", Z, [("    ctx->dmg_panel_stale = (eng & DMG_PRESENT_LAST) ? 1u : 0u;", "    ctx->dmg_panel_stale = 0;")],
+    # C3 X3: the line now also keeps the mark after a copy that left owned rects out (V2F E-1); this entry takes only A.12's
+    # part away, the next entry only E-1's
+    X("last-no-stale-latch", Z, [("    ctx->dmg_panel_stale = ((eng & DMG_PRESENT_LAST) || nown) ? 1u : 0u;",
+                                  "    ctx->dmg_panel_stale = nown ? 1u : 0u;")],
       "the copy hook keeps the stale mark standing after a present that drew a last step (A.12)",
       "T 'a present that draws a step goes whole: ... after a ...'; R4.3: no vector reaches it"),
+    X("stale-held-copy", Z, [("    ctx->dmg_panel_stale = ((eng & DMG_PRESENT_LAST) || nown) ? 1u : 0u;",
+                              "    ctx->dmg_panel_stale = (eng & DMG_PRESENT_LAST) ? 1u : 0u;")],
+      "a present that left owned rects out of its copy leaves the stale mark set: the next present goes whole (C3 X3, V2F E-1)",
+      "T 'a done owner ended while a phone frame over its rect is held ...' (x3_stale_rect_checks)"),
     X("drew-keeps-hint", Z, [("hide && !ctx->dmg_overlay_in_fb && !(eng & DMG_PRESENT_DREW)) ? 1u : 0u;",
                               "hide && !ctx->dmg_overlay_in_fb) ? 1u : 0u;")],
       "a present that drew a step goes whole (its hint ignored)",
@@ -283,9 +301,10 @@ EXTRA = [
                           "if (m->slot == DMG_MOTION_ALL || m->slot == i) " + STALE_KEPT("damage_motion_close(ctx, i);"))],
       "a CLOSE that ends an open instance sets the stale mark",
       "T 'a CLOSE alone of an instance drawing step 2 presents ... whole'; v3-rulings 12-15"),
-    X("stale-play-closes", M, [("                damage_motion_close(ctx, i);\n        }\n        damage_motion_capture(",
-                                "                " + STALE_KEPT("damage_motion_close(ctx, i);") +
-                                "\n        }\n        damage_motion_capture(")],
+    # C3 X3 (V2F F-2): retargeted to C3's close pass (one close set for the apply and the budget)
+    X("stale-play-closes", M, [("            if (closes & (1u << i)) damage_motion_close(ctx, i);\n        damage_motion_capture(",
+                                "            if (closes & (1u << i)) " + STALE_KEPT("damage_motion_close(ctx, i);") +
+                                "\n        damage_motion_capture(")],
       "a PLAY's own closes set the stale mark",
       "unknown: the PLAY's own present draws step 1 and goes whole anyway"),
     X("stale-keyframe", M, [("    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) damage_motion_close(ctx, i);\n    damage_engine_letdown(ctx);",
@@ -395,39 +414,47 @@ EXTRA = [
       "the claim (14) before DRAW2 (9)", "unknown: needs DRAW2 off AND the word held (T's `eng claim`)"),
     X("order-draw2-engine", M, [("swap", "if (!(flags & DMG_FLAG_DRAW2))", "if (!(flags & DMG_FLAG_ENGINE))")],
       "DRAW2 (9) before ENGINE (15)", "T 'DRAW2 (9) with ENGINE armed alone' / 'ENGINE (15) with DRAW2 armed alone'"),
-    X("order-engine-sub", M, [("swap", "if (!(flags & DMG_FLAG_ENGINE))", "if (m->sub > DMG_MOTION_SETTLE)")],
+    # C3 X3 (V2F F-2): the order entries below follow C3's check (damage_motion_check): the sub test reads `after`, the
+    # period test covers PLAY-AFTER, the walk is damage_motion_walk_as, the backdrops take ctx, the capture range is computed
+    # before the budget and refused after it. Each still reorders the same two refusals.
+    X("order-engine-sub", M, [("move", "if (!(flags & DMG_FLAG_ENGINE))", "if (m->sub > DMG_MOTION_SETTLE && !after)")],
       "ENGINE (15) before the sub (12)", "unknown: needs an unknown sub with ENGINE off"),
-    X("order-sub-closeslot", M, [("swap", "if (m->sub > DMG_MOTION_SETTLE)", "if (m->sub == DMG_MOTION_CLOSE && m->slot >= DMG_ENG_SLOTS")],
+    X("order-sub-closeslot", M, [("swap", "if (m->sub > DMG_MOTION_SETTLE && !after)", "if (m->sub == DMG_MOTION_CLOSE && m->slot >= DMG_ENG_SLOTS")],
       "the sub (12) before a CLOSE's slot (12)", "expected equivalent: disjoint conditions, one reason"),
-    X("order-closeslot-slot", M, [("move", "if (m->slot >= DMG_ENG_SLOTS) {", "if (m->sub > DMG_MOTION_SETTLE)")],
+    X("order-closeslot-slot", M, [("move", "if (m->slot >= DMG_ENG_SLOTS) {", "if (m->sub > DMG_MOTION_SETTLE && !after)")],
       "a CLOSE's slot (0..3 or 0xFF) before the PLAY/RETARGET slot (0..3): CLOSE 0xFF is accepted",
       "any CLOSE 0xFF (T 'a live keyframe ...'? v3-close)"),
-    X("order-slot-period", M, [("swap", "if (m->slot >= DMG_ENG_SLOTS) {", "if (m->sub == DMG_MOTION_PLAY && (src[3] < DMG_PERIOD_MIN")],
+    X("order-slot-period", M, [("swap", "if (m->slot >= DMG_ENG_SLOTS) {", "if ((m->sub == DMG_MOTION_PLAY || after) && (src[3] < DMG_PERIOD_MIN")],
       "the slot (12) before the period (12)", "expected equivalent: one reason, one body"),
-    X("order-period-empty", M, [("swap", "if (m->sub == DMG_MOTION_PLAY && (src[3] < DMG_PERIOD_MIN",
+    X("order-period-empty", M, [("swap", "if ((m->sub == DMG_MOTION_PLAY || after) && (src[3] < DMG_PERIOD_MIN",
                                  "== DMG_INST_EMPTY) { damage_refuse(src, DMG_REF_NO_INSTANCE)")],
       "the period (12) before an empty slot (16)", "expected equivalent: disjoint subs"),
     X("order-empty-shape", M, [("swap", "== DMG_INST_EMPTY) { damage_refuse(src, DMG_REF_NO_INSTANCE)",
                                 "!damage_motion_shape(ctx, &ctx->eng_inst[m->slot])")],
       "an empty slot (16) before RETARGET's shape (12)", "T 'a RETARGET of a program with two moving segments ...; after a CLOSE (16)'"),
-    X("order-shape-walk", M, [("move", "!damage_motion_shape(ctx, &ctx->eng_inst[m->slot])", "if (!damage_motion_walk(ctx, &m->cand))")],
+    X("order-shape-walk", M, [("move", "!damage_motion_shape(ctx, &ctx->eng_inst[m->slot])", "if (!damage_motion_walk_as(ctx, &m->cand, use))")],
       "RETARGET's shape (12) before the walk (5) (R1.9)", "T 'a two-move program whose new P (src 999) would also fail the walk (5)'"),
-    X("order-walk-areas", M, [("swap", "if (!damage_motion_walk(ctx, &m->cand))", "if (!damage_motion_areas(&m->cand))")],
+    X("order-walk-areas", M, [("swap", "if (!damage_motion_walk_as(ctx, &m->cand, use))", "if (!damage_motion_areas(&m->cand))")],
       "the walk (5) before the areas (2)", "T 'the record walk (5) before the areas (2)'"),
-    X("order-areas-backdrops", M, [("swap", "if (!damage_motion_areas(&m->cand))", "if (!damage_motion_backdrops(&m->cand))")],
+    X("order-areas-backdrops", M, [("swap", "if (!damage_motion_areas(&m->cand))", "if (!damage_motion_backdrops(ctx, &m->cand))")],
       "the areas (2) before the `none` backdrops (2)", "expected equivalent: one reason, one body"),
-    X("order-backdrops-values", M, [("swap", "if (!damage_motion_backdrops(&m->cand))", "if (!damage_motion_values(ctx, &m->cand))")],
+    X("order-backdrops-values", M, [("swap", "if (!damage_motion_backdrops(ctx, &m->cand))", "if (!damage_motion_values(ctx, &m->cand))")],
       "the `none` backdrops (2) before the values (12)", "T 'a `none` backdrop (2) before the values'"),
-    X("order-values-captures", M, [("swap", "if (!damage_motion_values(ctx, &m->cand))", "!damage_motion_captures(ctx, &m->cand)")],
+    # the capture range's computation and its refusal both moved before the values (it is computed after them, and the
+    # budget's close set, which follows, reads it)
+    X("order-values-captures", M, [("move", "uint32_t cap_ok = !opens || damage_motion_captures(ctx, &m->cand);",
+                                    "if (!damage_motion_backdrops(ctx, &m->cand))"),
+                                   ("move", "if (!cap_ok) { damage_refuse(src, DMG_REF_RECORD)",
+                                    "uint32_t cap_ok = !opens || damage_motion_captures(ctx, &m->cand);")],
       "the values (12) before the capture range (5)", "T 'the values after substitution (12) before the capture range (5)'"),
-    X("order-captures-meet", M, [("swap", "!damage_motion_captures(ctx, &m->cand)",
+    X("order-captures-meet", M, [("swap", "if (!cap_ok) { damage_refuse(src, DMG_REF_RECORD)",
                                   "damage_ranges_meet(m->cand.first_lo, m->cand.first_hi, m->cand.cap_lo, m->cand.cap_hi)")],
       "a PLAY's captures (5) before a RETARGET's range meet (5)", "expected equivalent: disjoint subs"),
     X("order-meet-start", M, [("swap", "damage_ranges_meet(m->cand.first_lo, m->cand.first_hi, m->cand.cap_lo, m->cand.cap_hi)",
                                "if (!damage_engine_start(ctx))")],
       "a RETARGET's range meet (5) before the thread at first use (11)",
       "expected equivalent: a RETARGET follows an accepted PLAY, whose start made both handles"),
-    X("order-captures-start", M, [("move", "!damage_motion_captures(ctx, &m->cand)", "if (!damage_engine_start(ctx))")],
+    X("order-captures-start", M, [("move", "if (!cap_ok) { damage_refuse(src, DMG_REF_RECORD)", "if (!damage_engine_start(ctx))")],
       "a PLAY's capture range (5) before the thread at first use (11)",
       "T 'the capture range (5): past the cache (with the thread's flags failing too)'"),
     # -- C2 (Damage FIRMWARE.md §6; the build spec's section 5; C2 F2): the hook and the fire --
@@ -506,7 +533,9 @@ EXTRA = [
                                     "(int16_t)rd16(src + 7) < 0 || (int32_t)ctx->bind_list[src[2]].cursor + (int16_t)rd16(src + 7) >= (int32_t)count)) "
                                     "{ damage_refuse(src, DMG_REF_VALUE); return -1; }")],
       "LIST always applied, an out-of-range cursor lost (0xFFFF), not refused", "v4-list; T 'LIST: ...'"),
-    X("empty-entries-only", I, [("        L->items = DMG_BIND_NONE; L->count = 0; L->cursor = 0; L->pitch = 0; L->mark = 0;\n        L->newest = 0; L->has_newest = 0;",
+    # C3 X3 (V2F F-2): retargeted to C3's line (the RING flag cleared with the list)
+    X("empty-entries-only", I, [("        L->items = DMG_BIND_NONE; L->count = 0; L->cursor = 0; L->pitch = 0; L->mark = 0; L->ring = 0;\n"
+                                 "        L->newest = 0; L->has_newest = 0;",
                                  "        (void)L;")],
       "the first mode 27 after a release point empties every list too", "v4-list; T '... empties every entry and list first'"),
     X("slot-taken-as-stored", I, [("uint32_t list, uint32_t slot) {\n    if (!ctx->bind_live) return 0;\n", "uint32_t list, uint32_t slot) {\n")],
@@ -552,13 +581,31 @@ EXTRA = [
     X("overlay-get", "debug.c", [("    if (ctx == 0) return;\n\n    char line[96];", "    ctx = getCustomCfwContext();\n    if (ctx == 0) return;\n\n    char line[96];")],
       "the overlay takes the caller's context, never a get (C2 F2)", "verify.py step 8's A6-1 check in the ARM build (the engine's "
       "preserve path hands its r3 to a get's allocation again)", arm=True),
+    # -- C3 X3 (the fix round after V2F; Damage FIRMWARE.md §7.3, §7.6). E-1's row is `stale-held-copy` above. --
+    X("destroy-withdraws-untaken-only", M, [("    if (ctx->direct_pending) {                                                    /* withdrawn",
+                                             "    if (!taken && ctx->direct_pending) {                                                    /* withdrawn")],
+      "the destroy withdraws any pending job, whichever way its gate take went (V2F E-2)",
+      "T 'the gate taken with a job still pending ...' (x3_destroy_checks; the shim's `gate pending 1`)"),
+    X("glyph-rows-past-clip", "damage_effects.c", [("            if (py >= c->b) return;\n", "")],
+      "a glyph's draw ends at the first row at or below the clip's bottom: RAIN's loop stops at the cell (V2F F-1)",
+      "expected NOT CAUGHT by the gates: the pixels are the same by construction; the pin is the loop's count in an "
+      "instrumented copy (C3-X3F-built.md: 8,094,720 iterations a step without it, 63,488 with it)"),
 ]
 
 
 def func_range(lines, name):
-    """(first, last) line index of the static function `name`: its signature line to its closing `}`."""
+    """(first, last) line index of the static function `name`: its signature line to its closing `}`. A forward
+    declaration (a signature line, or its last continuation line, ending in `;`) is not the definition and is skipped
+    (C3 X3, V2F F-2 b: damage_fast_keep's and damage_motion_ease_rises' declarations ranged their checks out)."""
     sig = re.compile(rf"^static\b.*\b{re.escape(name)}\(")
-    start = next((i for i, l in enumerate(lines) if sig.match(l)), None)
+    def declaration(i):                                   # the signature's lines up to its closing `)`, then `;` or not
+        depth = 0
+        for j in range(i, len(lines)):
+            depth += lines[j].count("(") - lines[j].count(")")
+            if depth <= 0:
+                return re.sub(r"/\*.*?\*/\s*$", "", lines[j]).rstrip().endswith(";")
+        return False
+    start = next((i for i, l in enumerate(lines) if sig.match(l) and not declaration(i)), None)
     if start is None: raise SystemExit(f"mutate.py: CHECK_FUNCS names {name}, which is not in its source")
     end = next((i for i in range(start, len(lines)) if lines[i] == "}"), None)
     if end is None: raise SystemExit(f"mutate.py: {name} has no closing brace at column 0")
@@ -609,9 +656,10 @@ def apply_edits(text, entry):
     return text
 
 
-def run_gates(work, budget):
+def run_gates(work, budget, wrap=()):
     """The three host gates against the copy. Returns (verdict, note), where the verdict is True
-    (a gate reacted), False (none did), None (the mutant did not build) or "hung".
+    (a gate reacted), False (none did), None (the mutant did not build), "hung", or "ran away" (C3 X3: `--wrap`'s
+    command ended the gate by its own limit or bound, exit 99 — never counted as caught).
 
     The sweep is the EXTERNAL SUPERVISOR the Three Absolute Rules call for: this is an offline
     measuring tool running a deliberately broken build, not a BLE, render, input or flashing path,
@@ -623,7 +671,7 @@ def run_gates(work, budget):
     for script in ("run_vectors.py", "run_self_test.py", "test_damage_ext.py"):
         # its own process group: the harness it starts is in the group, and ending the group on
         # expiry ends the harness too (ending the script alone left `cfw_host` running)
-        p = subprocess.Popen([sys.executable, str(work / "host" / script)], stdout=subprocess.PIPE,
+        p = subprocess.Popen([*wrap, sys.executable, str(work / "host" / script)], stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, cwd=work, start_new_session=True)
         try:
             out, err = p.communicate(timeout=budget)
@@ -635,6 +683,8 @@ def run_gates(work, budget):
             raise
         if "host build failed" in out + err:
             return None, f"build failed ({script})"
+        if wrap and p.returncode == 99:                    # capped's own answer: ended by the limit, the bound or a signal
+            return "ran away", f"{script}: ended by --wrap's limit or bound (exit 99)"
         if p.returncode != 0:
             first = next((l.strip() for l in out.splitlines() if "FAIL" in l or "MISMATCH" in l.upper()), "")
             return True, script + (f": {first[:120]}" if first else "")
@@ -693,7 +743,8 @@ def run_masked(work):
 
 
 def verdict(hit):
-    return "HUNG" if hit == "hung" else "BUILD?" if hit is None else "caught" if hit else "NOT CAUGHT"
+    return ("HUNG" if hit == "hung" else "RAN AWAY" if hit == "ran away" else "BUILD?" if hit is None
+            else "caught" if hit else "NOT CAUGHT")
 
 
 def main():
@@ -710,7 +761,11 @@ def main():
     ap.add_argument("--json", help="write every verdict to this file")
     ap.add_argument("--new", metavar="REF", help="only the one-line sites whose text the source at git REF does not have "
                     "(C3 F5: a stage's new guards; EXTRA entries are chosen with --id)")
+    ap.add_argument("--wrap", metavar="CMD", help="a command each gate script runs under, split on spaces (C3 X3: a "
+                    "machine's limit wrapper, e.g. a script that sets an address-space limit and a time bound and exits 99 "
+                    "when it ends the run); its exit 99 is reported as RAN AWAY, never caught")
     a = ap.parse_args()
+    wrap = tuple(a.wrap.split()) if a.wrap else ()
     kinds = tuple(a.only or (("extra",) if a.id else ("guard", "check", "extra")))
     files = a.file or SOURCES
     found = sites(files, kinds)
@@ -764,6 +819,7 @@ def main():
     sys.path.insert(0, str(ROOT / "host"))
     import run_vectors                                      # only to print the vector directory the gates read
     print(f"vectors: {run_vectors.DEFAULT_DIR}  (DAMAGE_VECTORS={os.environ.get('DAMAGE_VECTORS', '')!r})", flush=True)
+    if wrap: print(f"each gate script runs under: {' '.join(wrap)}", flush=True)
     results = []                                            # one row per mutant run
     with tempfile.TemporaryDirectory(prefix="cfw-mutate-", dir=a.tmp) as td:
         work = pathlib.Path(td) / "repo"
@@ -775,7 +831,7 @@ def main():
         pristine = {n: (work / "patches" / n).read_text() for n in SOURCES}
 
         # the base: every gate this run uses passes on the unmutated copy
-        hit, note = run_gates(work, a.budget)
+        hit, note = run_gates(work, a.budget, wrap)
         print(f"base (unmutated copy): {'every host gate passes' if hit is False else verdict(hit) + ' ' + note}", flush=True)
         if hit is not False:
             print("the unmutated copy does not pass the host gates: a sweep over it would measure nothing; stopped")
@@ -796,14 +852,15 @@ def main():
         total = len(found) + len(extra)
         for k, (kind, name, i, text) in enumerate(found, 1):
             lines = pristine[name].splitlines(keepends=True)
-            cond = pattern(kind).match(lines[i].rstrip("\n")).group("cond")
+            mt = pattern(kind).match(lines[i].rstrip("\n"))
+            cond, (c0, c1) = mt.group("cond"), mt.span("cond")    # C3 X3: by its place (a `for` header may hold the text)
             forms = [("0", "")] + ([(f"({cond}) && 0", "call kept")] if CALL.search(cond) else [])
             for replacement, label in forms:
                 src = list(lines)
-                src[i] = src[i].replace(cond, replacement, 1)
+                src[i] = lines[i][:c0] + replacement + lines[i][c1:]
                 try:
                     (work / "patches" / name).write_text("".join(src))
-                    hit, note = run_gates(work, a.budget)
+                    hit, note = run_gates(work, a.budget, wrap)
                 finally:
                     (work / "patches" / name).write_text(pristine[name])   # always restore
                 mark = verdict(hit)
@@ -818,7 +875,7 @@ def main():
             name = x["file"]
             try:
                 (work / "patches" / name).write_text(apply_edits(pristine[name], x))
-                hit, note = run_gates(work, a.budget)
+                hit, note = run_gates(work, a.budget, wrap)
                 mh, mnote = run_masked(work) if x["arm"] else (None, "")
             finally:
                 (work / "patches" / name).write_text(pristine[name])       # always restore
@@ -835,7 +892,7 @@ def main():
 
     # ---- the summary --------------------------------------------------------------------------------
     print("\nby source file (every mutant run; `zero` = the condition replaced by 0, `kept` = the call kept):")
-    print(f"  {'file':18s} {'kind':6s} {'form':6s} {'run':>4s} {'caught':>7s} {'NOT':>5s} {'hung':>5s} {'build?':>7s}")
+    print(f"  {'file':18s} {'kind':6s} {'form':6s} {'run':>4s} {'caught':>7s} {'NOT':>5s} {'hung':>5s} {'away':>5s} {'build?':>7s}")
     for name in SOURCES:
         for kind in ("guard", "check", "extra"):
             for form in ("zero", "call kept", "extra"):
@@ -843,24 +900,26 @@ def main():
                 if not rows: continue
                 n = lambda v: sum(1 for r in rows if r["verdict"] == v)
                 print(f"  {name:18s} {kind:6s} {form[:6]:6s} {len(rows):4d} {n('caught'):7d} {n('NOT CAUGHT'):5d} "
-                      f"{n('HUNG'):5d} {n('BUILD?'):7d}")
+                      f"{n('HUNG'):5d} {n('RAN AWAY'):5d} {n('BUILD?'):7d}")
     n = lambda v, rows: sum(1 for r in rows if r["verdict"] == v)
     primary = [r for r in results if r["form"] in ("zero", "extra")]
     kept = [r for r in results if r["form"] == "call kept"]
     print(f"\n{len(primary)} site(s) and entries: {n('caught', primary)} caught, {n('NOT CAUGHT', primary)} NOT caught"
           + (f", {n('BUILD?', primary)} did not build" if n('BUILD?', primary) else "")
-          + (f", {n('HUNG', primary)} left the harness not returning" if n('HUNG', primary) else ""))
+          + (f", {n('HUNG', primary)} left the harness not returning" if n('HUNG', primary) else "")
+          + (f", {n('RAN AWAY', primary)} ran away" if n('RAN AWAY', primary) else ""))
     if kept:
         print(f"with the call kept (`if ((COND) && 0)`, {len(kept)} site(s) whose condition makes a call): "
               f"{n('caught', kept)} caught, {n('NOT CAUGHT', kept)} NOT caught"
               + (f", {n('BUILD?', kept)} did not build" if n('BUILD?', kept) else "")
-              + (f", {n('HUNG', kept)} left the harness not returning" if n('HUNG', kept) else ""))
+              + (f", {n('HUNG', kept)} left the harness not returning" if n('HUNG', kept) else "")
+              + (f", {n('RAN AWAY', kept)} ran away" if n('RAN AWAY', kept) else ""))
     arm = [r for r in results if "step8" in r]
     if arm:
         print(f"verify.py step 8 on the {len(arm)} entr{'y' if len(arm) == 1 else 'ies'} marked for it: "
               + ", ".join(f"{r['id']} {r['step8']}" for r in arm))
-    for v, label in (("HUNG", "the harness did not return without these"), ("BUILD?", "these did not build"),
-                     ("NOT CAUGHT", "no gate reacts to these")):
+    for v, label in (("HUNG", "the harness did not return without these"), ("RAN AWAY", "these ran away (--wrap ended them)"),
+                     ("BUILD?", "these did not build"), ("NOT CAUGHT", "no gate reacts to these")):
         rows = [r for r in results if r["verdict"] == v]
         if rows:
             print(f"\n{label}:")

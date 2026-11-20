@@ -1088,8 +1088,11 @@ static int damage_fast_keep(customCfwContext *ctx, damage_instance *in, uint32_t
     if (w == 0u || h == 0u || w > DMG_IMAGE2_MAX_W || h > DMG_IMAGE2_MAX_H) return 0;
     damage_seg g;                                     /* C3 F5 (§7.5): a DRAW's window — rows aux0 .. aux0 + aux1 - 1 */
     damage_motion_seg(damage_motion_segp(ctx, in, &in->track[t], s), in->param, in->track[t].perlens, in->version == 2u, &g);
+    /* a window past the record is refused (5) by the walk's own check right after this call (damage_motion_walk_as), and a
+     * RETARGET's re-keep follows its check's walk; until then nothing here reads by it: damage_fast_first computes rows,
+     * and damage_rle_keep reads only the stream, keeping "the end" for a row past it (V2F F-6: the keep's own copy of that
+     * check removed) */
     uint32_t w0 = g.verb == DMG_VERB_DRAW && g.aux1 ? g.aux0 : 0u, wh = g.verb == DMG_VERB_DRAW && g.aux1 ? g.aux1 : h;
-    if (w0 + wh > h) return 0;                        /* outside the record (5; the walk's own check follows) */
     uint32_t R = w0 + damage_fast_first(ctx, in, t, s, wh);
     if (!damage_rle_keep(rec + 4, size - off - 4u, w, h, R, &ctx->eng_start[DMG_KEEP_CAND][t * 8u + s], &len, w0, w0 + wh, L)) return 0;
     if (off < *lo) *lo = off;
@@ -1932,9 +1935,10 @@ static uint32_t damage_engine_wake(customCfwContext *ctx) {
  * counted in field 33 (§5.11: the ui_task's claim does not fail on the glasses; a host door makes it fail). Before the
  * claim, the marks are read once without the word: only this task (the ui_task: a PLAY, a PLAY-AFTER) makes an instance
  * owning, so a read that finds none open is exact, and a job with no owner then takes C2's path whole, with no claim
- * (the brief's first risk: with no owner open the copy stays C2's byte for byte). A release point that lands between the
- * snapshot and the copy (after the let-down) leaves the rect out of that one copy; its stale mark and the stock repaint
- * follow (§7.14). */
+ * (the brief's first risk: with no owner open the copy stays C2's byte for byte). A close that takes no display gate and
+ * lands between the snapshot and the copy (a release point, a cache write over the owner's read range) leaves the rect
+ * out of that one copy; a copy that left rects out leaves the stale mark set, so the next present goes whole (V2F E-1),
+ * and after a release point the stock repaint follows (§7.14). */
 #ifdef CFW_HOST
 #define DMG_PRESENT_CLAIM(ctx) (host_present_claim_fail ? (host_present_claim_fail = 0u, 0) : damage_engine_claim(ctx))
 #else
@@ -1971,10 +1975,13 @@ static void damage_present_owners(customCfwContext *ctx) {
  *     publication and its copy included (C3-decisions K.2: the site keys on an owner being open, not on EFFECTS).
  *   - An owner open, whatever EFFECTS says (one left by a hand disarm, or by a clear that landed on one lens): the
  *     display gate, taken as FUN_0047381E takes it — FUN_00441C44 with its wait of 1,000 ticks
- *     (0x0047383C), the result read here (FUN_0047381E logs a failure and returns nothing). Taken: a job that was pending
- *     has been copied (the display task gives the gate only after its copy hook). Not taken (the display task has not run
- *     its queue for that long): a job still pending is withdrawn, its stale mark set, so no copy reads the old block.
- *     Then the engine word (the ui_task's claim does not fail on the glasses: the display task never blocks holding it;
+ *     (0x0047383C), the result read here (FUN_0047381E logs a failure and returns nothing). Then any job still pending is
+ *     withdrawn, its stale mark set, so no copy reads the old block — whichever way the take went (V2F E-2): taken, a
+ *     job is normally copied already (the display task gives the gate only after its copy hook), but one can still be
+ *     pending when the image worker published it after its own take ended without the gate; not taken, the display task
+ *     has not run its queue for that long. The withdrawal is safe either way: the display task (priority 45) cannot be
+ *     inside its copy hook while this ui_task code (44) runs — nothing in the hook blocks — so a pending job is one it
+ *     has not started; it finds no job and takes the preserve or stock path. Then the engine word (the ui_task's claim does not fail on the glasses: the display task never blocks holding it;
  *     were it ever to fail, a release point ends every instance), every owning instance ended as a close ends it (the
  *     mark, the stale mark, a drawing one's outcome-1 body), the published shadow pointer withdrawn, the word let down,
  *     the gate given back if this took it, the close bodies sent outside both, and the stock function last — never
@@ -1989,7 +1996,7 @@ void damage_container_destroy(void *handle) {
     if (!owner) { DMG_IMAGE_DESTROY(handle); return; }
     uint32_t h = damage_gate_handle();
     uint32_t taken = h != 0u && DMG_GATE_TRY(h, DMG_GATE_WAIT) != 0u;
-    if (!taken && ctx->direct_pending) {                                          /* withdrawn: never copied from the old block */
+    if (ctx->direct_pending) {                                                    /* withdrawn: never copied from the old block */
         ctx->direct_pending = 0; ctx->direct_shadow = 0; ctx->own_q_n = 0; ctx->dmg_hint_q_on = 0; ctx->dmg_panel_stale = 1;
     }
     if (damage_engine_claim(ctx)) {

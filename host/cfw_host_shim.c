@@ -444,6 +444,7 @@ static uint32_t h_flags_set(uint32_t id, uint32_t f) { (void)id; os_flags_set++;
 #define GATE_WORD    0x200746BCu
 #define GATE_HANDLE  0x0E000003u
 static int gate_busy;
+static int gate_pending;               /* C3 X3 `gate pending 1`: a waiting try takes the gate with a held job left held */
 static unsigned gate_tries;
 static uint32_t gate_try_wait = 0xFFFFFFFFu;
 static int h_display_queue(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t w, uint32_t hh);
@@ -453,8 +454,11 @@ static uint32_t h_gate_try(uint32_t h, uint32_t ticks) {
     if (h == 0) { fprintf(stderr, "cfw_host: the gate try was called with a null handle\n"); exit(3); }
     if (gate_busy) return 0;
     /* C3: a try that waits (the destroy site's, 1,000 ticks) while a held job is queued: the display task runs that job
-     * meanwhile — its copy hook, then its give — and the take follows (the engine thread's tries wait 0: unchanged) */
-    if (ticks && held_job) {
+     * meanwhile — its copy hook, then its give — and the take follows (the engine thread's tries wait 0: unchanged).
+     * C3 X3 (V2F E-2): with `gate pending 1` the take succeeds and the held job stays held — the gate free with a job
+     * pending, as after the worker published once its own take ended without the gate and the display task then
+     * started another transfer */
+    if (ticks && held_job && !gate_pending) {
         held_job = 0;
         hold_jobs = 0;                                    /* the display task is no longer busy elsewhere */
         h_display_queue(held_args[0], held_args[1], held_args[2], held_args[3], held_args[4], held_args[5]);
@@ -726,6 +730,8 @@ int main(void) {
             host_engine_outstanding(line[7] != '0');
         } else if (!strncmp(line, "gate busy ", 10)) {
             gate_busy = line[10] != '0';
+        } else if (!strncmp(line, "gate pending ", 13)) {
+            gate_pending = line[13] != '0';
         } else if (!strncmp(line, "gate null ", 10)) {
             *(uint32_t *)(uintptr_t)GATE_WORD = line[10] != '0' ? 0u : GATE_HANDLE;
         } else if (!strncmp(line, "qfail ", 6)) {

@@ -596,7 +596,9 @@ static int damage_glyphs_values(customCfwContext *ctx, const damage_seg *g) {
 
 /* One v1 glyph record at (x, y) inside `c`, through `lut`, a source pixel of 0 not drawn; the stream read only inside the
  * `room` bytes from the record to the instance's read range's end (the record was walked whole at the opening walk, and a
- * write over it closes the instance) — a stream that runs out ends the draw. */
+ * write over it closes the instance) — a stream that runs out ends the draw. Rows only increase, so the draw ends at the
+ * first row at or below the clip's bottom (V2F F-1: a glyph taller than a RAIN cell no longer walks its rows past the
+ * cell; the pixels are the same, and the loop's work per cell is then the cell's rows and the tokens before them). */
 static void damage_glyph_draw(uint8_t *buf, const damage_clip *c, int32_t x, int32_t y, const uint8_t *rec, uint32_t room,
                               const uint8_t *lut) {
     if (room < 2u) return;
@@ -613,6 +615,7 @@ static void damage_glyph_draw(uint8_t *buf, const damage_clip *c, int32_t x, int
         while (count && idx < total) {
             uint32_t col = idx % w, take = w - col < count ? w - col : count;
             int32_t py = y + (int32_t)(idx / w);
+            if (py >= c->b) return;
             if (color != 0u && py >= c->t && py < c->b) {
                 int32_t lo = x + (int32_t)col > c->l ? x + (int32_t)col : c->l, hi = x + (int32_t)(col + take) < c->r ? x + (int32_t)(col + take) : c->r;
                 if (lo < hi) { DMG_HOST_VISIT(hi - lo); damage_run_fill(buf + (uint32_t)py * DMG_STRIDE, lo, hi, lut[color]); }

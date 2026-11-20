@@ -1142,10 +1142,13 @@ void display_copy_hook(void) {
      * diagnostic overlay is drawn into the framebuffer, the refresh is full (2026-09-15 review,
      * and its second pass). Damage C1 (FIRMWARE.md §5.3): a present that drew a step goes whole too, and
      * one that drew an instance's last step leaves the mark standing, so the next present goes whole as
-     * well (C1-decisions A.12) — the panel may hold step T where the shadow differs. */
+     * well (C1-decisions A.12) — the panel may hold step T where the shadow differs. Damage C3 (FIRMWARE.md §7.3; V2F
+     * E-1): so does a present that left owned rects out of its copy — the framebuffer there may differ from the shadow
+     * (an owner closed after present_shadow took the rects, by a cache write or a fresh acquire, which take no gate),
+     * so the next present goes whole and no hinted refresh can leave the owner's last pose on the panel. */
     ctx->dmg_hint_r_on = (ctx->dmg_hint_q_on && !ctx->dmg_direct_presented && !ctx->dmg_panel_stale &&
                           hide && !ctx->dmg_overlay_in_fb && !(eng & DMG_PRESENT_DREW)) ? 1u : 0u;
-    ctx->dmg_panel_stale = (eng & DMG_PRESENT_LAST) ? 1u : 0u;   /* this frame goes whole unless its own hint stands */
+    ctx->dmg_panel_stale = ((eng & DMG_PRESENT_LAST) || nown) ? 1u : 0u;   /* this frame goes whole unless its own hint stands */
     ctx->dmg_overlay_in_fb = hide ? 0u : 1u;             /* hidden now: once this full refresh sends the frame, the overlay is gone */
     ctx->dmg_hint_r_y0 = ctx->dmg_hint_q_y0;
     ctx->dmg_hint_r_y1 = ctx->dmg_hint_q_y1;

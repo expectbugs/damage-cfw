@@ -3904,6 +3904,106 @@ def x2_removal_checks(check, kf):
            last([m19(16, prog2(FL(B), PC(A, 0), flags=OWN)), play(0)])],
           [(0, 0), (-1, 12), (-1, 12)])
 
+# ---- C3 X3 (the fix round after V2F; Damage FIRMWARE.md §7.3, §7.5, §7.14) ----
+def x3_stale_rect_checks(check, kf):
+    """V2F E-1: a present that left owned rects out of its copy leaves the stale mark set, so the next present goes whole.
+    A done owner (no LAND) holds its rect; a phone frame over the rect is published and held (the display task busy);
+    then a path that takes no display gate ends the owner — a cache write over its read range (A) or a fresh acquire on
+    the settings task (C). The held job is copied without the rect (its snapshot is older than the close) and, before
+    the fix, spent the close's stale mark, so the next hinted frame elsewhere refreshed only its own rows and the panel
+    kept the owner's last pose. B is the control: the same cache write after the frame was copied. In each case the
+    panel equals the shadow in the rect after that hinted frame (the reader's probe, work-V2F-E/scripts/e1_stale_rect.py)."""
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    armf = "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS).hex()
+    arm = lease + [armf, "msg " + kf]
+    AREA = (101, 100, 39, 21)
+    PO = prog2(track([seg2(FILL, 4, kind=9)], 2, AREA), flags=OWN)      # T 4, no LAND: a done owner keeps owning
+    run4 = ["tick 1034", "wake", "tick 1068", "wake", "tick 1102", "wake"]
+    F1 = "msg " + batch_hex(bytes([21]) + rect(90, 90, 70, 40) + bytes([3]))           # a phone frame over the owned rect
+    F2 = "msg " + batch_hex(bytes([21]) + rect(0, 300, 8, 2) + bytes([5]),
+                            bytes([24]) + (300).to_bytes(2, "little") + (301).to_bytes(2, "little"))   # hinted, elsewhere
+    IN = "%d %d %d %d" % AREA
+    def last(lines, w): return [l.split()[1] for l in lines if l.startswith(w + " ")][-1]
+    def panel_is_shadow(cmds):
+        lines = run(arm + [m19(16, PO), play(0)] + run4 + cmds + [F2, "px " + IN, "ppx " + IN])
+        return last(lines, "ppx") == last(lines, "px")
+    print("-- C3 X3 (V2F E-1): a present that left owned rects out of its copy leaves the stale mark set")
+    check("a done owner ended while a phone frame over its rect is held — by a cache write over its read range, by a fresh"
+          " acquire — and, the control, by the same cache write after that frame was copied: after the next hinted frame"
+          " elsewhere the panel equals the shadow in the rect, all three",
+          [panel_is_shadow(["hold 1", F1, m19(16, PO), "hold 0"]),
+           panel_is_shadow([F1, m19(16, PO)]),
+           panel_is_shadow(["hold 1", F1, "tick 200000", "settings " + FC_ACQUIRE.hex(), armf, "hold 0"])],
+          [True, True, True])
+
+def x3_destroy_checks(check, kf):
+    """V2F E-2: the destroy withdraws any pending job, whichever way its gate take went. The display task cannot be inside
+    its copy hook while the ui_task runs the destroy (priority 45 over 44; nothing in the hook blocks), so a pending job is
+    one the display task has not started: withdrawn, it copies nothing from the old block. With the gate taken and nothing
+    pending the line does nothing (`direct_pending` is 0). The host's waiting gate try runs a held job before it takes;
+    `gate pending 1` makes it take with the job left held — the gate free with a job pending, which the glasses reach when
+    the worker published after its own take ended without the gate and the display task then started another transfer."""
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS
+    LV = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15]                # never 14: the stand-in's marker is 14
+    paint = "msg " + batch_hex(bytes([21]) + rect(40, 40, 200, 120) + bytes([3]),
+                               *[bytes([21]) + rect(60 + 3 * i, 60, 2, 70) + bytes([LV[i % 14]]) for i in range(40)])
+    arm = lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf, paint]
+    A = (81, 70, 57, 41)
+    DN = prog2(track([seg2(DRAW, 4, kind=SRC_NEW, xL=81, y=70, dxL=3, lvl0=15, lvl1=15)], 5, A), flags=OWN)
+    away = "msg " + batch_hex(bytes([21]) + rect(400, 400, 10, 10) + bytes([1]))
+    hinted = "msg " + batch_hex(bytes([21]) + rect(0, 300, 8, 2) + bytes([5]),
+                                bytes([24]) + (300).to_bytes(2, "little") + (301).to_bytes(2, "little"))
+    def val(lines, w): return [l.split()[1:] for l in lines if l.startswith(w + " ")]
+    def owns(lines): return [[int(v) for v in l.split()[2:4]] for l in lines if l.startswith("own ")]
+    def marked(lines): return any("e" in x[0] for x in val(lines, "fpx"))
+    print("-- C3 X3 (V2F E-2): the destroy withdraws any pending job")
+    lines = run(arm + [m19(16, DN), play(0), "hold 1", away, "gate pending 1", "destroy", "gate pending 0", "own 0", "hold 0",
+                       "fpx 40 40 200 120"])
+    check("the gate taken with a job still pending (the display task busy): the job is withdrawn, the owner ends, the stock"
+          " destroy runs once; when the display task runs the job's refresh nothing is copied from the old block",
+          (int(val(lines, "destroy")[0][0]), owns(lines), marked(lines)), (1, [[0, 0]], False))
+    lines = run(arm + [m19(16, DN), play(0), "tick 1034", "wake", "ctxcrc", "destroy", "ctxcrc", "own 0", "create", hinted,
+                       "px 0 0 640 480", "fpx 0 0 640 480", "ppx 0 0 640 480"])
+    g = [tuple(int(v) for v in x[2].split("/")) for x in val(lines, "ctxcrc")]
+    d = val(lines, "destroy")[0]
+    check("the gate taken and nothing pending: as before the fix — the gate taken once and given back, the stock destroy"
+          " once after the owner has ended; the next frame (hinted) is copied whole from the new block and the panel"
+          " equals the shadow",
+          (g[1][0] - g[0][0], g[1][1] - g[0][1], int(d[0]), owns(lines), val(lines, "fpx")[0] == val(lines, "px")[0],
+           val(lines, "ppx")[0] == val(lines, "px")[0]),
+          (1, 1, 1, [[0, 0]], True, True))
+
+def x3_window_checks(check, kf):
+    """V2F F-6: damage_fast_keep's own window line is removed; the walk's check (aux0 + aux1 against the record's height,
+    damage_motion_walk_as) refuses a window past its record (5) on every path that keeps — a PLAY, a PLAY-AFTER, a fire,
+    a COMMIT — and a RETARGET's check walks before its apply re-keeps."""
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_BIND | FLAG_EFFECTS
+    REC4 = 0x80
+    REC = struct.pack("<HH", 8, 6) + rle1([(i * 3) % 16 for i in range(48)])
+    A = (10, 10, 60, 40)
+    D = lambda **kw: prog2(track([seg2(DRAW, 4, src=REC4, xL=12, y=12, lvl0=15, lvl1=15, **kw)], 2, A))
+    arm = lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf, m19(REC4, REC)]
+    def last_ref(lines): return (rcs(lines)[-1], dmg([l for l in lines if l.startswith("dmg ")])["refReason"])
+    def fire(prg):
+        b = m115s(run(arm + [m19(16, prg), M(bset(0, ANY, UP, 0, 1, 0, prog4=16)), M(blst(0, count=8, shift=0)),
+                             f"input {ANY} {UP} 0"]))[-1]
+        return (b.get(5), b.get(6))
+    BAD, GOOD = D(aux0=3, aux1=4), D(aux0=2, aux1=4)                    # 3 + 4 past the 6 rows; 2 + 4 inside
+    got = [last_ref(run(arm + [m19(16, BAD), play(0), "dmg"])),
+           last_ref(run(arm + [m19(64, BAD), play_after(1, 0, prog4=64), "dmg"])),
+           fire(BAD),
+           last_ref(run(arm + [m19(16, GOOD), M(bset(0, ANY, UP, 0, 1, 0, prog4=16)), M(blst(0, count=8)), m19(64, BAD),
+                               M(commit_msg(0, 7, 0, 1, prog4=64)), "dmg"])),
+           last_ref(run(arm + [m19(16, D(aux0=1, aux1=4, pref0=pref(16, 0))), play(0, P=(1, 0, 0, 0)),
+                               retarget(0, P=(3, 0, 0, 0)), "dmg"]))]
+    print("-- C3 X3 (V2F F-6): a window past its record, refused by the walk's own check on every path")
+    check("a window past its record (aux0 3, aux1 4 of 6 rows) is 5 at a PLAY, a PLAY-AFTER, a fire (outcome 2), a COMMIT"
+          " and a RETARGET whose new P moves it there", got, [(-1, 5), (-1, 5), (2, 5), (-1, 5), (-1, 5)])
+    got = [last_ref(run(arm + [m19(16, GOOD), play(0), "dmg"])), fire(GOOD)]
+    check("the control: a window inside it (2 + 4 of 6) is taken at a PLAY and a fire", got, [(0, 0), (0, 0)])
+
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
 # owning instance open that path must stay byte-for-byte C2's"). Two things are pinned per present: with nothing open
@@ -4538,6 +4638,9 @@ def main():
     x1_effects_checks(check, kf)
     x2_budget_box_checks(check, kf)
     x2_removal_checks(check, kf)
+    x3_stale_rect_checks(check, kf)
+    x3_destroy_checks(check, kf)
+    x3_window_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
