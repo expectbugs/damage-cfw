@@ -226,8 +226,8 @@ _Static_assert(DMG_APPLIED_BODY_MAX + DMG_PACKAGE_OVERHEAD <= sizeof(((customCfw
                "a notify-115 package must fit the ui_task's buffer");
 
 /* One report (§6.5) before it is encoded. `full` 0: refused 3 or 14, decided before the reads under the word
- * (fields 1, 2, 3, 5, 6, 15 only); `params` 1: fields 10-14 (outcome drew, and reason 17, of an entry with a
- * program). */
+ * (fields 1, 2, 3, 5, 6, 15 only); `params` 1: fields 10-14 (outcome drew, and reasons 17 and (C3, §7.3) 19, of an
+ * entry with a program). */
 typedef struct {
     uint32_t event_id, uptime, us;
     uint16_t seq, dev, cursor, prog4;
@@ -284,6 +284,17 @@ static int damage_input_local_in(const customCfwContext *ctx, uint32_t slot, con
         const damage_instance *o = &ctx->eng_inst[i];
         if (o->state == DMG_INST_EMPTY || !o->local) continue;
         if (i == slot || (c != 0 && damage_motion_areas_meet(o, c))) return 1;
+    }
+    return 0;
+}
+
+/* C3 (FIRMWARE.md §7.3, §6.2 step 11): an owning instance in the close set — the slot's instance and every open instance
+ * whose areas meet the fire's (an owner by its owned rect, damage_motion_areas_meet). Drawing, waiting or done alike. */
+static int damage_input_owner_in(const customCfwContext *ctx, uint32_t slot, const damage_instance *c) {
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
+        const damage_instance *o = &ctx->eng_inst[i];
+        if (o->state == DMG_INST_EMPTY || !o->owns) continue;
+        if (i == slot || damage_motion_areas_meet(o, c)) return 1;
     }
     return 0;
 }
@@ -346,7 +357,8 @@ static uint32_t damage_input_decide(customCfwContext *ctx, const damage_bind_ent
     if (!damage_motion_backdrops(ctx, c)) return DMG_REF_BOUNDS;
     if (!damage_motion_values(ctx, c)) return DMG_REF_VALUE;
     if (!damage_engine_start(ctx)) return DMG_REF_NO_MEMORY;
-    a->params = 1;                                       /* computed: a drew or a 17 report carries 10-14 */
+    a->params = 1;                                       /* computed: a drew, a 17 or (C3) a 19 report carries 10-14 */
+    if (damage_input_owner_in(ctx, en->slot, c)) return DMG_REF_OWNED;   /* C3 (§7.3): step 11, before 17's test */
     if (en->step == 0 && damage_input_local_in(ctx, en->slot, c)) return DMG_REF_TAP_LOCAL;
     return 0;
 }
@@ -410,7 +422,7 @@ static __attribute__((noinline)) void damage_input_fire(customCfwContext *ctx, c
         a.full = 1;
         a.outcome = r == 0 ? 0u : r == DMG_FIRE_EDGE ? 1u : 2u;
         a.reason = (uint8_t)(a.outcome == 2u ? r : 0u);
-        a.params = (uint8_t)(a.params && (r == 0 || r == DMG_REF_TAP_LOCAL));
+        a.params = (uint8_t)(a.params && (r == 0 || r == DMG_REF_TAP_LOCAL || r == DMG_REF_OWNED));
         a.list = en.list; a.slot = en.slot; a.cursor = L->cursor; a.mark = L->mark; a.prog4 = en.prog4;
         DMG_HOST_DOOR();
         damage_engine_letdown(ctx);                                             /* step 13 */

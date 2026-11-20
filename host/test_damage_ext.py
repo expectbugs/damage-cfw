@@ -2086,6 +2086,47 @@ def new_checks(check, kf):
           " d (no redraw over the held rect); the next step draws `new` from the live shadow (the frame's rows at 13)",
           (f0 != p1, f1 == p1, p1[5 * w:6 * w].count("d") > 0), (True, True, True))
 
+# ---- C3 F1 (Damage FIRMWARE.md §7.3, §6.2 step 11): refusal 19 — a fire whose close set holds an owning instance ----
+def owned_fire_checks(check, kf):
+    REC = bytes([8, 0, 4, 0, 0xFF, 0xFF, 0x2F])
+    P1 = prog(track([seg(FILL, 4, kind=5)], 2, (10, 10, 20, 8)))        # the scroll's program, T 4
+    PRESS = prog(track([seg(FILL, 2, kind=11)], 2, (95, 95, 10, 10)))   # the tap's, at off4 64
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_BIND | FLAG_EFFECTS
+    arm = lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf, m19(4, REC), m19(16, P1), m19(64, PRESS)]
+    bound = arm + [M(bset(0, ANY, UP, 0, 1, 0)), M(blst(0, count=8, shift=0, mark=1))]
+    OWNP = lambda a: prog2(track([seg2(FILL, 4, kind=9)], 2, a), flags=OWN)
+    def owns(lines): return [[int(v) for v in l.split()[2:4]] for l in lines if l.startswith("own ")]
+    def a115(lines): return [l.split()[3] for l in asends(lines) if l.split()[3][8:12] == "9a07"]
+    def m114(lines): return [l for l in sends(lines) if l.split()[3][8:12] == "9207"]
+    print("-- C3 F1: refusal 19 (§7.3; §6.2 step 11, before 17's test)")
+    lines = run(bound + [m19(200, OWNP((5, 5, 30, 10))), "tick 2000", play(2, prog4=200), "own 2", "input 4 4 0", "own 2", "loc 0",
+                         "blist 0"])
+    check("a scroll fire whose program meets an owner (slot 2, drawing): refused 19 with fields 10-14, nothing closed (the owner"
+          " still drawing and owning, no outcome-1 body), nothing opened, the cursor kept",
+          (a115(lines), owns(lines), m114(lines), locs(lines)[0][0], blists(lines)[0][2]),
+          ([applied(1, RING, UP, 2000, outcome=2, reason=19, cursor=0, P=(0, 0, 0, 0)).split()[3]], [[1, 1], [1, 1]], [], 0, 0))
+    lines = run(bound + [m19(200, OWNP((300, 300, 30, 10))), "tick 2000", play(0, prog4=200), "input 4 4 0", "own 0"])
+    check("an owner in the fire's own slot, its areas apart: refused 19, nothing closed",
+          (a115(lines), owns(lines)), ([applied(1, RING, UP, 2000, outcome=2, reason=19, cursor=0, P=(0, 0, 0, 0)).split()[3]], [[1, 1]]))
+    lines = run(bound + [m19(200, OWNP((300, 300, 30, 10))), "tick 2000", play(2, prog4=200), "input 4 4 0", "own 2", "loc 0"])
+    check("an owner elsewhere (another slot, not met): the fire opens its local instance, the owner untouched",
+          (a115(lines), owns(lines), locs(lines)[0][:2]),
+          ([applied(1, RING, UP, 2000, cursor=1, P=(0, 0, 0, 0)).split()[3]], [[1, 1]], [1, 1]))
+    tap = [M(bset(4, RING, TAP, 0, 0, 0, prog4=64))]
+    lines = run(bound + tap + [m19(200, OWNP((100, 100, 20, 8))), "tick 2000", "input 4 4 0", play(2, prog4=200),
+                               "tick 2010", "input 4 0 0", "own 2", "loc 0"])
+    lines2 = run(bound + tap + ["tick 2000", "input 4 4 0", "tick 2010", "input 4 0 0", "loc 0"])
+    check("a tap fire whose close set holds an owner (met by its press) and a local instance (its slot): 19, tested before 17;"
+          " the same tap without the owner: 17",
+          (a115(lines)[-1], owns(lines), locs(lines)[0][:2], a115(lines2)[-1]),
+          (applied(2, RING, TAP, 2010, entry=4, outcome=2, reason=19, cursor=1, P=(0, 0, 0, 0), prog=64).split()[3], [[1, 1]], [1, 1],
+           applied(2, RING, TAP, 2010, entry=4, outcome=2, reason=17, cursor=1, P=(0, 0, 0, 0), prog=64).split()[3]))
+    lines = run(arm + [M(bset(4, RING, TAP, 0, 0, 0, prog4=0xFFFF)), M(blst(0, count=8, shift=0, mark=1)),
+                       m19(200, OWNP((5, 5, 30, 10))), "tick 2000", play(0, prog4=200), "input 4 0 0", "own 0"])
+    check("a report-only tap fire with an owner in its slot is not tested (outcome 0, no fields 10-14), and closes nothing",
+          (a115(lines), owns(lines)), ([applied(1, RING, TAP, 2000, entry=4).split()[3]], [[1, 1]]))
+
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
 # owning instance open that path must stay byte-for-byte C2's"). Two things are pinned per present: with nothing open
@@ -2685,6 +2726,7 @@ def main():
     v2_walk_checks(check, kf)
     own_checks(check, kf)
     new_checks(check, kf)
+    owned_fire_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
