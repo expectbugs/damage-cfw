@@ -1730,6 +1730,48 @@ def vscale_checks(check, kf):
           (rcs(lines)[-2:], pxs(lines, "ppx"), pxs(lines)[0]),
           ([0, 0], [area_model(2, 0), area_model(1, 0), area_model(10, 0)], area_model(10, 0)))
 
+# ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
+# Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
+# owning instance open that path must stay byte-for-byte C2's"). Two things are pinned per present: with nothing open
+# the framebuffer equals the shadow over the whole panel (FB CRC = SHADOW CRC), and every present's framebuffer CRC —
+# instances open or not — equals the one C2's tree gave (OWNFREE_GOLD, recorded from c2 at 785605d by this script).
+# It fails when anything is left out of the copy with no owner (a stale owned rect from an earlier job, a rect count
+# not cleared, a nibble lost at an odd edge), or when a non-owning instance's step lands differently.
+OWNFREE_GOLD = {"R": ['ee527fda', 'fcdc7856', 'bf2c659c', 'bf2c659c', '77897b59', '77897b59', '6e9b33a7', '6e9b33a7', 'd8b0e9f5', '529c0991', '529c0991', '2ce28607', '2ce28607', '2ce28607', '2ce28607', '2ce28607', '73fd7e91', '73fd7e91', '73fd7e91', 'ee527fda'],
+                "L": ['ee527fda', 'fcdc7856', 'bf2c659c', 'bf2c659c', '77897b59', '77897b59', '6e9b33a7', '6e9b33a7', 'd8b0e9f5', '529c0991', '529c0991', '2ce28607', '2ce28607', '2ce28607', '2ce28607', '2ce28607', '73fd7e91', '73fd7e91', '73fd7e91', 'ee527fda']}
+def ownfree_checks(check, kf):
+    REC = bytes([8, 0, 4, 0, 0xFF, 0xFF, 0x2F])
+    P1 = prog(track([seg(FILL, 4, kind=5)], 2, (10, 10, 20, 8)),
+              track([seg(DRAW, 8, src=4, xL=12, y=11, dxL=4, lvl0=15, lvl1=15)], NONE, (12, 11, 16, 6)))
+    odd = "msg " + batch_hex(bytes([21]) + rect(3, 5, 17, 9) + bytes([7]), bytes([21]) + rect(101, 0, 1, 480) + bytes([2]),
+                             bytes([21]) + rect(0, 479, 640, 1) + bytes([9]), bytes([21]) + rect(639, 0, 1, 480) + bytes([11]))
+    elsewhere = "msg " + batch_hex(bytes([21]) + rect(301, 301, 9, 3) + bytes([3]))
+    hinted = "msg " + batch_hex(bytes([21]) + rect(1, 0, 7, 2) + bytes([4]), bytes([24, 0, 0, 1, 0]))
+    def crcs(lines): return [tuple(l.split()[1:3]) for l in lines if l.startswith("crc ")]
+    got, alike = {}, {}
+    for lens in "RL":
+        cmds = [f"lens {lens}", "tick 1000", "settings " + FC_ACQUIRE.hex(),
+                "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE).hex(), "msg " + kf, "crc", odd, "crc", hinted, "crc",
+                m19(4, REC), m19(16, P1), "crc", play(0), "crc"]
+        for j in range(1, 9):
+            cmds += [f"tick {1000 + 34 * j}", "wake", "crc"]
+            if j in (3, 6): cmds += [elsewhere, "crc"]
+        cmds += [close(0xFF), "crc", odd, "crc", hinted, "crc", "refresh", "crc", "msg " + kf, "crc"]
+        c = crcs(run(cmds))
+        got[lens] = [f for _, f in c]
+        # no instance open: the present right after the keyframe, the odd fills, the hint, the two cache writes, and every
+        # present after the CLOSE (the stock `refresh` leaves the framebuffer alone while the lease holds: it is the
+        # preserve path with nothing drawing)
+        idle = [0, 1, 2, 3] + list(range(len(c) - 5, len(c)))
+        alike[lens] = all(c[i][0] == c[i][1] for i in idle)
+    check("C3 F1, the first risk: with no instance open every present's framebuffer equals the shadow over the whole panel,"
+          " both lenses", alike, {"R": True, "L": True})
+    if OWNFREE_GOLD is None:
+        print("  note  OWNFREE_GOLD = " + repr(got))
+    else:
+        check("C3 F1, the first risk: every present's framebuffer CRC equals C2's (c2 at 785605d), a non-owning instance open"
+              " or not, both lenses", got, OWNFREE_GOLD)
+
 def main():
     run_vectors.build()
     fails = 0
@@ -1738,6 +1780,13 @@ def main():
         ok = got == want
         print(f"  {'PASS' if ok else 'FAIL'}  {label}" + ("" if ok else f"\n          got  {got}\n          want {want}"))
         fails += not ok
+    # C3 F1: `--only NAME[,NAME…]` runs the named check groups alone (a pin watched to fail, one variant at a time)
+    if "--only" in sys.argv:
+        names = sys.argv[sys.argv.index("--only") + 1].split(",")
+        kf = keyframe_hex()
+        for n in names: globals()[n](check, kf)
+        print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
+        return 1 if fails else 0
 
     print("-- §0 the capability field")
     caps = ldelim(110, b"\x0a\x03DMG" + field(2, CONTRACT) + field(3, FEATURES))
@@ -2273,6 +2322,7 @@ def main():
     answer_checks(check, kf)
     bind_release_checks(check, kf)
     vscale_checks(check, kf)
+    ownfree_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
