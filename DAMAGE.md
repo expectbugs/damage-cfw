@@ -414,6 +414,22 @@ commit.
   track meeting it while it moves pixels); E never read past a table's own n. The destroy site keys on an owner being
   open, not on EFFECTS (C3-decisions K.2). Host: a model of §7.4/§7.5 written from the text, the fold-invariant harness,
   the refusals. The patch set is not regenerated in this stage.
+- **Build C3, its fourth patch stage (F4, 2026-11-19; Damage `FIRMWARE.md` §7.6, §7.12), not flashed — on `c3`:**
+  GLYPHS, and the display task's stack brought back (C3-decisions M). **The stack:** every buffer of more than about 64 B
+  the engine's draws use is in the context's scratch, used only by the holder of the engine word: `eng_rowbuf` (320 B:
+  PIECES layer old, SHRINK, the fast path's scaled draw), `eng_marks` (SHRINK, and PIECES layer old's done rows),
+  `eng_glyph_seen` (GLYPHS' walk); the engine path under the copy hook is 996 B (F3: 1,364; C2: 572). `verify.py`'s
+  EXC_FRAMES is 212 B, read on the installed image: tasks run on the PSP with PSPLIM at their stack base; an exception
+  stacks 104 B there with FP state live (ASPEN set, TS clear, the image secure only) plus 4 B of alignment, and a switch
+  away adds s16-s31 (64 B) and 40 B. **GLYPHS** (`damage_effects.c`): F1's stage limit is gone; the walk (under the
+  word) walks the cell table, the list aux0 selects or the rain record, the alphabet, every font and every glyph record a
+  cell's codes and the alphabet name, each (font, code) once a walk (a list grouped by font); codes 0 and 32 name no
+  record and are never read in a font; the reserved bytes of the table, the list and the rain record are 5; rain with
+  reveal 1 or 2 is in place, OWN only (5), with still offsets (12), and reveal 1 reads the live shadow. The draw reads
+  no glyph again (a stream that runs out ends that glyph), clips a rain glyph to its cell and everything to the area.
+  Host: `glyphcut N`, `glyphwalks`; a model of CELLS' schedule and of the rain's heads written from the text; the fold
+  invariant for rain in place. Not built here: the step budget's GLYPHS terms (F5, with the budget). The patch set is
+  not regenerated in this stage.
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).

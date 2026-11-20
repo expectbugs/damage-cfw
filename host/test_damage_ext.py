@@ -2687,22 +2687,26 @@ def f3_wide_checks(check, kf):
     for what, kw in (("uniform, f0 4096 -> f1 0 (assembling)", dict(model=0, gw=1, gh=1, dx=-23, dy=11, f0=4096, f1=0)),
                      ("radial 6x4, f0 0 -> f1 5000, ramp 15 -> 6", dict(model=1, gw=6, gh=4, x=70, y=50, f0=0, f1=5000, lvl1=6)),
                      ("random 5x5, stagger 3, transparent", dict(model=2, gw=5, gh=5, dx=30, dy=-20, f0=4096, f1=0, stagger=3, opt=0x10, seed=9)),
-                     ("random 4x2, reseed every step, the tag mixed", dict(model=2, gw=4, gh=2, dx=25, dy=9, f0=0, f1=4096, opt=0xC0, seed=5))):
+                     ("random 4x2, reseed every step, the tag mixed", dict(model=2, gw=4, gh=2, dx=25, dy=9, f0=0, f1=4096, opt=0xC0, seed=5)),
+                     ("random 4x3, stagger 3, an uploaded table of n' = 3, ramp 4 -> 15 (the level read at min(t, n'))",
+                      dict(model=2, gw=4, gh=3, dx=17, dy=-9, f0=4096, f1=0, stagger=3, seed=3, ease=2, tab=[1000, 3000, 4096], lvl0=4))):
         n = 6
         seg = seg2(PIECES, n, kind=SRC_NEW, xL=kw.get("x", 0), xR=kw.get("x", 0), y=kw.get("y", 0), dxL=kw.get("dx", 0),
-                   dxR=kw.get("dx", 0), dy=kw.get("dy", 0), lvl0=15, lvl1=kw.get("lvl1", 15), h0=kw.get("seed", 0),
+                   dxR=kw.get("dx", 0), dy=kw.get("dy", 0), lvl0=kw.get("lvl0", 15), lvl1=kw.get("lvl1", 15), h0=kw.get("seed", 0),
                    w0=kw["f0"] & 0xFFFF, w1=kw["f1"] & 0xFFFF, aux0=kw["gw"] | (kw["gh"] << 8),
-                   aux1=kw["model"] | (kw.get("stagger", 0) << 8), opt=kw.get("opt", 0))
+                   aux1=kw["model"] | (kw.get("stagger", 0) << 8), opt=kw.get("opt", 0), ease=kw.get("ease", 0),
+                   table=300 if kw.get("tab") else 0)
         pr = prog2(track([seg], 4, A), flags=OWN)
         rd = "fpx %d %d %d %d" % A
-        cmds = arm + ["px %d %d %d %d" % A, m19(16, pr), "tick 1000", play(0, tag=0x1234), rd] + \
+        cmds = arm + ([m19(300, table(*kw["tab"]))] if kw.get("tab") else []) + ["px %d %d %d %d" % A, m19(16, pr), "tick 1000", play(0, tag=0x1234), rd] + \
                [x for j in range(1, n) for x in (f"tick {1000 + 34 * j}", "wake", rd)]
         lines = run(cmds)
         sh = grid(val(lines, "px")[0][0], A)
         seed = kw.get("seed", 0) ^ (0x1234 if kw.get("opt", 0) & 0x80 else 0)
         want = [flat(pieces_new_model(sh, A, 4, k, n, kw["gw"], kw["gh"], kw["model"], kw.get("x", 0), kw.get("y", 0), kw.get("dx", 0),
-                                      kw.get("dy", 0), kw["f0"], kw["f1"], seed, kw.get("stagger", 0), 0, None,
-                                      15 + _mul12(kw.get("lvl1", 15) - 15, _E(0, n, k)), kw.get("opt", 0)), A) for k in range(1, n + 1)]
+                                      kw.get("dy", 0), kw["f0"], kw["f1"], seed, kw.get("stagger", 0), kw.get("ease", 0), kw.get("tab"),
+                                      kw.get("lvl0", 15) + _mul12(kw.get("lvl1", 15) - kw.get("lvl0", 15), _E(kw.get("ease", 0), n, k, kw.get("tab"))),
+                                      kw.get("opt", 0)), A) for k in range(1, n + 1)]
         check(f"PIECES layer new, {what}: steps 1..{n} equal the text's function", [x[0] for x in val(lines, "fpx")], want)
 
     print("-- C3 F3: random in-place programs under random schedules against the text's function (folds included)")
@@ -2950,6 +2954,10 @@ def f4_checks(check, kf):
     good = [tbl(), m19(6000 // 4, _cells(cells[:3], AA, 2))]
     one = lambda c: m19(6000 // 4, _cells([c], AA, 1))
     C0 = (A[0], A[1], 9, 10, F4, 65, 66, 1, 15)
+    padded = m19(5888 // 4, struct.pack("<HHHH", 1, 0, 6000 // 4, 6000 // 4))   # n 1; the padding names the list too
+    check("the index at n is 5 though the table's padding (not read) names a good list; an alphabet code 0 is 5 (an"
+          " alphabet's codes are 32..255)", [plays([CEL(aux0=1)], [padded] + good[1:])[0], plays([CEL(aux0=0)], [padded] + good[1:])[0],
+           plays([CEL()], [good[0], m19(6000 // 4, _cells([C0], 6400 // 4, 1)), m19(6400 // 4, _alpha([65, 0]))])[0]], [5, 0, 5])
     check("CELLS taken; the walk's 5s: a table n 0, n 1025, its reserved u16, the index past n, a list count 0, its reserved"
           " bytes, an alphabet n 0, an alphabet code 31, a cell's old 31, a fill 16, a cell opt bit 4, a font outside the cache",
           [plays([CEL()], good)[0], plays([CEL()], [tbl(n=0)] + good[1:])[0], plays([CEL()], [tbl(n=1025)] + good[1:])[0],
@@ -2961,6 +2969,8 @@ def f4_checks(check, kf):
            plays([CEL()], [good[0], one(C0[:5] + (31,) + C0[6:])])[0], plays([CEL()], [good[0], one(C0[:7] + (16, 15))])[0],
            plays([CEL()], [good[0], one(C0[:8] + (0x1F,))])[0], plays([CEL()], [good[0], one(C0[:4] + (0x3FFF,) + C0[5:])])[0]],
           [0] + [5] * 12)
+    check("the values' 12: the noise past the steps (N 5, n 2: n - N below 1 without reaching 0)",
+          plays([CEL(steps=2)], [tbl(), m19(6000 // 4, _cells(cells[:3], AA, 5))]), [12])
     check("the values' 12s: the noise at the steps (n - N = 0), an eased level 16; the field rules' 5s: kind 2, h1, w0, aux1,"
           " opt bit 6", plays([CEL(steps=2), CEL(lvl1=16), CEL(kind=2), CEL(h1=1), CEL(w0=1), CEL(aux1=1), CEL(opt=0x40)],
                             [tbl(), m19(6000 // 4, _cells(cells[:3], AA, 2))]), [12, 12, 5, 5, 5, 5, 5])

@@ -558,9 +558,9 @@ static int damage_glyphs_values(customCfwContext *ctx, const damage_seg *g) {
     return 1;
 }
 
-/* One v1 glyph record at (x, y) inside `c`, through `lut`, a source pixel of 0 not drawn; the stream read only up to `end`
- * (the instance's read range: the record was walked whole at the opening walk, and a write over it closes the instance) —
- * a stream that runs out ends the draw. */
+/* One v1 glyph record at (x, y) inside `c`, through `lut`, a source pixel of 0 not drawn; the stream read only inside the
+ * `room` bytes from the record to the instance's read range's end (the record was walked whole at the opening walk, and a
+ * write over it closes the instance) — a stream that runs out ends the draw. */
 static void damage_glyph_draw(uint8_t *buf, const damage_clip *c, int32_t x, int32_t y, const uint8_t *rec, uint32_t room,
                               const uint8_t *lut) {
     if (room < 2u) return;
