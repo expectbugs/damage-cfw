@@ -2195,11 +2195,11 @@ def destroy_checks(check, kf):
           " that present, the owned rect left as the owner had it and the rest from the frame; the gate given back (taken and"
           " given alike)", (pres[1] == pres[0], dest(lines)[0][1] == pres[0] + 1, marked(lines), gates[-1][0] == gates[-1][1]),
           (True, True, False, True))
-    lines = run(arm + [m19(16, DN), play(0), "hold 1", away, "gate busy 1", "destroy", "gate busy 0", "own 0", "hold 0", rd,
-                       "engstat", "crc"])
+    lines = run(arm + [m19(16, DN), play(0), "hold 1", away, "gate busy 1", "destroy", "gate busy 0", "own 0", "hold 0",
+                       "fpx 40 40 200 120", "engstat", "crc"])
     check("the gate not had at the destroy (another holder, the display task held): the pending job is withdrawn, the owner"
           " still ends, the stock destroy still runs; when the display task runs the job's refresh, nothing is copied from the"
-          " old block", (dest(lines)[0][0], owns(lines), marked(lines)), (1, [[0, 0]], False))
+          " old block (the owned rect and around it)", (dest(lines)[0][0], owns(lines), marked(lines)), (1, [[0, 0]], False))
     print("-- C3 F2: the destroy site with EFFECTS clear, or no context: the stock function and nothing else")
     lines = run(arm + [m19(16, DN), play(0), "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE).hex(), "ctxcrc",
                        "destroy", "ctxcrc", "own 0"])
