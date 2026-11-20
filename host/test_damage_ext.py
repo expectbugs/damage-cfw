@@ -1817,14 +1817,15 @@ def v2_walk_checks(check, kf):
           plays(arm, [prog2(track([seg2(7, 4)], 2, A)), D(0, kind=3), D(0, kind=5),
                       prog2(track([seg2(REVEAL, 4, kind=5)], 2, A), flags=OWN),
                       prog2(track([seg2(FILL, 4, kind=5)], 0x22, A))]), [R5] * 5)
-    check("F1 STAGE LIMIT (C3-spec §3; built by F3, F4, F5): PIECES, SHRINK and GLYPHS segments, a DRAW's w0/w1 (two axes),"
-          " its aux0/aux1 (the window) and a scaled DRAW of `new` are refused 5 in this stage",
+    check("STAGE LIMITS (C3-spec §3; F4, F5 remove them): a GLYPHS segment, a DRAW's w0/w1 (two axes), its aux0/aux1 (the"
+          " window) and a scaled DRAW of `new` are refused 5; F3 built PIECES and SHRINK (a uniform layer new and an unscaled"
+          " SHRINK in an OWN program are taken)",
           plays(arm, [prog2(track([seg2(PIECES, 4, kind=4, aux0=0x0101)], 2, A), flags=OWN),
                       prog2(track([seg2(SHRINK, 4)], NONE, A), flags=OWN),
                       prog2(track([seg2(GLYPHS, 4)], 2, A)),
                       D(0, w0=8, w1=8), D(0, aux0=1, aux1=2),
                       prog2(track([seg2(DRAW, 4, kind=SRC_NEW, xL=10, y=10, lvl0=15, lvl1=15, h0=8, h1=4)], 2, A), flags=OWN)]),
-          [R5] * 6)
+          [ok, ok] + [R5] * 4)
     check("a DRAW of `self` with a source window (aux0, aux1 not 0) is 5 whatever the stage (§7.5: kinds 2 and 4)",
           plays(arm, [prog2(track([seg2(DRAW, 4, kind=SRC_SELF, xL=10, y=10, lvl0=15, lvl1=15, aux1=2)], 2, A))]), [R5])
 
@@ -2342,6 +2343,295 @@ def fast_checks(check, kf):
     check("the fast renderer against C2's on 40,000 random cases (records up to 640 x 2048, clips, offsets past the panel,"
           " scales to 2048, levels, inversion, transparency, kept starts at and above the first shown row): no byte differs",
           [x[1] for x in d], [0, 0])
+
+# ---- C3 F3 (Damage FIRMWARE.md §7.2, §7.4, §7.5, §7.6's hash): PIECES and SHRINK — a model written from the text, the fold
+# invariant, the refusals ----
+def _u32(x): return x & 0xFFFFFFFF
+def _s32(x): x &= 0xFFFFFFFF; return x - (1 << 32) if x & 0x80000000 else x
+def _s16(x): x &= 0xFFFF; return x - 0x10000 if x & 0x8000 else x
+def hh(x):
+    x = _u32(x); x ^= x >> 16; x = _u32(x * 0x7FEB352D); x ^= x >> 15; x = _u32(x * 0x846CA68B); x ^= x >> 16; return x
+def H2(s, a): return hh(_u32(s) ^ hh(_u32(a) ^ 0x9E3779B9))
+def H3(s, a, b): return hh(H2(s, a) ^ hh(_u32(b) ^ 0x85EBCA6B))
+def _mul(a, b): return _s32(a * b)                                       # §7.2: 32-bit, wrapping, read as s32
+def _mul12(a, b): return _s32(a * b + 2048) >> 12
+def _E(ease, n, j, tab=None):
+    if j == 0 or n == 0: return 0
+    j = min(j, n)
+    if ease == 0: return 4096 * j // n
+    if ease == 1: r = n - j; return 4096 - (4096 * r * r) // (n * n)
+    return tab[min(j, len(tab)) - 1]
+def drop_order(n):
+    m = 0
+    while (1 << m) < n: m += 1
+    out = []
+    for t in range(1 << m):
+        i = int(format(t, f"0{m}b")[::-1], 2) if m else 0
+        if i < n: out.append(i)
+    return out
+
+class Mover:
+    """one in-place segment between WAITs: `pre` steps of WAIT before it, its own n steps"""
+    def __init__(self, pre, n, ease=0, tab=None, lvl0=15, lvl1=15):
+        self.pre, self.n, self.ease, self.tab, self.lvl0, self.lvl1 = pre, n, ease, tab, lvl0, lvl1
+    def j(self, k): return 0 if k <= self.pre else min(k - self.pre, self.n)
+    def e(self, k): return _E(self.ease, self.n, self.j(k), self.tab)
+    def L(self, k): return 15 if k == 0 else self.lvl0 + _mul12(self.lvl1 - self.lvl0, self.e(k))
+    def G(self, b, k):
+        G = list(range(16)); prev = self.L(b)
+        for t in range(b + 1, k + 1):
+            L = self.L(t); G = [0 if prev == 0 else min(15, (v * L) // prev) for v in G]; prev = L
+        return G
+
+def pieces_old_model(base, area, mv, b, k, gw, gh, model, vac, x=0, y=0, dx=0, dy=0, f1=4096, seed=0):
+    """§7.4's layer old from base step b to k: `base` a dict (x, y) -> level over the area"""
+    l, t, w, h = area
+    xs = [l + (i * w) // gw for i in range(gw + 1)]; ys = [t + (j * h) // gh for j in range(gh + 1)]
+    def D(i, j, kk):
+        f = _mul12(f1, mv.e(kk)) if kk else 0                                 # f0 = 0
+        if model == 0: return _mul12(dx, f), _mul12(dy, f)
+        if model == 1:
+            cx, cy = (xs[i] + xs[i + 1]) >> 1, (ys[j] + ys[j + 1]) >> 1
+            return _mul12(cx - x, f), _mul12(cy - y, f)
+        r = H3(seed, j * gw + i, 0); rx, ry = _s16(r & 0xFFFF), _s16(r >> 16)
+        return _mul(rx, _mul12(dx, f)) >> 15, _mul(ry, _mul12(dy, f)) >> 15
+    G = mv.G(b, k)
+    out = {}
+    clip = lambda x0, y0, x1, y1: (max(x0, l), max(y0, t), min(x1, l + w), min(y1, t + h))
+    for qy in range(t, t + h):
+        for qx in range(l, l + w):
+            v = vac
+            for j in range(gh):
+                for i in range(gw):
+                    (bx, by), (kx, ky) = D(i, j, b), D(i, j, k)
+                    mx0, my0, mx1, my1 = clip(xs[i] + kx, ys[j] + ky, xs[i + 1] + kx, ys[j + 1] + ky)
+                    if not (mx0 <= qx < mx1 and my0 <= qy < my1): continue
+                    sx, sy = qx - (kx - bx), qy - (ky - by)
+                    bx0, by0, bx1, by1 = clip(xs[i] + bx, ys[j] + by, xs[i + 1] + bx, ys[j + 1] + by)
+                    if bx0 <= sx < bx1 and by0 <= sy < by1: v = G[base[(sx, sy)]]
+            out[(qx, qy)] = v
+    return out
+
+def shrink_model(base, area, mv, b, k, w0, w1, h0, h1, anchor, vac):
+    """§7.5's SHRINK from base step b to k"""
+    l, t, Wa, Ha = area
+    def size(kk, full, s0, s1): return full if kk == 0 or (s0 | s1) == 0 else s0 + _mul12(s1 - s0, mv.e(kk))
+    Wb, Wk, Hb, Hk = size(b, Wa, w0, w1), size(k, Wa, w0, w1), size(b, Ha, h0, h1), size(k, Ha, h0, h1)
+    at = lambda a, full, sz: (full - sz) >> 1 if a == 1 else full - sz if a == 2 else 0
+    def places(full, sz, a):
+        kept = sorted(drop_order(full)[:sz]); o = at(a, full, sz)
+        return {R: o + r for r, R in enumerate(kept)}
+    rowsk, rowsb = places(Ha, Hk, anchor & 3), places(Ha, Hb, anchor & 3)
+    colsk, colsb = places(Wa, Wk, anchor >> 2), places(Wa, Wb, anchor >> 2)
+    inv_r = {v: R for R, v in rowsk.items()}; inv_c = {v: C for C, v in colsk.items()}
+    G = mv.G(b, k)
+    out = {}
+    for qy in range(Ha):
+        for qx in range(Wa):
+            if qy in inv_r and qx in inv_c:
+                out[(l + qx, t + qy)] = G[base[(l + colsb[inv_c[qx]], t + rowsb[inv_r[qy]])]]
+            else:
+                out[(l + qx, t + qy)] = vac
+    return out
+
+def f3_checks(check, kf):
+    import random
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS
+    LV = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15]
+    paint = "msg " + batch_hex(bytes([21]) + rect(0, 0, 640, 480) + bytes([2]),
+                               *[bytes([21]) + rect(30 + 5 * i + (i % 3), 20 + (i * 7) % 40, 1 + i % 4, 200) + bytes([LV[i % 14]]) for i in range(60)],
+                               *[bytes([21]) + rect(20, 30 + 9 * r, 400, 1 + r % 3) + bytes([(r * 5) % 16]) for r in range(20)])
+    arm = lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf, paint]
+    def val(lines, w): return [l.split()[1:] for l in lines if l.startswith(w + " ")]
+    def grid(hexs, area):
+        l, t, w, h = area
+        return {(l + c, t + r): int(hexs[r * w + c], 16) for r in range(h) for c in range(w)}
+    def flat(g, area):
+        l, t, w, h = area
+        return "".join("%x" % g[(l + c, t + r)] for r in range(h) for c in range(w))
+    def P(seg, area, back=NONE, extra=()): return prog2(track([seg], back, area), *extra, flags=OWN)
+    def play_steps(prog, area, T, wakes, period=34):
+        """PLAY at tick 1000 (its present draws step 1), then a wake at each tick in `wakes`; the area before, and after each"""
+        rd = "fpx %d %d %d %d" % area
+        cmds = arm + [rd, m19(16, prog), "tick 1000", play(0, period=period), rd]
+        for tk in wakes: cmds += [f"tick {tk}", "wake", rd]
+        lines = run(cmds)
+        return [x[0] for x in val(lines, "fpx")], rcs(lines)[-1]          # the PLAY's rc
+    def steps_of(wakes, T, period=34):
+        d, out = 1, [1]
+        for tk in wakes:
+            k = min(T, 1 + (tk - 1000) // period)
+            if k > d: d = k
+            out.append(d)
+        return out
+    every = lambda T: [1000 + 34 * j for j in range(1, T)]
+
+    print("-- C3 F3: the hash's values (§7.6)")
+    check("h, H2, H3 at the ten values the text gives",
+          [hh(0), hh(1), hh(0xFFFFFFFF), hh(0x12345678), H2(0, 0), H2(1, 0), H2(0x10001, 7), H3(0, 0, 0), H3(5, 3, 9), H3(0xBEEF, 12, 1)],
+          [0, 0x688990C0, 0x6768824A, 0xF5E71C96, 0xAE6F80F1, 0xA07C7A97, 0x2EC199FE, 0xB015CF54, 0x848366AC, 0xB056A444])
+    check("the drop orders at n = 1, 5, 6, 12 (§7.5)", [drop_order(n) for n in (1, 5, 6, 12)],
+          [[0], [0, 4, 2, 1, 3], [0, 4, 2, 1, 5, 3], [0, 8, 4, 2, 10, 6, 1, 9, 5, 3, 11, 7]])
+
+    print("-- C3 F3: PIECES layer old against §7.4's function, every step")
+    A = (41, 30, 57, 45)
+    cases = [
+        ("uniform, an odd dx right and dy up, the vacate level 6, the level ramp 15 -> 7 (G)",
+         dict(model=0, gw=1, gh=1, dx=13, dy=-9, vac=6, lvl1=7), 6),
+        ("uniform per-lens dx (xL/xR differ: the left lens here)", dict(model=0, gw=1, gh=1, dx=-21, dy=4, vac=0, lvl1=15), 5),
+        ("radial 4x3 tiles outward from inside the area, f1 4096", dict(model=1, gw=4, gh=3, x=60, y=50, vac=1, lvl1=15), 6),
+        ("radial 8x6 tiles from outside the area, f1 6000, ramp 15 -> 3", dict(model=1, gw=8, gh=6, x=20, y=95, vac=12, f1=6000, lvl1=3), 4),
+        ("random slices (gw 1, dy 0), 9 of them, seed 77", dict(model=2, gw=1, gh=9, dx=40, vac=4, seed=77, lvl1=15), 6),
+    ]
+    for what, kw, n in cases:
+        mv = Mover(0, n, 0, None, 15, kw.get("lvl1", 15))
+        seg = seg2(PIECES, n, kind=0, src=kw["vac"], xL=kw.get("x", 0), xR=kw.get("x", 0) + 3, y=kw.get("y", 0),
+                   dxL=kw.get("dx", 0), dxR=kw.get("dx", 0) + 2, dy=kw.get("dy", 0), lvl0=15, lvl1=kw.get("lvl1", 15),
+                   h0=kw.get("seed", 0), w1=kw.get("f1", 4096), aux0=kw["gw"] | (kw["gh"] << 8), aux1=kw["model"])
+        pics, r = play_steps(P(seg, A), A, n, every(n))
+        if r != 0:
+            check(f"PIECES layer old, {what}: the PLAY is taken", r, 0); continue
+        base = grid(pics[0], A); want = []
+        for k in range(1, n + 1):
+            out = pieces_old_model(base, A, mv, k - 1, k, kw["gw"], kw["gh"], kw["model"], kw["vac"], kw.get("x", 0), kw.get("y", 0),
+                                   kw.get("dx", 0), kw.get("dy", 0), kw.get("f1", 4096), kw.get("seed", 0))
+            want.append(flat(out, A)); base = out
+        check(f"PIECES layer old, {what}: steps 1..{n} equal the text's function (b = d each step)", pics[1:], want)
+
+    print("-- C3 F3: SHRINK against §7.5's function, every step and every anchor")
+    B = (60, 40, 37, 23)
+    for (w0, w1, h0, h1, what) in ((0, 0, 23, 5, "rows to 5"), (37, 9, 0, 0, "columns to 9"), (37, 0, 23, 0, "both to 0"),
+                                   (30, 12, 20, 7, "both, from below the area's size")):
+        for anchor in (0x0, 0x5, 0xA, 0x9, 0x6):
+            n = 5
+            mv = Mover(0, n, 1, None, 15, 9)
+            seg = seg2(SHRINK, n, ease=1, src=11, lvl0=15, lvl1=9, h0=h0, h1=h1, w0=w0, w1=w1, anchor=anchor)
+            pics, r = play_steps(P(seg, B), B, n, every(n))
+            base = grid(pics[0], B); want = []
+            for k in range(1, n + 1):
+                out = shrink_model(base, B, mv, k - 1, k, w0, w1, h0, h1, anchor, 11); want.append(flat(out, B)); base = out
+            check(f"SHRINK {what}, anchor {anchor:#x}: steps 1..{n} equal the text's function", pics[1:], want)
+
+    print("-- C3 F3: the fold invariant — schedules that draw different steps end alike (§7.2)")
+    rnd = random.Random(31)
+    progs = [
+        ("PIECES uniform", seg2(PIECES, 8, kind=0, src=3, dxL=-30, dxR=-28, dy=17, lvl0=15, lvl1=5, w1=4096, aux0=0x0101, aux1=0), A, 8),
+        ("PIECES radial 5x4", seg2(PIECES, 8, kind=0, src=1, xL=70, xR=70, y=52, lvl0=15, lvl1=15, w1=5000, aux0=5 | (4 << 8), aux1=1), A, 8),
+        ("PIECES random slices", seg2(PIECES, 7, kind=0, src=9, dxL=50, dxR=48, lvl0=15, lvl1=11, h0=4242, w1=4096, aux0=1 | (11 << 8), aux1=2), A, 7),
+        ("SHRINK rows, centre", seg2(SHRINK, 8, src=0, lvl0=15, lvl1=15, h0=23, h1=2, anchor=1), B, 8),
+        ("SHRINK columns, right", seg2(SHRINK, 6, ease=1, src=5, lvl0=15, lvl1=8, w0=37, w1=3, anchor=8), B, 6),
+        ("SHRINK both, bottom-centre", seg2(SHRINK, 9, src=7, lvl0=12, lvl1=3, w0=37, w1=11, h0=23, h1=6, anchor=6), B, 9),
+    ]
+    later = ("SHRINK unscaled (a dim) under a FILL repainted at every step", seg2(SHRINK, 6, src=0, lvl0=15, lvl1=4), B, 6)
+    folds = []
+    for name, seg, area, n in progs + [later]:
+        extra = (track([seg2(FILL, n, kind=14)], NONE, (area[0] + 3, area[1] + 2, 8, 6)),) if name.startswith("SHRINK unscaled") else ()
+        pr = P(seg, area, extra=extra)
+        a_pics, ra = play_steps(pr, area, n, every(n))
+        alike = True
+        for trial in range(6):
+            sub = sorted(rnd.sample(every(n), rnd.randint(0, n - 1)))
+            if every(n)[-1] not in sub: sub.append(every(n)[-1])
+            b_pics, rb = play_steps(pr, area, n, sub)
+            sa, sb = steps_of(every(n), n), steps_of(sub, n)
+            common = {k: a_pics[i + 1] for i, k in enumerate(sa)}
+            for i, k in enumerate(sb):
+                if common.get(k) != b_pics[i + 1]: alike = False
+        folds.append((name, ra == 0, alike))
+    check("for each in-place program (each model, radial tiles, slices, both SHRINK axes, anchors, a later track that repaints"
+          " what it painted), 6 random schedules each: the framebuffer at every common step and at step T equals the"
+          " every-step schedule's (each PLAY taken)", [(f[1], f[2]) for f in folds], [(True, True)] * len(folds))
+
+def f3_refusal_checks(check, kf):
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS
+    arm = lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf]
+    A = (40, 30, 60, 40)
+    def plays(progs, extra=()):
+        cmds = list(arm) + list(extra)
+        for pr in progs: cmds += [close(0xFF), m19(16, pr), play(0), "dmg"]
+        lines = run(cmds)
+        d = [dmg([l]) for l in lines if l.startswith("dmg ")]
+        r = rcs(lines)[-3 * len(progs) + 2::3]
+        return [x["refReason"] if rc else 0 for rc, x in zip(r, d)]
+    def PO(**kw):                                   # PIECES layer old, uniform unless told
+        base = dict(kind=0, src=3, dxL=10, dxR=10, lvl0=15, lvl1=15, w1=4096, aux0=0x0101, aux1=0)
+        base.update(kw); n = base.pop("steps", 4)
+        return prog2(track([seg2(PIECES, n, **base)], NONE, A), flags=OWN)
+    def PN(**kw):                                   # PIECES layer new
+        base = dict(kind=SRC_NEW, src=0, dxL=10, dxR=10, lvl0=15, lvl1=15, w0=4096, w1=0, aux0=0x0101, aux1=0)
+        base.update(kw); n = base.pop("steps", 4)
+        return prog2(track([seg2(PIECES, n, **base)], 2, A), flags=OWN)
+    def SH(**kw):
+        base = dict(src=0, lvl0=15, lvl1=15, h0=40, h1=10)
+        base.update(kw); n = base.pop("steps", 4)
+        return prog2(track([seg2(SHRINK, n, **base)], kw.pop("back", NONE) if "back" in kw else NONE, A), flags=OWN)
+    print("-- C3 F3: PIECES' refusals (§7.2, §7.4): each fails its own check")
+    check("taken: layer old uniform, radial, random slices; layer new uniform, radial, random with stagger 2",
+          plays([PO(), PO(aux0=4 | (3 << 8), aux1=1, dxL=0, dxR=0, xL=50, y=40), PO(aux0=1 | (5 << 8), aux1=2),
+                 PN(), PN(aux0=4 | (3 << 8), aux1=1, dxL=0, dxR=0, xL=50, y=40), PN(aux0=4 | (3 << 8), aux1=2 | (2 << 8), dy=5, steps=6)]),
+          [0] * 6)
+    check("the walk's 5s: kind 1, kind 2, h1 not 0, opt bit 5, layer old opt bit 4, layer old opt bit 6, model 3, aux1 bit 2,"
+          " layer old without OWN, layer new without OWN, an in-place track over a level backdrop",
+          plays([PO(kind=1), PO(kind=2), PO(h1=1), PO(opt=0x20), PO(opt=0x10), PO(opt=0x40), PO(aux1=3), PO(aux1=4),
+                 prog2(track([seg2(PIECES, 4, kind=0, src=3, dxL=10, lvl0=15, lvl1=15, w1=4096, aux0=0x0101)], NONE, A)),
+                 prog2(track([seg2(PIECES, 4, kind=SRC_NEW, dxL=10, lvl0=15, lvl1=15, w1=4096, aux0=0x0101)], 2, A)),
+                 prog2(track([seg2(PIECES, 4, kind=0, src=3, dxL=10, lvl0=15, lvl1=15, w1=4096, aux0=0x0101)], 5, A), flags=OWN)]),
+          [5] * 11)
+    TF = table(1024, 3000, 2000, 4096)                   # falls at j = 3
+    T3 = table(2048, 4096)                               # n 2: for steps 5 with stagger 3
+    check("a falling ease table on an in-place track 5; a staggered layer new's table read at n = steps - stagger (n 2 with"
+          " steps 5, stagger 3: taken; with stagger 2: 5); stagger >= steps with a table of its own n: 12 at the values",
+          plays([PO(ease=2, table=100)], extra=[m19(100, TF)]) + plays([PN(aux1=2 | (3 << 8), dy=5, steps=5, ease=2, table=100),
+                 PN(aux1=2 | (2 << 8), dy=5, steps=5, ease=2, table=100), PN(aux1=2 | (5 << 8), dy=5, steps=5, ease=2, table=100)],
+                 extra=[m19(100, T3)]), [5, 0, 5, 12])
+    check("the values' 12s: gw 0, gw 65, a 17 x 16 grid (272 pieces), uniform with aux0 not 0x0101, radial with a dx, stagger on"
+          " layer old, stagger = steps, layer new src 1, layer old src 16, layer old f0 not 0, layer old radial f1 < 0, layer old"
+          " random gw 2, layer old random dy, an eased level 16",
+          plays([PO(aux0=0 | (1 << 8)), PO(aux0=65 | (1 << 8), aux1=2), PO(aux0=17 | (16 << 8), aux1=1, dxL=0, dxR=0),
+                 PO(aux0=0x0201), PO(aux0=4 | (3 << 8), aux1=1), PO(aux1=0 | (1 << 8)), PN(aux1=2 | (4 << 8), dy=5, steps=4),
+                 PN(src=1), PO(src=16), PO(w0=5), PO(aux0=4 | (3 << 8), aux1=1, dxL=0, dxR=0, w1=0xFFFF), PO(aux0=2 | (3 << 8), aux1=2),
+                 PO(aux0=1 | (3 << 8), aux1=2, dy=4), PO(lvl1=16)]), [12] * 14)
+    print("-- C3 F3: SHRINK's refusals (§7.2, §7.5)")
+    check("taken: rows, columns, both, unscaled; every anchor pair",
+          plays([SH(), SH(h0=0, h1=0, w0=60, w1=0), SH(w0=50, w1=20), SH(h0=0, h1=0)] +
+                [SH(anchor=a) for a in (0, 1, 2, 4, 5, 6, 8, 9, 10)]), [0] * 13)
+    check("the walk's 5s: kind 1, opt 1, an x, a dy, aux0, aux1, a vertical anchor 3, a horizontal anchor 3, anchor bit 4, without"
+          " OWN; the values' 12s: w1 > w0, w0 > the area's width, h0 > its height, h0 0 with h1 not, the vacate level 16",
+          plays([SH(kind=1), SH(opt=1), SH(xL=1), SH(dy=1), SH(aux0=1), SH(aux1=1), SH(anchor=3), SH(anchor=12), SH(anchor=16),
+                 prog2(track([seg2(SHRINK, 4, src=0, lvl0=15, lvl1=15, h0=40, h1=10)], NONE, A)),
+                 SH(w0=10, w1=20), SH(w0=61, w1=0), SH(h0=41), SH(h0=0, h1=5), SH(src=16)]), [5] * 10 + [12] * 5)
+    print("-- C3 F3: the in-place track's rules (§7.2, 12)")
+    S1 = seg2(SHRINK, 4, src=0, lvl0=15, lvl1=15, h0=40, h1=10)
+    S0 = seg2(SHRINK, 4, src=0, lvl0=15, lvl1=9)        # unscaled: a dim, it moves no pixels
+    F = lambda a: track([seg2(FILL, 4, kind=9)], 2, a)
+    check("two non-WAIT segments 12; WAITs around one taken; not the first track 12; two in-place tracks 12; a later track"
+          " meeting a moving in-place track 12; a later track apart from it taken; a later track over a still one (a dim,"
+          " PIECES with f1 0) taken",
+          plays([prog2(track([S1, S1], NONE, A), flags=OWN),
+                 prog2(track([seg2(WAIT, 2), S1, seg2(WAIT, 2)], NONE, A), flags=OWN),
+                 prog2(F((0, 0, 10, 10)), track([S1], NONE, A), flags=OWN),
+                 prog2(track([S1], NONE, A), track([S0], NONE, (200, 200, 20, 20)), flags=OWN),
+                 prog2(track([S1], NONE, A), F((50, 40, 10, 10)), flags=OWN),
+                 prog2(track([S1], NONE, A), F((300, 300, 10, 10)), flags=OWN),
+                 prog2(track([S0], NONE, A), F((50, 40, 10, 10)), flags=OWN),
+                 prog2(track([seg2(PIECES, 4, kind=0, src=3, dxL=10, lvl0=15, lvl1=15, w1=0, aux0=0x0101)], NONE, A),
+                       F((50, 40, 10, 10)), flags=OWN)]),
+          [12, 0, 12, 12, 12, 0, 0, 0])
+    print("-- C3 F3: in place only in an OWN program, at a SET, a fire, a COMMIT (§7.2: 5)")
+    barm = lease + ["settings " + control(OP_FLAGS_SET, ALL | FLAG_BIND).hex(), "msg " + kf]
+    NOWN = prog2(track([S1], NONE, A))
+    lines = run(barm + [m19(16, NOWN), M(bset(0, ANY, UP, 0, 1, 0)), "dmg"])
+    set_r = (rcs(lines)[-1], dmg(lines)["refReason"])
+    PL = prog2(F(A))
+    lines = run(barm + [m19(16, PL), M(bset(0, ANY, UP, 0, 1, 0)), M(blst(0, count=8, shift=0, mark=1)), m19(16, NOWN), "tick 2000",
+                        "input 4 4 0"])
+    fire_r = [l.split()[3] for l in asends(lines) if l.split()[3][8:12] == "9a07"]
+    lines = run(barm + [M(blst(0, count=8, shift=0, mark=1)), m19(64, NOWN), M(commit_msg(0, 1, 0, 0, prog4=64)), "dmg"])
+    commit_r = (rcs(lines)[-1], dmg(lines)["refReason"])
+    check("SHRINK without OWN: a SET 5, a fire 5 (outcome 2), a COMMIT 5",
+          (set_r, fire_r, commit_r), ((-1, 5), [applied(1, RING, UP, 2000, reason=5, outcome=2).split()[3]], (-1, 5)))
 
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
@@ -2963,6 +3253,8 @@ def main():
     clip_checks(check, kf)
     destroy_checks(check, kf)
     fast_checks(check, kf)
+    f3_checks(check, kf)
+    f3_refusal_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
