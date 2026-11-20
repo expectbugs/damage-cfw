@@ -122,7 +122,9 @@
  *   C3 F1 (Damage FIRMWARE.md §7.3): `own N` (slot N's owns mark, version, record flags, owned rect), `pfail` (present_shadow's
  *                    next claim fails), `snapdoor HEX` (a request between the owned rects' snapshot and the job's publication),
  *                    `visits` (the output pixels the engine's renderers visited since the last ask; then reset)
- *   C3 F2: `shadow swap` (the container rebuilt: buffer A moved and zeroed, the old block overwritten with 0xEE)
+ *   C3 F2: `shadow swap` (the container rebuilt: buffer A moved and zeroed, the old block overwritten with 0xEE),
+ *                    `fastforce 0|1|2` (every opening walk on its own choice, the fast path, C2's), `keepcut N`, `walked`,
+ *                    `fastdiff SEED N` (the renderers' differential test), and `own N` gains the path bit
  * Every message the patch code sends answers "send TYPE SID HEX" — from the RIGHT lens
  * only: the stock senders refuse on the left lens (FUN_00475b14 -> FUN_0046f258 -> 8), and
  * so does h_send, so a test sees what the phone would.
@@ -183,6 +185,9 @@ extern volatile uint32_t host_present_claim_fail;   /* zlib_glue.c, host only (C
 extern void (*volatile host_snap_door)(void);       /* zlib_glue.c, host only (C3): run between the rects' snapshot and the publication */
 uint32_t host_own(uint32_t n, uint32_t *out);
 extern volatile uint32_t host_visits;               /* damage_draw.c, host only (C3): output pixels the renderers visited */
+extern volatile uint32_t host_walked, host_fast_force, host_keep_cut, host_fast_fallbacks;   /* damage_draw.c, host only (C3 F2) */
+uint32_t host_keep(uint32_t n, uint32_t t, uint32_t s, uint32_t *out);
+uint32_t host_fast_diff(uint32_t seed, uint32_t cases, uint32_t *first, uint32_t *scaled, uint32_t *rows);
 int damage_input_hook(const uint8_t *record, uint32_t len);   /* damage_input.c: the patched site's target */
 
 /* ---- fixed regions (addresses from the patch sources) ---- */
@@ -859,6 +864,26 @@ int main(void) {
             /* C3 F1: a request run between present_shadow's snapshot of the owned rects and the job's publication */
             if (!unhex(line + 9, snap_msg, sizeof snap_msg, &snap_len)) { printf("error snapdoor hex\n"); continue; }
             host_snap_door = h_snap_door;
+        } else if (!strncmp(line, "fastforce ", 10)) {
+            host_fast_force = (uint32_t)strtoul(line + 10, 0, 10);   /* C3 F2: 1 the fast path at every opening walk, 2 C2's */
+        } else if (!strncmp(line, "keepcut ", 8)) {
+            host_keep_cut = (uint32_t)strtoul(line + 8, 0, 10);      /* C3 F2: every kept length cut to N bytes (0: none) */
+        } else if (!strncmp(line, "fastfall", 8)) {
+            printf("fastfall %u\n", host_fast_fallbacks);   /* C3 F2: draws whose kept start was below their first row */
+        } else if (!strncmp(line, "keep ", 5)) {
+            unsigned n, t, sg;
+            uint32_t v[4] = {0};
+            if (sscanf(line + 5, "%u %u %u", &n, &t, &sg) != 3 || !host_keep(n, t, sg, v)) { printf("error keep\n"); continue; }
+            printf("keep %u %u %u %u %u %u %u\n", n, t, sg, v[0], v[1], v[2], v[3]);   /* POS LEN PASSED ROW */
+        } else if (!strncmp(line, "walked", 6)) {
+            printf("walked %u\n", host_walked);              /* C3 F2: RLE bytes the fast renderers read; then reset */
+            host_walked = 0;
+        } else if (!strncmp(line, "fastdiff ", 9)) {
+            /* C3 F2: the differential test, "fastdiff SEED N": answers "fastdiff N MISMATCHES FIRST SCALED ROWS" */
+            unsigned seed, cases;
+            if (sscanf(line + 9, "%u %u", &seed, &cases) != 2) { printf("error fastdiff\n"); continue; }
+            uint32_t first = 0, scaled = 0, rows = 0, bad = host_fast_diff(seed, cases, &first, &scaled, &rows);
+            printf("fastdiff %u %u %u %u %u\n", cases, bad, first, scaled, rows);
         } else if (!strncmp(line, "visits", 6)) {
             printf("visits %u\n", host_visits);          /* C3 F1: since the last ask, then reset */
             host_visits = 0;

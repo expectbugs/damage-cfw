@@ -2193,6 +2193,131 @@ def rebuild_checks(check, kf):
     check("a done owner (step T held) ends silently at the rebuild: no body, the rect copied from the new block",
           (owns(lines), len(m114(lines)), "e" in val(lines, "fpx")[0]), ([[2, 1], [0, 0]], 1, False))
 
+# ---- C3 F2 (Damage FIRMWARE.md §7.12): the fast DRAW path — the path per instance, the kept starts, the renderers ----
+def fast_checks(check, kf):
+    import random
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS
+    def armed(flags): return lease + ["settings " + control(OP_FLAGS_SET, flags).hex(), "msg " + kf]
+    def val(lines, w): return [l.split()[1:] for l in lines if l.startswith(w + " ")]
+    def fastbit(lines): return [int(l.split()[10]) for l in lines if l.startswith("own ")]
+    def walked(lines): return [int(x[0]) for x in val(lines, "walked")]
+    def keeps(lines): return [[int(v) for v in x[3:]] for x in val(lines, "keep")]
+    def fbs(lines): return [l.split()[2] for l in lines if l.startswith("crc ")]
+    TALL = [r % 15 + 1 if not 10 <= r < 20 else 7 for r in range(64) for _ in range(8)]   # 8 x 64; rows 10-19 one 80-px run
+    REC = struct.pack("<HH", 8, 64) + rle1(TALL)
+    def both(cmds):
+        """the framebuffer CRCs of `cmds` run with every opening walk forced onto the fast path and onto C2's, the fast
+        run's fallback count"""
+        on, off = run(["fastforce 1"] + cmds + ["fastfall"]), run(["fastforce 2"] + cmds)
+        return fbs(on), fbs(off), int(val(on, "fastfall")[0][0]), on
+    print("-- C3 F2: the path is the instance's (§7.12)")
+    P1 = prog(track([seg(DRAW, 4, src=4, xL=10, y=60, dy=10, lvl0=15, lvl1=15)], 2, (10, 100, 8, 20)))
+    ref = fbs(run(armed(FLAG_DRAW2 | FLAG_ENGINE) + [m19(4, REC), m19(64, P1), play(0, prog4=64), "tick 1034", "wake", "crc"]))
+    lines = run(armed(FLAG_DRAW2 | FLAG_ENGINE) + [m19(4, REC), m19(64, P1), play(0, prog4=64), "own 0",
+                "settings " + control(OP_FLAGS_SET, ALL).hex(), "walked", "tick 1034", "wake", "walked", "own 0", "crc"])
+    check("an instance opened with EFFECTS clear runs C2's path to its end: its bit 0, and after EFFECTS is armed its steps"
+          " read nothing through the fast path and draw C2's picture", (fastbit(lines), walked(lines)[1], fbs(lines) == ref),
+          ([0, 0], 0, True))
+    lines = run(armed(ALL) + [m19(4, REC), m19(64, P1), play(0, prog4=64), "own 0",
+                "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE).hex(), "walked", "tick 1034", "wake", "walked", "own 0", "crc"])
+    check("one opened armed runs the fast path to its end: its bit 1, and after a disarm its steps still read through it,"
+          " the same picture", (fastbit(lines), walked(lines)[1] > 0, fbs(lines) == ref), ([1, 1], True, True))
+    FB = prog(track([seg(DRAW, 4, src=4, xL=10, y=60, dy=10, lvl0=15, lvl1=15)], 2, (10, 100, 8, 20)))
+    lines = run(armed(ALL | FLAG_BIND) + [m19(4, REC), m19(64, FB), M(bset(0, ANY, UP, 0, 1, 0, prog4=64)),
+                M(blst(0, count=8, shift=0, mark=1)), "tick 2000", "input 4 4 0", "own 0", "keep 0 0 0"])
+    check("a fire with EFFECTS armed opens its local instance on the fast path, its start kept from the fire's own walk",
+          (fastbit(lines), keeps(lines)[0][3]), ([1], 30))
+
+    print("-- C3 F2: the kept start (§7.12): inside a token, two records, a RETARGET's restart, the early stop")
+    # rows 100..119 shown; y 60 -> 70: the first source row any step shows is 100 - 70 = 30
+    lines = run(armed(ALL) + [m19(4, REC), m19(64, P1), play(0, prog4=64), "keep 0 0 0"])
+    check("the opening walk keeps the first row any step can show (y 60 -> 70 over rows 100..119: row 30)", keeps(lines)[0][3], 30)
+    PT = prog(track([seg(DRAW, 2, src=4, xL=10, y=86, lvl0=15, lvl1=15)], 2, (10, 100, 8, 20)))   # first row 14: in the run
+    a, b, ff, on = both(armed(ALL) + [m19(4, REC), m19(64, PT), play(0, prog4=64), "keep 0 0 0", "crc", "tick 1034", "wake", "crc"])
+    check("a start inside a token (row 14 of the 80-px run from row 10: 32 pixels passed) draws C2's pixels, with no"
+          " fallback", (keeps(on)[0][2], keeps(on)[0][3], a == b, ff), (32, 14, True, 0))
+    REC2 = struct.pack("<HH", 6, 40) + rle1([(r * 3) % 16 for r in range(40) for _ in range(6)])
+    PTWO = prog(track([seg(DRAW, 3, src=4, xL=10, y=70, dy=8, lvl0=15, lvl1=15),
+                       seg(DRAW, 3, src=200, xL=12, y=95, dy=-6, lvl0=15, lvl1=9)], 2, (10, 100, 8, 20)))
+    a, b, ff, on = both(armed(ALL) + [m19(4, REC), m19(200, REC2), m19(64, PTWO), play(0, prog4=64), "keep 0 0 0", "keep 0 0 1",
+                                       "crc"] + [x for j in range(1, 7) for x in (f"tick {1000 + 34 * j}", "wake", "crc")])
+    check("a track of two records keeps a start for each segment and draws each from its own (C2's pixels at every step,"
+          " no fallback; the second's y 95 -> 89 over rows 100..119 keeps row 5)", (keeps(on)[0][3], keeps(on)[1][3], a == b, len(a), ff),
+          (22, 5, True, 7, 0))
+    PR = prog(track([seg(DRAW, 4, src=4, xL=10, y=0, dy=0, lvl0=15, lvl1=15, pref0=pref(4, 0), pref1=pref(8, 1))], 2, (10, 100, 8, 20)))
+    cmds = armed(ALL) + [m19(4, REC), m19(64, PR), play(0, prog4=64, P=(60, 10, 0, 0)), "keep 0 0 0", "crc", "tick 1034", "wake",
+                         "crc", retarget(0, P=(60, 30, 0, 0)), "keep 0 0 0", "crc"] + [x for j in range(1, 5) for x in (f"tick {1034 + 34 * j}", "wake", "crc")]
+    a, b, ff, on = both(cmds)
+    check("a RETARGET whose restart shows rows the opening steps never showed (y up to 90: row 10, above the opening's 30)"
+          " walks again and keeps the new start: C2's pixels at every step, no fallback",
+          (keeps(on)[0][3], keeps(on)[1][3], a == b, ff), (30, 10, True, 0))
+    PS = prog(track([seg(DRAW, 2, src=4, xL=10, y=-60, lvl0=15, lvl1=15, h0=192, h1=192)], 2, (10, 100, 8, 20)))  # H = 3h
+    a, b, ff, on = both(armed(ALL) + [m19(4, REC), m19(64, PS), "walked", play(0, prog4=64), "walked", "crc", "tick 1034", "wake", "crc"])
+    check("a scaled draw (H 192 = 3h) whose last output row inside the area takes a source row three output rows share: C2's"
+          " pixels (the early stop not a row early), no fallback", (a == b, ff), (True, 0))
+    PW = prog(track([seg(DRAW, 2, src=4, xL=10, y=0, lvl0=15, lvl1=15, h0=256, h1=256)], 2, (10, 0, 8, 256)))       # H = 4h
+    lines = run(["fastforce 1"] + armed(ALL) + [m19(4, REC), m19(64, PW), play(0, prog4=64), "walked", "tick 1034", "wake", "walked"])
+    check("a source row is decoded once a step: the PLAY (END, then step 1) walks the stream twice and a step once (its"
+          f" {len(rle1(TALL))} B), drawing the whole record four rows tall a row — not once an output row",
+          walked(lines), [2 * len(rle1(TALL)), len(rle1(TALL))])
+    lines = run(["fastforce 1", "keepcut 3"] + armed(ALL) + [m19(4, REC), m19(64, P1), "fpx 0 90 30 40", play(0, prog4=64),
+                "fpx 0 90 30 40"])
+    f0, f1 = [x[0] for x in val(lines, "fpx")]
+    inside = lambda f: "".join(f[r * 30 + 10:r * 30 + 18] for r in range(10, 30))
+    outside = lambda f: "".join(f[r * 30 + c] for r in range(40) for c in range(30) if not (10 <= c < 18 and 10 <= r < 30))
+    check("a kept length cut short (a host door: 3 B) ends the draw where the stream runs out: nothing written outside the"
+          " area, the area's rows past the cut at the backdrop (2)", (outside(f0) == outside(f1), inside(f1)[-8:]), (True, "2" * 8))
+
+    print("-- C3 F2: the engine with the fast path forced on and off, random programs with RETARGETs (§7.13's twice-run, wider)")
+    rnd = random.Random(20261119)
+    same = ran = accepted = retargeted = 0
+    fallbacks = 0
+    for n in range(160):
+        w, h = rnd.randint(1, 40), rnd.randint(1, 120)
+        pix = []
+        while len(pix) < w * h: pix += [rnd.randrange(16)] * rnd.choice((1, 2, 5, 9, 17, 40, 300))
+        rec = struct.pack("<HH", w, h) + rle1(pix[:w * h])
+        al, at = rnd.randint(0, 600), rnd.randint(0, 440)
+        area = (al, at, rnd.randint(1, min(40, 640 - al)), rnd.randint(1, min(40, 480 - at)))
+        verb = rnd.choice((DRAW, DRAW, DRAW, REVEAL))
+        H = rnd.choice((0, 0, rnd.randint(1, 3 * h)))
+        kw = dict(src=4, xL=area[0] + rnd.randint(-w, area[2]), y=0, lvl0=rnd.randint(0, 15), lvl1=rnd.randint(0, 15),
+                  pref0=pref(4, 0), pref1=pref(8, 1), ease=rnd.randint(0, 1))
+        if verb == DRAW:
+            kw.update(dxL=rnd.randint(-20, 20), opt=rnd.choice((0, 0x10, 0x20, 0x30)), h0=H, h1=H and rnd.randint(1, 3 * h),
+                      anchor=rnd.randint(0, 2) if H else 0)
+        else:
+            kw.update(opt=rnd.randint(0, 7), lvl0=0, lvl1=0)
+        segs = ([seg(WAIT, rnd.randint(1, 2))] if rnd.random() < 0.3 else []) + [seg(verb, rnd.randint(2, 6), **kw)]
+        pr = prog(track(segs, rnd.randrange(16), area))
+        P0 = area[1] + rnd.randint(-h - (H or 0), area[3])
+        P1 = rnd.randint(-60, 60)
+        cmds = armed(ALL) + [m19(4, rec), m19(400, pr), "tick 1000", play(0, period=20, prog4=400, P=(P0, P1, 0, 0)), "crc"]
+        t = 1000
+        rt = rnd.randint(1, 5)
+        for j in range(1, 9):
+            t += rnd.choice((10, 20, 20, 40))
+            cmds += [f"tick {t}", "wake", "crc"]
+            if j == rt: cmds += [retarget(0, P=(area[1] + rnd.randint(-h - (H or 0), area[3]), rnd.randint(-60, 60), 0, 0)), "crc"]
+        on, off = run(["fastforce 1"] + cmds + ["fastfall"]), run(["fastforce 2"] + cmds)
+        ran += 1
+        accepted += rcs(on)[3] == 0
+        retargeted += rcs(on)[-1] == 0 and rcs(on)[3] == 0
+        fallbacks += int(val(on, "fastfall")[0][0])
+        same += fbs(on) == fbs(off)
+    print(f"  note  {ran} random programs, {accepted} accepted, {retargeted} with their RETARGET taken")
+    check("every random program draws C2's framebuffer at every step with the fast path forced on as forced off, the"
+          " RETARGET restarts included, and no draw fell back to the stream's start", (same, fallbacks), (ran, 0))
+    print("-- C3 F2: the renderers' differential test (host_fast_diff)")
+    lines = run(["fastdiff 1 20000", "fastdiff 1001 20000"])
+    d = [[int(v) for v in x] for x in val(lines, "fastdiff")]
+    for seed, x in zip((1, 1001), d):
+        print(f"  note  seed {seed}: {x[0]} cases, {x[3]} scaled, {x[4]} from a start below row 0; mismatches {x[1]}")
+    check("the fast renderer against C2's on 40,000 random cases (records up to 640 x 2048, clips, offsets past the panel,"
+          " scales to 2048, levels, inversion, transparency, kept starts at and above the first shown row): no byte differs",
+          [x[1] for x in d], [0, 0])
+
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
 # owning instance open that path must stay byte-for-byte C2's"). Two things are pinned per present: with nothing open
@@ -2812,6 +2937,7 @@ def main():
     owned_fire_checks(check, kf)
     clip_checks(check, kf)
     rebuild_checks(check, kf)
+    fast_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

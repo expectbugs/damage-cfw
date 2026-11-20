@@ -283,7 +283,89 @@ uint32_t host_own(uint32_t n, uint32_t *out) {
     damage_own_box(in, damage_lens(), b);
     out[0] = in->state; out[1] = in->owns; out[2] = in->version; out[3] = in->pflags;
     out[4] = (uint32_t)b[0]; out[5] = (uint32_t)b[1]; out[6] = (uint32_t)b[2]; out[7] = (uint32_t)b[3];
-    return 8;
+    out[8] = in->fast;                                   /* C3 F2: the path bit */
+    return 9;
+}
+
+/* C3 F2: slot N's (4: the candidate row) kept start for track T, segment S: pos, len, passed, row */
+uint32_t host_keep(uint32_t n, uint32_t t, uint32_t s, uint32_t *out) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (!ctx || n > DMG_ENG_SLOTS || t >= DMG_ENG_TRACKS || s >= 8u) return 0;
+    const damage_seg_start *k = &ctx->eng_start[n][t * 8u + s];
+    out[0] = k->pos; out[1] = k->len; out[2] = k->passed; out[3] = k->row;
+    return 4;
+}
+
+/* C3 F2 (Damage FIRMWARE.md §7.12): the differential test of the fast DRAW path against the installed renderers. Each case:
+ * a random record (w 1..640, h 1..2048, runs of random length, levels 0..15 with long and short runs), a random clip inside
+ * the panel, offsets that may be negative or past the panel, unscaled or scaled to H 1..2048, a random level ramp (0..15,
+ * inverse or not), transparency or not, and a kept start at a random row at or above the first row the draw shows (0, the
+ * row itself, or between). C2's renderer (damage_render_runs / damage_render_scaled, the whole stream) draws into one
+ * framebuffer, the fast one (damage_fast_draw from the start damage_rle_keep kept) into a copy of it; any byte that
+ * differs is a mismatch. Returns the mismatches, *first the first one's case index (or N), *scaled the scaled cases,
+ * *rows the cases whose start was not row 0. A xorshift generator: the same seed, the same cases. */
+static uint32_t diff_rng;
+static uint32_t diff_next(void) { diff_rng ^= diff_rng << 13; diff_rng ^= diff_rng >> 17; diff_rng ^= diff_rng << 5; return diff_rng; }
+static uint32_t diff_upto(uint32_t n) { return n ? diff_next() % n : 0u; }
+static uint8_t diff_rec[4u * 640u * 2048u];              /* room for any stream the generator writes (a token per 1+ pixels) */
+static uint8_t diff_fb_a[153600], diff_fb_b[153600];
+uint32_t host_fast_diff(uint32_t seed, uint32_t cases, uint32_t *first, uint32_t *scaled, uint32_t *rows) {
+    diff_rng = seed ? seed : 1u;
+    uint32_t bad = 0;
+    *first = cases; *scaled = 0; *rows = 0;
+    for (uint32_t n = 0; n < cases; n++) {
+        uint32_t w = 1u + diff_upto(diff_upto(4u) == 0u ? 640u : 64u);
+        uint32_t h = 1u + diff_upto(diff_upto(4u) == 0u ? 2048u : 96u);
+        uint32_t total = w * h, idx = 0, pos = 0, cap = sizeof diff_rec - 8u;
+        uint8_t level = (uint8_t)diff_upto(16u);
+        while (idx < total && pos + 4u <= cap) {
+            uint32_t left = total - idx, run;
+            uint32_t form = diff_upto(10u);
+            if (form < 5u) run = 1u + diff_upto(15u);                 /* a 1-byte token */
+            else if (form < 8u) run = 16u + diff_upto(240u);          /* a 2-byte token */
+            else run = 256u + diff_upto(3000u);                       /* a 4-byte token */
+            if (run > left) run = left;
+            if (diff_upto(3u)) level = (uint8_t)diff_upto(16u);
+            if (run < 16u) { diff_rec[pos++] = (uint8_t)((run << 4) | level); }
+            else if (run < 256u) { diff_rec[pos++] = level; diff_rec[pos++] = (uint8_t)run; }
+            else { diff_rec[pos++] = level; diff_rec[pos++] = 0; diff_rec[pos++] = (uint8_t)run; diff_rec[pos++] = (uint8_t)(run >> 8); }
+            idx += run;
+        }
+        if (idx < total) { h = idx / w; if (h == 0u) { n--; continue; } total = w * h; }   /* the cap hit: a shorter record */
+        /* re-walk to the stream's exact length for w x h (the cap may have cut a run) */
+        damage_seg_start full;
+        uint32_t len;
+        if (!damage_rle_keep(diff_rec, pos, w, h, 0u, &full, &len)) { n--; continue; }
+        damage_clip c;
+        int32_t cl = (int32_t)diff_upto(640u), ct = (int32_t)diff_upto(480u);
+        c.l = cl; c.t = ct; c.r = cl + 1 + (int32_t)diff_upto(640u - (uint32_t)cl); c.b = ct + 1 + (int32_t)diff_upto(480u - (uint32_t)ct);
+        uint32_t H = diff_upto(2u) ? 0u : 1u + diff_upto(diff_upto(3u) ? 2048u : 64u);
+        int32_t outH = (int32_t)(H ? H : h);
+        int32_t x0 = (int32_t)diff_upto(640u + w + 40u) - (int32_t)w - 20;
+        int32_t y0 = (int32_t)diff_upto(480u + (uint32_t)outH + 40u) - outH - 20;
+        uint8_t lut[16], bt[256];
+        cfw_texture_make_lut((uint8_t)(diff_upto(16u) | (diff_upto(2u) ? CFW_TEXTURE_OPT_INVERSE : 0u)), lut);
+        for (uint32_t i = 0; i < 256u; i++) bt[i] = (uint8_t)((lut[i >> 4] << 4) | lut[i & 15u]);
+        int transparent = (int)diff_upto(2u);
+        /* the kept start: a row at or above the first source row shown (if any) */
+        int32_t r0 = c.t - y0 > 0 ? c.t - y0 : 0, r1 = c.b - y0 < outH ? c.b - y0 : outH;
+        uint32_t firstrow = r0 < r1 ? (H ? damage_scale_row((uint32_t)r0, h, H) : (uint32_t)r0) : h;
+        uint32_t pick = diff_upto(3u), R = pick == 0u ? 0u : pick == 1u ? firstrow : diff_upto(firstrow + 1u);
+        damage_seg_start keep;
+        damage_rle_keep(diff_rec, len, w, h, R, &keep, &len);
+        for (uint32_t i = 0; i < sizeof diff_fb_a; i++) diff_fb_a[i] = (uint8_t)diff_next();
+        for (uint32_t i = 0; i < sizeof diff_fb_a; i++) diff_fb_b[i] = diff_fb_a[i];
+        if (H) damage_render_scaled(diff_fb_a, 320u, &c, x0, y0, diff_rec, len, w, h, H, lut, transparent);
+        else damage_render_runs(diff_fb_a, 320u, &c, x0, y0, diff_rec, len, w, h, lut, transparent);
+        uint8_t rowbuf[320];
+        damage_fast_draw(diff_fb_b, 320u, &c, x0, y0, diff_rec, &keep, w, h, H, lut, bt, rowbuf, transparent);
+        int same = 1;
+        for (uint32_t i = 0; i < sizeof diff_fb_a && same; i++) same = diff_fb_a[i] == diff_fb_b[i];
+        if (!same) { if (bad == 0u) *first = n; bad++; }
+        if (H) (*scaled)++;
+        if (R) (*rows)++;
+    }
+    return bad;
 }
 
 /* The context's slot word holds a block (whatever peek says of it): did a get make one? */

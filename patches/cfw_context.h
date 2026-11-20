@@ -104,11 +104,14 @@ typedef struct {
     uint16_t wspare;
 } damage_track_state;
 
-/* C3 (FIRMWARE.md §7.12, built by F2): one DRAW or REVEAL segment of a record's kept start — the stream position of the
- * first source row any of its steps can show inside its area: a byte offset into the RLE stream and the pixels of that
- * token already passed; the source row it begins. 8 B; at most 64 an instance (8 tracks of 8 segments). */
+/* C3 (FIRMWARE.md §7.12, F2): one DRAW or REVEAL segment of a record, kept by the walk that opened the instance (or a
+ * RETARGET's): the stream position of the first source row any of its steps can show inside its area — a byte offset into
+ * the RLE stream and the pixels of that token already passed — the source row it begins, and the stream's length (a
+ * renderer reads only inside it). The record's width and height are its header's, inside the read range (§5.6). At most
+ * 64 an instance (8 tracks of 8 segments), by track × 8 + segment. */
 typedef struct {
     uint32_t pos;
+    uint32_t len;
     uint16_t passed;
     uint16_t row;
 } damage_seg_start;
@@ -462,8 +465,9 @@ typedef struct {
     uint8_t  c3_spare[3];
     uint16_t own_q[DMG_ENG_SLOTS][4];       /* each: l, t, w, h on this lens */
     damage_seg_start eng_start[DMG_ENG_SLOTS + 1u][DMG_ENG_SEGS];   /* F2 (§7.12): per slot, each DRAW/REVEAL segment of a
-                                             * record's kept start by track × 8 + segment; row 4 a message's or fire's
-                                             * candidate, for F2 to use as it designs (2.5 KiB a lens) */
+                                             * record's kept start; row 4 the candidate of the message or fire whose walk
+                                             * keeps them, copied into its slot's row when the instance opens (3.75 KiB a
+                                             * lens; written and read under the engine word) */
 } customCfwContext;
 
 /* The busy handshake between a task that is USING a buffer and a task that wants it FREED.

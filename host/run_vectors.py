@@ -64,6 +64,8 @@ BIN = OBJ / "cfw_host"
 DEFAULT_DIR = (pathlib.Path(os.environ["DAMAGE_VECTORS"]) if os.environ.get("DAMAGE_VECTORS")
                else pathlib.Path.home() / "damagewm/firmware/vectors")
 LEASE_OP = {"acquire": 5, "release": 6}
+FAST_FORCE = 0              # C3 F2 (Damage FIRMWARE.md §7.13): `--fast on|off` — every opening walk forced onto the fast
+                            # DRAW path (1) or C2's (2), the shim's `fastforce`; the twice-run of every engine vector
 
 def damage_control(op, arg):
     """A sid-0x09 request carrying field 112 ['D','M',1,op,argLo,argHi] (Damage FIRMWARE.md §3)."""
@@ -155,7 +157,7 @@ def run_lens(vec, lens):
     c1 = "features" in vec
     sets = feature_sets(vec)
     c2 = bool(sets) and all(s & FEATURE_BIND for s in sets)      # written for a bit-10 build only: "K"
-    lines = [f"lens {lens}"]
+    lines = [f"lens {lens}"] + ([f"fastforce {FAST_FORCE}"] if FAST_FORCE else [])
     per_step = []
     for st in vec["steps"]:
         msgs = wakes = inputs = 0
@@ -199,6 +201,7 @@ def run_lens(vec, lens):
         lines.append("dmg")
         if c1: lines += ["plan", "kcount", "sendword"]
         per_step.append((msgs, wakes, inputs))
+    if FAST_FORCE == 1: lines.append("fastfall")      # C3 F2: no draw found its kept start below its first row
     r = subprocess.run([str(BIN)], input="\n".join(lines) + "\n", capture_output=True, text=True)
     if r.returncode != 0:
         sys.exit(f"{vec['name']} lens {lens}: harness exited {r.returncode}\n{r.stderr}")
@@ -207,6 +210,9 @@ def run_lens(vec, lens):
     if errors:
         sys.exit(f"{vec['name']} lens {lens}: {errors}")
     crcs, rcs, refs, panels, notes, extras = [], [], [], [], [], []
+    if FAST_FORCE == 1:
+        ff = out.pop()
+        if ff != "fastfall 0": notes.append(f"the fast path fell back to the stream's start ({ff}): a kept start below a shown row")
     it = iter(out)
     for i, (n_msgs, n_wakes, n_inputs) in enumerate(per_step):
         # everything a step's ops answer comes before its "crc" line: an "rc" per message, a "wake" per
@@ -262,6 +268,10 @@ def main(argv):
     args = list(argv)
     write = "--write" in args
     if write: args.remove("--write")
+    global FAST_FORCE
+    if "--fast" in args:
+        i = args.index("--fast"); FAST_FORCE = {"on": 1, "off": 2}[args[i + 1]]; del args[i:i + 2]
+        if write: sys.exit("--fast checks the filled expectations; it never writes them")
     vdir = DEFAULT_DIR
     if "--dir" in args:
         i = args.index("--dir"); vdir = pathlib.Path(args[i + 1]); del args[i:i + 2]

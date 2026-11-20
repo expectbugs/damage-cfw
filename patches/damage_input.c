@@ -351,7 +351,8 @@ static uint32_t damage_input_decide(customCfwContext *ctx, const damage_bind_ent
     bzero((uint8_t *)c, sizeof *c);
     c->period = en->period; c->prog4 = en->prog4; c->cap4 = DMG_NO_CAPTURE;
     for (uint32_t i = 0; i < 4u; i++) c->param[i] = a->P[i];
-    if (!damage_motion_walk_as(ctx, c, DMG_WALK_NAMES | ((flags & DMG_FLAG_EFFECTS) ? DMG_WALK_EFFECTS : 0u))) return DMG_REF_RECORD;   /* C3: no OWN, version 2 with EFFECTS (§7.2) */
+    c->fast = (uint8_t)DMG_FAST_CHOICE((flags & DMG_FLAG_EFFECTS) != 0u);   /* C3 F2 (§7.12): the path, by the EFFECTS this fire read */
+    if (!damage_motion_walk_as(ctx, c, DMG_WALK_NAMES | DMG_WALK_KEEP | ((flags & DMG_FLAG_EFFECTS) ? DMG_WALK_EFFECTS : 0u))) return DMG_REF_RECORD;   /* C3: no OWN, version 2 with EFFECTS (§7.2) */
     if (damage_motion_has_self(ctx, c)) return DMG_REF_RECORD;
     if (!damage_motion_areas(c)) return DMG_REF_BOUNDS;
     if (!damage_motion_backdrops(ctx, c)) return DMG_REF_BOUNDS;
@@ -376,6 +377,7 @@ static void damage_input_open(customCfwContext *ctx, uint32_t slot, damage_insta
     c->t0 = FW_MS_TICK;
     in->state = DMG_INST_EMPTY;
     damage_motion_copy(in, c, sizeof *in);
+    if (c->fast) damage_motion_copy(ctx->eng_start[slot], ctx->eng_start[DMG_KEEP_CAND], sizeof ctx->eng_start[0]);   /* C3 F2 */
     in->state = DMG_INST_DRAWING;
 }
 
