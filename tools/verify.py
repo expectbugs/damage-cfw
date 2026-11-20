@@ -415,6 +415,7 @@ def main(argv):
         print("== 8. the masked section ==")
         built["unread_args"] = UNREAD_ARGS
         built["word_args"] = WORD_ARGS_READ
+        built["stores_read"] = STORES_READ                # C3 F5: the stores read by hand (the selftest's objects carry none)
         masked_check(built, r)
     tdo.cleanup()
 
@@ -511,7 +512,12 @@ NAMED_BYTE_CHANGES = {}
 # call of damage_render_scaled, r1 its own stacked fifth argument `c`, the paint's clip, and r2 its sixth, `x`); each
 # read by hand, named in DAMAGE.md. C2 F2's last fix round (C2-decisions R.2): held site for site — function, call target (a
 # symbol, or a call register's constant), register — as WORD_ARGS_READ is, so one site swapped for another FAILS.
-UNREAD_ARGS = (30, "b3f044539d62a97b37a92686ecf754359ed883b67da87f1d1aac982d61bf611d", (
+# C3 F5: 92 at the C3 candidate — C2's 30 less one (damage_motion_value's call of damage_motion_seg, now resolved) plus
+# 63 call sites under 47 keys the C3 stages added; each read by hand at instruction level (the register followed through
+# its stack slot to the source's argument), every one a context base, an instance, track or segment pointer inside
+# eng_inst[0..3] or on a stack, a buffer, a pointer to a walk's local, or an integer — never the busy word's address
+# (formed only inside the claim, the let-down and damage_engine_decide); the readings are in DAMAGE.md (C3 F5).
+UNREAD_ARGS = (92, "cdb9c14f08d8f3a4a45bd62a1df35839584e5ecbc0250aa79504e2ef89e9ee0c", (
     'cfw_builtin_draw_string bl cfw_builtin_glyph [r0]',
     'cfw_builtin_draw_string bl cfw_builtin_glyph [r1]',
     'cfw_builtin_draw_string bl cfw_builtin_glyph [r1]',
@@ -521,23 +527,85 @@ UNREAD_ARGS = (30, "b3f044539d62a97b37a92686ecf754359ed883b67da87f1d1aac982d61bf
     'damage_dispatch_v2 bl damage_cache_write_list [r3]',
     'damage_dispatch_v2 bl damage_refuse [r1]',
     'damage_dispatch_v2 bl present_shadow [r1]',
+    'damage_effects_paint bl damage_mover_of [r2]',
+    'damage_effects_paint bl damage_pieces_old [r3]',
+    'damage_effects_paint bl damage_shrink [r3]',
+    'damage_engine_present bl cfw_draw_flags [r0]',
+    'damage_engine_present bl damage_engine_decide [r0]',
+    'damage_engine_present bl damage_engine_note_done [r0]',
+    'damage_engine_present bl damage_engine_note_done [r1]',
+    'damage_engine_present bl damage_motion_paint [r0]',
     'damage_engine_thread blx 0x0044969d [r3]',
+    'damage_glyphs_walk bl damage_glyphs_alpha_in [r3]',
+    'damage_glyphs_walk bl damage_glyphs_alpha_in [r3]',
+    'damage_glyphs_walk bl damage_glyphs_alphabet [r2]',
+    'damage_glyphs_walk bl damage_glyphs_alphabet [r2]',
+    'damage_glyphs_walk bl damage_glyphs_alphabet [r3]',
+    'damage_glyphs_walk bl damage_glyphs_alphabet [r3]',
+    'damage_glyphs_walk bl damage_glyphs_glyph [r3]',
+    'damage_glyphs_walk bl damage_glyphs_glyph [r3]',
+    'damage_motion_fast bl damage_row_blit [r2]',
+    'damage_motion_paint bl damage_effects_paint [r0]',
+    'damage_motion_paint bl damage_effects_paint [r1]',
+    'damage_motion_paint bl damage_effects_paint [r2]',
+    'damage_motion_paint bl damage_effects_paint [r3]',
+    'damage_motion_paint bl damage_motion_source [r0]',
+    'damage_motion_paint bl damage_motion_source [r0]',
+    'damage_motion_paint bl damage_motion_source [r1]',
+    'damage_motion_paint bl damage_motion_source [r1]',
+    'damage_motion_paint bl damage_motion_source [r2]',
+    'damage_motion_paint bl damage_motion_source [r2]',
+    'damage_motion_paint bl damage_motion_source [r3]',
+    'damage_motion_paint bl damage_motion_source [r3]',
+    'damage_motion_paint bl damage_motion_value [r0]',
+    'damage_motion_paint bl damage_motion_value [r0]',
+    'damage_motion_paint bl damage_motion_value [r1]',
+    'damage_motion_paint bl damage_motion_value [r1]',
+    'damage_motion_paint bl damage_motion_value [r2]',
+    'damage_motion_paint bl damage_motion_value [r2]',
+    'damage_motion_source b damage_motion_fast [r3]',
     'damage_motion_source bl damage_render_runs [r1]',
     'damage_motion_source bl damage_render_runs [r2]',
     'damage_motion_source bl damage_render_runs [r3]',
     'damage_motion_source bl damage_render_scaled [r1]',
     'damage_motion_source bl damage_render_scaled [r2]',
-    'damage_motion_value bl damage_motion_seg [r3]',
+    'damage_motion_source bl damage_row_blit [r2]',
+    'damage_motion_value bl damage_motion_source_size [r2]',
+    'damage_motion_value bl damage_motion_source_size [r3]',
     'damage_op_fill bl damage_read_lens_rect [r1]',
     'damage_op_lut bl damage_read_lens_rect [r1]',
+    'damage_op_motion bl damage_budget_ok [r2]',
+    'damage_op_motion bl damage_budget_ok [r2]',
     'damage_op_motion bl damage_engine_start [r1]',
     'damage_op_motion bl damage_engine_start [r2]',
     'damage_op_motion bl damage_engine_start [r3]',
     'damage_op_motion bl damage_motion_apply [r3]',
+    'damage_op_motion bl damage_motion_closes [r2]',
+    'damage_op_motion bl damage_motion_closes [r3]',
     'damage_op_motion bl damage_motion_commit [r3]',
     'damage_op_motion bl present_shadow [r1]',
     'damage_op_save bl damage_read_lens_rect [r1]',
+    'damage_pieces_new bl damage_pieces_D [r0]',
+    'damage_pieces_new bl damage_pieces_D [r2]',
+    'damage_pieces_old bl damage_mover_G [r1]',
+    'damage_pieces_old bl damage_mover_G [r2]',
+    'damage_pieces_old bl damage_mover_G [r3]',
+    'damage_pieces_old bl damage_pieces_D [r0]',
+    'damage_pieces_old bl damage_pieces_D [r0]',
+    'damage_pieces_old bl damage_pieces_D [r0]',
+    'damage_pieces_old bl damage_pieces_D [r0]',
+    'damage_refresh_hook blx 0x004ca565 [r2]',
+    'damage_refresh_hook blx 0x004ca565 [r3]',
+    'damage_shrink bl damage_mover_G [r1]',
+    'damage_shrink bl damage_mover_G [r2]',
+    'damage_shrink bl damage_mover_G [r3]',
     'damage_zwrite_inflate blx 0x005bea87 [r1]',
+    'display_copy_hook bl cfw_draw_flags [r0]',
+    'display_copy_hook bl cfw_draw_flags [r1]',
+    'display_copy_hook bl damage_engine_present [r0]',
+    'display_copy_hook bl damage_engine_present [r0]',
+    'display_copy_hook bl damage_engine_present [r2]',
+    'display_copy_hook blx 0x0047510f [r2]',
     'image_dispatch bl cfw_builtin_draw_string [r3]',
     'image_dispatch bl cfw_texture_draw_image [r3]',
     'image_dispatch bl cfw_texture_draw_string [r3]',
@@ -549,8 +617,26 @@ UNREAD_ARGS = (30, "b3f044539d62a97b37a92686ecf754359ed883b67da87f1d1aac982d61bf
 # every call it is handed on to, and found never to be stored through. Each is "function, the call (its target: a symbol,
 # or a call register's constant), [the register]"; the reading is in DAMAGE.md. Step 8 FAILS when the build's set differs
 # (a new site is read by hand, or made a source change, before this moves; one that no longer occurs is taken out).
-WORD_ARGS_READ = (1, "b3f044539d62a97b37a92686ecf754359ed883b67da87f1d1aac982d61bf611d",
-                  ("damage_engine_present blx 0x0047510f [r3]",))
+# C3 F5: + 2 — damage_container_destroy's calls of damage_motion_send_ui and of the gate's give FUN_0047386A with the
+# word's address left in r1 by the inlined let-down: damage_motion_send_ui writes r1 (`movs r1, #0`, after its context
+# test) before any read, and with no context returns without reading it; FUN_0047386A pushes r2/r3 (not r1), calls the
+# in-interrupt test FUN_00442228 (reads IPSR only) and writes r1 on every path before its next call (0x0047387E,
+# 0x00473890, 0x0047389E).
+WORD_ARGS_READ = (3, "cdb9c14f08d8f3a4a45bd62a1df35839584e5ecbc0250aa79504e2ef89e9ee0c",
+                  ("damage_container_destroy bl damage_motion_send_ui [r1]",
+                   "damage_container_destroy blxne 0x0047386b [r1]",
+                   "damage_engine_present blx 0x0047510f [r3]"))
+
+# C3 F5: the stores of the word's width (1 B) at offset 0 that step 8's reading cannot place (the register they go through
+# comes off a stack slot or a computed base), each read by hand at instruction level and found not to be the word —
+# "function mnemonic operands" (DAMAGE.md, C3 F5): damage_engine_present's deferred empty of a PLAY-AFTER's recorded owner
+# (r0 = r9 + slot·0x294, eng_inst[after] with after below 4 tested first: its state byte); damage_refresh_hook's
+# eng_owed_mask (r2 = ctx + 0x185C, spilled at 0x7C06 as r8 = r9 + 0x185C); damage_motion_seg's first store (r12 = its
+# stacked fifth argument, a damage_seg: a caller's local, an eval's on a stack, or ctx->eng_eval.g at ctx + 0x2754).
+STORES_READ = (3, "cdb9c14f08d8f3a4a45bd62a1df35839584e5ecbc0250aa79504e2ef89e9ee0c",
+               ("damage_engine_present strbeq r2, [r0]",
+                "damage_motion_seg strb.w r6, [r12]",
+                "damage_refresh_hook strb r1, [r2]"))
 
 # C2 F2 (C2-decisions B.8; FORK.md §3.1): the code sites the installed build lacks that a person has reviewed and
 # accepted, by run address, with the reason. Any other new site FAILS step 6, and so does a name here the build lacks.
@@ -2011,10 +2097,18 @@ def masked_check(b, r):
     r.check(f"every store to the busy word outside the masked section is an exclusive store, a claim's or a let-down's "
             f"compare-exchange ({n} stores listed above, {len(outside_plain)} plain outside)", n > 0 and not outside_plain,
             "; ".join(outside_plain) or "no store to the word found at all")
+    # C3 F5: a store the reading cannot place passes only when it is in STORES_READ, read by hand (function, mnemonic,
+    # operands); the check FAILS on any other and when the record names one the build lacks
+    sk = sorted(re.sub(r"^(\S+) 0x[0-9a-f]+ ", r"\1 ", u) for u in unresolved)
+    sr = b.get("stores_read") or (0, "-", ())
+    held_s = sorted(sr[2])
     r.check(f"every store of the word's width ({busy[1]} B) at offset 0, and every store over the word's own offset "
-            f"(0x{busy[0]:x}; C2 F0), is placed: the register it goes through is read on every path ({len(unresolved)} "
-            f"not resolved)", not unresolved,
-            "; ".join(unresolved) + " — may be the word: resolve it, or review it by name")
+            f"(0x{busy[0]:x}; C2 F0), is placed: the register it goes through is read on every path, or the store was read by "
+            f"hand ({len(unresolved)} not resolved, {sr[0]} read by hand at pin {sr[1][:8]}…: STORES_READ)",
+            sk == held_s and sr[0] == len(held_s),
+            ("not in the record: " + "; ".join(sorted(set(sk) - set(held_s))) + " — may be the word: resolve it, or read it "
+             "by hand" if set(sk) - set(held_s) else "") +
+            ("; the record names what the build does not have: " + "; ".join(sorted(set(held_s) - set(sk))) if set(held_s) - set(sk) else ""))
     r.check(f"every exclusive store to the busy word ({nx}) is a compare-exchange's: an ldrex of the word, its value "
             f"tested against IDLE ({idle}, the store writes ACTIVE) or ACTIVE ({active}, the store writes IDLE), the "
             f"store on the equal side", nx > 0 and not shapes, "; ".join(shapes) or "no exclusive store to the word")
@@ -2037,6 +2131,9 @@ def masked_check(b, r):
             ("" if len(keys) == len(set(keys)) else "; a site appears more than once: " + "; ".join(keys)))
     b["unread_found"] = sorted(ukeys)                     # the sites as UNREAD_ARGS holds them (for reading them by hand)
     rec = b.get("unread_args")
+    if rec is not None and sorted(ukeys) != sorted(rec[2]):   # C3 F5: the build's list in the record's form, to read by hand
+        r.note("the unread call arguments as UNREAD_ARGS would hold them (read each by hand before it moves): "
+               + repr(tuple(sorted(ukeys))))
     if rec is None: r.note(f"{len(unread)} call argument(s) the stack reading leaves unread: " + "; ".join(unread))
     else:
         held = sorted(rec[2])
