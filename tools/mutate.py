@@ -733,7 +733,10 @@ def run_masked(work):
         busy = vm.probe_field(pathlib.Path(td), build, vm.BUSY_FIELD, r)
         # C2 F2: with the A6-1 sites read by hand (WORD_ARGS_READ), as verify.py's main passes them; and the input hook's
         # exit check (§6.2: it never consumes), which also reads only the ARM build
-        vm.masked_check({"dis": dis.stdout, "base": 0, "busy": busy, "word_args": getattr(vm, "WORD_ARGS_READ", None)}, r)
+        # C3 X3: and the stores read by hand (STORES_READ, C3 F5), without which the unmutated copy's step 8 fails and the
+        # default sweep stops at its base
+        vm.masked_check({"dis": dis.stdout, "base": 0, "busy": busy, "word_args": getattr(vm, "WORD_ARGS_READ", None),
+                         "stores_read": getattr(vm, "STORES_READ", None)}, r)
         if hasattr(vm, "input_hook_exits"):
             probs, _ = vm.input_hook_exits(vm.parse_dis(dis.stdout))
             r.check("every exit of the input hook is the stock dispatcher's tail call", not probs, "; ".join(probs))
