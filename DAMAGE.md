@@ -26,7 +26,9 @@ commit.
   with the function offsets. `build_cfw.sh` and `patches/cfw_patches.json` carry the new pin.
 - `tools/verify.py`: the offline check before any flashing conversation — stock hash, the pinned
   output, reproducibility with the local clang, openCFW's Thumb-bit audit, the flasher's own size
-  guard, and the list of every changed site with its run address and containing function (since C1:
+  guard, the header's checksums and sizes recomputed (the preamble CRC-32 among them; since
+  2026-11-19), every patch classed by its file offset, and the list of every changed site with its
+  run address and containing function (since C1:
   compared with the installed build's, the display task's and the engine thread's stacks and the masked
   section — below).
 - `host/`: the patch sources compiled for 32-bit x86 with the firmware's addresses mapped, the
@@ -338,6 +340,20 @@ commit.
   Nothing is written on a touch that matches no entry or before the peek. `verify.py`: `UNREAD_ARGS` holds its 30 sites
   (function, call target, register) and FAILS on any difference, as `WORD_ARGS_READ` does. Host: the cold first fire,
   a stop inside the interval (the shim's `doortrc`), a stop before step 1. Candidate pin **`b3f04453…`**.
+- **`tools/verify.py` after the C2 flash review (2026-11-19) — on `c2`, tools only; the image unchanged (pin
+  `b3f04453…`):** the review's two gaps in the tool (reader A, A4) closed. Step 5 recomputes, with the file's own code,
+  every checksum and size the header stores: the main app's preamble CRC-32 over `payload[8:ps]` (the one the boot
+  program tests at the next start, which the flasher does not check), each component's TOC and subheader CRC-32C,
+  each TOC size against ps + 128, each payload inside the file and the main app's ending at the file's end, and the
+  preamble's top byte against the stock image's. That code must first reproduce all 20 such values in the stock
+  image (Even's own) or the step FAILS. Step 6 classes every patch by its file offset, never by its description, and
+  lists them in file order. A patch outside the main app's code past its preamble is the append at the payload's end
+  or one of the six header fields in `NAMED_OUTSIDE_CODE` (each with its reason, at its offset, 4 bytes, written
+  once). Anything else FAILS. Before this change, a patch in components 0 to 4 or in the preamble's other words
+  printed "metadata" and no check failed, and so did a new code site whose description held "crc" or "preamble"
+  (it skipped `NAMED_NEW_SITES`). The summary gives the count of checks. `--selftest` adds 25 cases on the stock image
+  and the committed set. Each case is made to FAIL by one changed byte (a preamble byte with the CRC-32Cs
+  recomputed, the form the flasher accepts), by one moved, widened, doubled or removed patch, or by a wrong CRC.
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).

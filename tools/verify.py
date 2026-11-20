@@ -11,8 +11,20 @@ patch list turns it into the custom image. This script proves, on this machine:
   3. the local clang regenerates the committed patch set exactly (reproducibility; --no-regen skips)
   4. the appended code block has no Thumb-bit defect (openCFW's thumb_branch_audit.py)
   5. the main app fits below the OTA flag with its preamble length bumped to match
-     (the flasher's own check_mainapp_fits_mram, not a reimplementation)
-  6. the list of changed sites, each with its run address and, when the decompile
+     (the flasher's own check_mainapp_fits_mram, not a reimplementation); and (the C2 flash
+     review, reader A's A4 (a)) every checksum and size the header stores, recomputed by this
+     file's own code, which must first reproduce every value the stock image stores (Even's):
+     the main app's preamble CRC-32 over payload[8:ps] — the one the boot program tests at the
+     next start, which the flasher does not check — each component's TOC and subheader CRC-32C,
+     each TOC size against ps + 128, each payload inside the file and the main app's ending at
+     the file's end, and the preamble's top byte against the stock image's
+  6. (A4 (b)) every patch classed by its file offset in the stock container, never by its
+     description, and listed in file order: a code site (inside the main app's code past its
+     preamble), the one append (at the payload's end), or one of the header fields the append
+     changes, named with its reason in NAMED_OUTSIDE_CODE; any other patch FAILS (one in
+     components 0 to 4, the container's header, a subheader's other fields, the preamble's
+     other words), and so does a named field not written exactly once;
+     the list of changed sites, each with its run address and, when the decompile
      corpus is present, the function it sits in — the review aid for FORK.md's
      "no boot-path sites" rule — and each code site compared with the installed
      build's (the patch set at --installed REF, default the branch `c1`, whose pin
@@ -85,14 +97,15 @@ patch list turns it into the custom image. This script proves, on this machine:
      leaves unread are counted, listed and held to the number recorded with the pin (UNREAD_ARGS)
 
     python3 tools/verify.py                       # stock image at ./g2_2.2.6.10.bin
-    python3 tools/verify.py --selftest            # steps 7 and 8's readers on synthetic code
+    python3 tools/verify.py --selftest            # steps 7 and 8's readers on synthetic code; steps 5 and 6's
+                                                  # header checks and classes on the stock image, each made to FAIL
     python3 tools/verify.py --stock PATH --no-regen
     python3 tools/verify.py --installed REF       # compare the sites with another ref's patch set
 
 Exit status is non-zero if any check fails. A pass does NOT authorise flashing:
 that takes Adam's in-the-moment go and the dry-run staircase (DAMAGE.md).
 """
-import hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, importlib.util
+import hashlib, json, os, pathlib, re, shutil, struct, subprocess, sys, tempfile, zlib, importlib.util
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PATCHES = ROOT / "patches"
@@ -132,10 +145,11 @@ def load_module(name, path):
     return mod
 
 class Report:
-    def __init__(self): self.fails = []
+    def __init__(self): self.fails, self.passes = [], 0
     def check(self, label, ok, detail=""):
         print(f"  {'PASS' if ok else 'FAIL'}  {label}" + (f"\n          {detail}" if detail and not ok else ""))
-        if not ok: self.fails.append(label)
+        if ok: self.passes += 1
+        else: self.fails.append(label)
     def note(self, text): print(f"  note  {text}")
 
 def main(argv):
@@ -214,7 +228,7 @@ def main(argv):
         r.check(f"{len(blob):,}-byte block at 0x{base:08x}: {total} constant interworking branches, all Thumb",
                 a.returncode == 0 and not bad and total > 0, "\n          ".join(bad) or a.stderr.strip())
 
-    print("== 5. the main app fits below the OTA flag ==")
+    print("== 5. the main app fits below the OTA flag; the header's checksums and sizes, recomputed ==")
     try:
         fl = load_module("g2flash_mod", FLASHER)
         segs = fl.validate_firmware(out)
@@ -225,6 +239,10 @@ def main(argv):
                 f"{(fl.OTA_FLAG_ADDR - end) // 1024} KB below the OTA flag", True)
     except Exception as exc:                 # report, never mask
         r.check("check_mainapp_fits_mram", False, str(exc))
+    # The C2 flash review's gap A4 (a): every checksum and size the header stores, recomputed by this file's own code,
+    # proven first on the stock image (Even's values) — the preamble CRC-32 among them, which the flasher does not check
+    for label, ok, detail in header_check(stock, out):
+        r.check(label, ok, detail)
 
     print("== 6. changed sites, against the installed build's ==")
     # Steps 6 to 8 read the build's own code: the sources compiled again with build.py's flags into a
@@ -252,10 +270,12 @@ def main(argv):
             if lo <= addr <= hi: return name
         return "-"
     app_start = comp_off + 128
+    # The C2 flash review's gap A4 (b): every patch is classed by its file offset against the stock container and listed
+    # in file order; its description decides nothing (it once did: "crc" or "preamble" in it, or any offset outside the
+    # code, printed "metadata" and no check failed)
+    classes, outside, stale_fields = classify_patches(spec["patches"], stock)
     def code_sites(patches):
-        return {p["offset"]: p for p in patches
-                if p["old"] != "" and app_start + pc.APP_PREAMBLE <= p["offset"] < app_start + old_ps
-                and "crc" not in p["desc"] and "preamble" not in p["desc"]}
+        return {p["offset"]: p for cls, p in classify_patches(patches, stock)[0] if cls == "code"}
     inst = subprocess.run(["git", "-C", str(ROOT), "show", f"{installed_ref}:patches/cfw_patches.json"],
                           capture_output=True, text=True)
     inst_sites = None
@@ -270,11 +290,16 @@ def main(argv):
             inst_sites = code_sites(inst_spec["patches"])
     cand_sites = code_sites(spec["patches"])
     new_sites, changed, named_bad, kind_bad, nb_bad, nb_named = [], 0, [], [], [], []
-    for p in spec["patches"]:
+    for cls, p in classes:
         off = p["offset"]
-        if p["old"] == "":
+        if cls == "append":
             print(f"    append   @file 0x{off:07x}  {len(p['new']) // 2:,} B  {p['desc']}")
-        elif off in cand_sites:
+        elif cls == "header":
+            print(f"    header   @file 0x{off:07x}  {p['desc']}")
+        elif cls == "OUTSIDE":
+            print(f"    OUTSIDE  @file 0x{off:07x}  {max(len(p['old']), len(p['new'])) // 2:,} B in {region(stock, off)}  "
+                  f"{p['desc']}")
+        else:
             run = off + pc.DELTA
             tag = "?"
             if inst_sites is not None:
@@ -321,8 +346,18 @@ def main(argv):
                     elif desc_target(q["desc"]) != desc_target(p["desc"]):
                         kind_bad.append(f"0x{run:08x}: the installed build's description names "
                                         f"{desc_target(q['desc'])}, this one's {desc_target(p['desc'])}")
-        else:
-            print(f"    metadata @file 0x{off:07x}  {p['desc']}")
+    # C2 flash review A4 (b): a patch outside the main app's code is the append or a field named with its reason
+    code_lo, code_hi = app_start + pc.APP_PREAMBLE, app_start + old_ps
+    count = {c: sum(1 for k, _ in classes if k == c) for c in ("code", "header", "append")}
+    r.check(f"every patch outside the main app's code (file 0x{code_lo:07x}..0x{code_hi:07x}, run 0x{code_lo + pc.DELTA:08x}"
+            f"..0x{code_hi + pc.DELTA:08x}) is the append at its payload's end or one of the header fields named with its "
+            f"reason in NAMED_OUTSIDE_CODE, at its offset and width, each written once ({len(classes)} patches by file "
+            f"offset: {count['code']} code, {count['header']} header, {count['append']} append; the description decides "
+            f"nothing; C2 flash review A4 (b))", not outside and not stale_fields,
+            ("outside the code and not named: " + "; ".join(
+                f"@file 0x{p['offset']:07x} {max(len(p['old']), len(p['new'])) // 2} B in {region(stock, p['offset'])} "
+                f"({p['desc']})" for p in outside) + " — a person reads it, and names it with its reason or removes it"
+             if outside else "") + (" named but not written exactly once: " + ", ".join(stale_fields) if stale_fields else ""))
     if not funcs: r.note(f"decompile corpus not found at {corpus_path}: function names omitted")
     if inst_sites is not None:
         gone = [f"0x{o + pc.DELTA:08x}" for o in inst_sites if o not in cand_sites]
@@ -377,9 +412,9 @@ def main(argv):
 
     print()
     if r.fails:
-        print(f"RESULT: {len(r.fails)} check(s) failed — do not flash.")
+        print(f"RESULT: {len(r.fails)} of {len(r.fails) + r.passes} check(s) failed — do not flash.")
         return 1
-    print("RESULT: all checks passed. This does NOT authorise flashing (DAMAGE.md).")
+    print(f"RESULT: all {r.passes} checks passed. This does NOT authorise flashing (DAMAGE.md).")
     return 0
 
 # ---- steps 7 and 8 -------------------------------------------------------------------------------
@@ -525,6 +560,159 @@ UI_TASK_FRAME = 40            # V: its frame at the dispatcher's call, `push.w {
 def new_site_problems(new_runs, named):
     """C2 F2: (the new code sites not named in `named`, the names `named` holds that are not new sites) — run addresses."""
     return sorted(a for a in new_runs if a not in named), sorted(a for a in named if a not in new_runs)
+
+# ---- step 5's header and step 6's classes (the C2 flash review, reader A's finding A4) -------------------------------
+# The EVENOTA container as the stock image lays it out (build072 flash-review-C2-A.md §1, read with the reader's own
+# code): a 0x40-byte header (the component count at +8); a 16-byte TOC entry per component at 0x40 + 16 i (id, the
+# subheader's file offset, size = payload size + 128, the payload's CRC-32C); a 128-byte subheader there (the payload
+# size ps at +8, the CRC-32C again at +12, the name at +48); then the payload. The main app's payload opens with a
+# 32-byte preamble: [0] the length the boot program programs in its low 24 bits (top byte 0x04, which the reader reads
+# as bit 26, the boot program's CRC test), [4] a CRC-32 (zlib's) over payload[8:ps], [0x14] the load address.
+# g2flash.py checks the CRC-32Cs, the length against ps and the load address; the preamble CRC-32 is tested only by the
+# boot program at the next start, after the whole transfer.
+MAINAPP = "ota/s200_firmware_ota.bin"
+PREAMBLE = 0x20
+
+def container(img):
+    """The components of an EVENOTA image: dicts of i, name, toc (its TOC entry's file offset), off (its subheader's),
+    size and crc (the TOC's), ps and sub_crc (the subheader's)."""
+    out = []
+    for i in range(struct.unpack_from("<I", img, 8)[0]):
+        toc = 0x40 + 16 * i
+        _eid, off, size, crc = struct.unpack_from("<IIII", img, toc)
+        ps, sub_crc = struct.unpack_from("<II", img, off + 8)
+        out.append(dict(i=i, name=bytes(img[off + 48:off + 128]).split(b"\0")[0].decode("latin1"), toc=toc, off=off,
+                        size=size, crc=crc, ps=ps, sub_crc=sub_crc))
+    return out
+
+def mainapp(comps):
+    """The one main-app component; raises ValueError for none or two."""
+    m = [c for c in comps if c["name"] == MAINAPP]
+    if len(m) != 1: raise ValueError(f"{len(m)} components named {MAINAPP}")
+    return m[0]
+
+_CRC32C = []
+def crc32c(buf):
+    """CRC-32C as the container stores it: the polynomial 0x1EDC6F41 fed most significant bit first, register 0, no
+    final xor (not the reflected iSCSI form). Written here apart from the build's and the flasher's; step 5 proves it on
+    the stock image's six components before it judges the output."""
+    if not _CRC32C:
+        for b in range(256):
+            c = b << 24
+            for _ in range(8): c = ((c << 1) ^ 0x1EDC6F41) & 0xFFFFFFFF if c & 0x80000000 else (c << 1) & 0xFFFFFFFF
+            _CRC32C.append(c)
+    c = 0
+    for x in buf: c = ((c << 8) & 0xFFFFFFFF) ^ _CRC32C[(c >> 24) ^ x]
+    return c
+
+def header_rows(img, c32c=crc32c):
+    """Every checksum and size the header stores beside the value recomputed here: (kind, label, file offset, stored,
+    recomputed) with kind "crc32c" (each component's TOC and subheader CRC-32C), "pre_crc" (the main app's preamble
+    CRC-32) or "size" (each TOC size against ps + 128, each payload's end inside the file, the main app's at its end)."""
+    rows, comps = [], container(img)
+    m = mainapp(comps)
+    for c in comps:
+        tag, end = f"[{c['i']}] {c['name']}", c["off"] + 128 + c["ps"]
+        rows.append(("size", f"{tag} TOC size (ps + 128)", c["toc"] + 8, c["size"], c["ps"] + 128))
+        if end > len(img):
+            rows.append(("size", f"{tag} payload end inside the file", c["off"] + 8, end, len(img)))
+            continue
+        crc = c32c(bytes(img[c["off"] + 128:end]))
+        rows.append(("crc32c", f"{tag} TOC CRC-32C", c["toc"] + 12, c["crc"], crc))
+        rows.append(("crc32c", f"{tag} subheader CRC-32C", c["off"] + 12, c["sub_crc"], crc))
+        if c is m:
+            pay = c["off"] + 128
+            rows.append(("size", f"{tag} payload end at the file's end", c["off"] + 8, end, len(img)))
+            rows.append(("pre_crc", f"{tag} preamble CRC-32 over payload[8:ps]", pay + 4,
+                         struct.unpack_from("<I", img, pay + 4)[0], zlib.crc32(bytes(img[pay + 8:end])) & 0xFFFFFFFF))
+    return rows
+
+def header_check(stock, out, c32c=crc32c):
+    """Step 5's header checks (C2 flash review A4 (a)), as (label, ok, detail): the code reproduces every value the stock
+    image stores (Even's own, so a check below is judged by code proven on the vendor's values); then on the output the
+    preamble CRC-32, every CRC-32C, every size, and the preamble's top byte against the stock image's."""
+    try:
+        srows, orows = header_rows(stock, c32c), header_rows(out, c32c)
+        stop, otop = (struct.unpack_from("<I", b, mainapp(container(b))["off"] + 128)[0] >> 24 for b in (stock, out))
+    except (struct.error, ValueError, IndexError) as exc:      # report, never mask
+        return [("the header of the stock image and of the output can be read", False, f"{type(exc).__name__}: {exc}")]
+    def n(rows, kind): return sum(1 for x in rows if x[0] == kind)
+    def bad(rows, kind=None): return "; ".join(f"{lbl} @file 0x{o:x}: stored 0x{s:08x}, recomputed 0x{v:08x}"
+                                               for k, lbl, o, s, v in rows if kind in (None, k) and s != v)
+    pre = [x for x in orows if x[0] == "pre_crc"]
+    comps = len(container(out))
+    pv = f"0x{pre[0][3]:08x}" if pre else "not computed (the main app's payload runs past the file)"
+    return [
+        (f"the header code reproduces every value the stock image stores, Even's own ({len(srows)} fields: "
+         f"{n(srows, 'crc32c')} TOC and subheader CRC-32Cs, {n(srows, 'pre_crc')} preamble CRC-32, {n(srows, 'size')} sizes)",
+         not bad(srows) and n(srows, "pre_crc") == 1 and n(srows, "crc32c") == 2 * len(container(stock)), bad(srows)
+         or "a component's CRC-32C or the preamble CRC-32 was not computed"),
+        (f"the preamble CRC-32 over payload[8:ps], stored {pv}, is the one recomputed here: the CRC the boot program "
+         f"tests at the next start, which the flasher does not check (C2 flash review A4 (a))",
+         len(pre) == 1 and pre[0][3] == pre[0][4], bad(orows, "pre_crc") or bad(orows, "size")),
+        (f"every component's TOC and subheader CRC-32C, recomputed here ({n(orows, 'crc32c')} fields, {comps} components)",
+         not bad(orows, "crc32c") and n(orows, "crc32c") == 2 * comps, bad(orows, "crc32c") or "a payload runs past the file"),
+        (f"every TOC size is its payload size + 128, every payload lies inside the file, the main app's ends at the file's "
+         f"end ({n(orows, 'size')} sizes)", not bad(orows, "size"), bad(orows, "size")),
+        (f"the preamble's top byte is the stock image's (0x{stop:02x}); the build writes only its low 24 bits", otop == stop,
+         f"0x{otop:02x} here"),
+    ]
+
+# The C2 flash review A4 (b): the patches a build makes outside the main app's code — the header fields the append
+# changes, by name, each with its reason and the check that judges its value. Step 6 resolves each to its file offset in
+# the stock container (outside_fields). A patch outside the code at any other offset or width FAILS step 6 (in components
+# 0 to 4, the container's header, a subheader's other fields, the preamble's other words), and so does a name here not
+# written exactly once (every build appends: step 4). The next build that needs another such patch adds it here, in view.
+NAMED_OUTSIDE_CODE = {
+    "toc_size": "the main app's TOC entry size: the append lengthens the payload; step 5 checks it is ps + 128",
+    "toc_crc": "the main app's CRC-32C in the TOC: the payload changed; step 5 recomputes it, the flasher checks it",
+    "sub_ps": "the main app's payload size ps in its subheader: the append; step 5 checks the payload ends at the file's "
+              "end, the flasher that the preamble length equals it",
+    "sub_crc": "the main app's CRC-32C in its subheader: the payload changed; step 5 recomputes it, the flasher checks it",
+    "pre_len": "the preamble length (its low 24 bits), what the boot program programs: the append; the flasher checks it "
+               "equals ps, step 5 that its top byte is the stock image's",
+    "pre_crc": "the preamble CRC-32 over payload[8:ps], which the boot program tests at the next start: the payload "
+               "changed; step 5 recomputes it",
+}
+
+def outside_fields(stock):
+    """NAMED_OUTSIDE_CODE's fields at their file offsets in the stock container: {offset: name}, each 4 bytes wide."""
+    m = mainapp(container(stock))
+    pay = m["off"] + 128
+    return {m["toc"] + 8: "toc_size", m["toc"] + 12: "toc_crc", m["off"] + 8: "sub_ps", m["off"] + 12: "sub_crc",
+            pay: "pre_len", pay + 4: "pre_crc"}
+
+def classify_patches(patches, stock, named=NAMED_OUTSIDE_CODE):
+    """C2 flash review A4 (b): each patch classed by its file offset in the stock container, in file order:
+    ([(class, patch)], the OUTSIDE patches, the names in `named` not written exactly once). Class "code": inside the
+    main app's code past its preamble, the old bytes' width kept; "append": the one append, at the payload's end, which
+    is the file's; "header": a field named in `named`, at its offset, 4 bytes; "OUTSIDE": anything else."""
+    m = mainapp(container(stock))
+    pay = m["off"] + 128
+    lo, hi = pay + PREAMBLE, pay + m["ps"]
+    fields = {o: k for o, k in outside_fields(stock).items() if k in named}
+    rows, seen = [], {k: 0 for k in named}
+    for p in sorted(patches, key=lambda p: p["offset"]):
+        off, n = p["offset"], len(p["old"]) // 2
+        if not p["old"]: cls = "append" if off == hi == len(stock) else "OUTSIDE"
+        elif len(p["new"]) != len(p["old"]): cls = "OUTSIDE"
+        elif lo <= off and off + n <= hi: cls = "code"
+        elif off in fields and n == 4: cls = "header"; seen[fields[off]] += 1
+        else: cls = "OUTSIDE"
+        rows.append((cls, p))
+    return rows, [p for c, p in rows if c == "OUTSIDE"], sorted(k for k, v in seen.items() if v != 1)
+
+def region(stock, off):
+    """Where file offset `off` lies in the stock container, for a person reading step 6's list."""
+    comps = container(stock)
+    if off < 0x40: return "the container's header"
+    if off < 0x40 + 16 * len(comps): return f"TOC entry {(off - 0x40) // 16}"
+    for c in comps:
+        pay = c["off"] + 128
+        if c["off"] <= off < pay: return f"[{c['i']}] {c['name']}'s subheader +0x{off - c['off']:x}"
+        if c["name"] == MAINAPP and pay <= off < pay + PREAMBLE: return f"the main app's preamble +0x{off - pay:x}"
+        if pay <= off < pay + c["ps"]: return f"[{c['i']}] {c['name']}'s payload"
+    return "past the stock image's end" if off >= len(stock) else "between components"
 
 def entry_copies(fl, i, loc):
     """C2 F2: what `loc` holds just before instruction i of Flow fl, along every path back through register moves and
@@ -2067,7 +2255,8 @@ def selftest():
     """The kept tests of steps 7 and 8's readers on synthetic code (C1-R6: note 5a's probe from focused read A, and one
     case each for A6-1's source rule, A6-2 (a) and (b) and note 5e; C2 F0: step 8 whole on each plant of STEP8_PLANTS,
     and the stack's other routes; C2 F0b: the plants for the focused read's corrections, and the unread-argument
-    record). `python3 tools/verify.py --selftest`."""
+    record; the C2 flash review's A4: steps 5 and 6's new checks on the stock image, header_selftest).
+    `python3 tools/verify.py --selftest`."""
     def F(rows): return Flow("syn", [(a, mn, ops) for a, mn, ops in rows])
     ok = []
     def t(name, got, want): ok.append(got == want); print(f"  {'PASS' if got == want else 'FAIL'}  {name}" + ("" if got == want else f": got {got!r}, want {want!r}"))
@@ -2173,8 +2362,93 @@ def selftest():
     fr[ENGINE_FN] = (96 + 1024, "static")
     t("C2 F2: step 7: a planted 1 KiB array in damage_engine_present takes it past (the check FAILS)",
       static_chain(ENGINE_FN, calls, fr)[0] <= STOCK_COPY_CHAIN, False)
+    header_selftest(t)
     print(f"selftest: {sum(ok)} of {len(ok)} pass")
     return 0 if all(ok) else 1
+
+def header_selftest(t):
+    """C2 flash review A4: step 5's header checks and step 6's classes on the stock image (DEFAULT_STOCK) and the
+    committed patch set, each check made to FAIL by one changed byte, one moved patch or a wrong CRC."""
+    if not DEFAULT_STOCK.exists():
+        t(f"A4: the stock image is at {DEFAULT_STOCK} (./build_cfw.sh --skip-venv fetches it)", False, True)
+        return
+    stock = DEFAULT_STOCK.read_bytes()
+    spec = json.loads(PATCH_JSON.read_text())
+    sys.path.insert(0, str(PATCHES))
+    out = load_module("apply_patches", PATCHES / "apply_patches.py").apply_ops(stock, spec["patches"])
+    t("A4: the committed patch set gives its pinned output", sha(out), spec["output_sha256"])
+    keys = (("the header code", "stock"), ("the preamble CRC-32", "pre_crc"), ("every component's", "crc32c"),
+            ("every TOC size", "size"), ("the preamble's top byte", "top"), ("the header of", "read"))
+    def failed(img, c32c=crc32c):
+        return sorted(next(k for p, k in keys if lbl.startswith(p)) for lbl, ok, _ in header_check(stock, img, c32c) if not ok)
+    comps = container(out)
+    m = mainapp(comps)
+    pay = m["off"] + 128
+    def mut(*flips, fix=False):
+        """`out` with each (offset, xor) applied; fix: the main app's CRC-32Cs then recomputed, as a fixer that forgets
+        the preamble CRC-32 writes them — the image g2flash.py's validate_firmware accepts (it checks those, not this)."""
+        b = bytearray(out)
+        for off, x in flips: b[off] ^= x
+        if fix:
+            crc = crc32c(bytes(b[pay:pay + m["ps"]]))
+            struct.pack_into("<I", b, m["toc"] + 12, crc); struct.pack_into("<I", b, m["off"] + 12, crc)
+        return bytes(b)
+    # A4 (a): step 5's header checks
+    t("A4 (a): step 5's header checks pass the stock image and the output", failed(out), [])
+    t("A4 (a): one byte of the preamble changed (payload+8), the CRC-32Cs recomputed: FAILS the preamble CRC-32 alone",
+      failed(mut((pay + 8, 0x01), fix=True)), ["pre_crc"])
+    t("A4 (a): one byte of the preamble changed (payload+8), nothing recomputed: FAILS the preamble CRC-32 and the "
+      "CRC-32Cs", failed(mut((pay + 8, 0x01))), ["crc32c", "pre_crc"])
+    t("A4 (a): one bit of the stored preamble CRC-32 (payload+4), the CRC-32Cs recomputed: FAILS the preamble CRC-32",
+      failed(mut((pay + 4, 0x80), fix=True)), ["pre_crc"])
+    t("A4 (a): one byte of the main app's code (payload+0x1000), the CRC-32Cs recomputed: FAILS the preamble CRC-32",
+      failed(mut((pay + 0x1000, 0x01), fix=True)), ["pre_crc"])
+    t("A4 (a): one byte of the main app's TOC CRC-32C: FAILS the CRC-32Cs alone", failed(mut((m["toc"] + 12, 0x01))),
+      ["crc32c"])
+    t("A4 (a): one byte of the main app's subheader CRC-32C: FAILS the CRC-32Cs alone", failed(mut((m["off"] + 12, 0x01))),
+      ["crc32c"])
+    t("A4 (a): one byte of [0]'s payload (another component): FAILS the CRC-32Cs alone",
+      failed(mut((comps[0]["off"] + 128 + 0x100, 0x01))), ["crc32c"])
+    t("A4 (a): the main app's TOC size one more: FAILS the sizes alone", failed(mut((m["toc"] + 8, 0x01))), ["size"])
+    t("A4 (a): one trailing byte past the main app's payload: FAILS the sizes alone", failed(out + b"\0"), ["size"])
+    t("A4 (a): the file 16 bytes short: FAILS the sizes, the CRC-32Cs and the preamble CRC-32", failed(out[:-16]),
+      ["crc32c", "pre_crc", "size"])
+    t("A4 (a): the preamble's top byte 0x04 cleared, the CRC-32Cs recomputed: FAILS the top byte alone",
+      failed(mut((pay + 3, 0x04), fix=True)), ["top"])
+    t("A4 (a): the header code with zlib's CRC-32 in place of the CRC-32C does not reproduce the stock image's values: "
+      "FAILS the proof", "stock" in failed(out, lambda b: zlib.crc32(b) & 0xFFFFFFFF), True)
+    # A4 (b): step 6's classes, by file offset
+    rows, outside, stale = classify_patches(spec["patches"], stock)
+    t("A4 (b): the committed patch set: nothing outside the code but the six named fields, each written once, and one "
+      "append", (outside, stale, sum(1 for c, _ in rows if c == "append")), ([], [], 1))
+    t("A4 (b): listed in file order", [p["offset"] for _, p in rows], sorted(p["offset"] for p in spec["patches"]))
+    t("A4 (b): the list reversed: the same classes in the same order", classify_patches(spec["patches"][::-1], stock)[0], rows)
+    def op(off, n, desc): return {"offset": off, "old": stock[off:off + n].hex(), "new": bytes(x ^ 0xFF for x in stock[off:off + n]).hex(), "desc": desc}
+    boot = next(c for c in comps if c["name"] == "ota/s200_bootloader.bin")
+    plant = op(boot["off"] + 128 + 0x100, 4, f"[{boot['i']}] {boot['name']} preamble crc32")
+    t("A4 (b): a patch in the boot program's payload whose description says 'preamble crc32' (the old rule printed it "
+      "'metadata'): OUTSIDE", classify_patches(spec["patches"] + [plant], stock)[1:], ([plant], []))
+    code = next(p for c, p in rows if c == "code")
+    t("A4 (b): a code site whose description says 'component crc32c' stays a code site (the old rule made it 'metadata')",
+      [c for c, p in classify_patches([dict(code, desc="component crc32c")], stock)[0]], ["code"])
+    plant = op(pay + 8, 4, "main-app preamble word 2")
+    t("A4 (b): a patch at the preamble's word 2 (payload+8): OUTSIDE",
+      classify_patches(spec["patches"] + [plant], stock)[1:], ([plant], []))
+    fields = {k: o for o, k in outside_fields(stock).items()}
+    narrow = [dict(p, old=p["old"][:4], new=p["new"][:4]) if p["offset"] == fields["toc_size"] else p for p in spec["patches"]]
+    t("A4 (b): the TOC size's patch 2 bytes wide in place of 4: OUTSIDE, and the field not written",
+      [len(classify_patches(narrow, stock)[1]), classify_patches(narrow, stock)[2]], [1, ["toc_size"]])
+    t("A4 (b): the preamble CRC-32's patch removed: the field not written",
+      classify_patches([p for p in spec["patches"] if p["offset"] != fields["pre_crc"]], stock)[1:], ([], ["pre_crc"]))
+    twice = spec["patches"] + [p for p in spec["patches"] if p["offset"] == fields["pre_crc"]]
+    t("A4 (b): the preamble CRC-32's patch twice: the field not written exactly once",
+      classify_patches(twice, stock)[2], ["pre_crc"])
+    named = {k: v for k, v in NAMED_OUTSIDE_CODE.items() if k != "pre_crc"}
+    t("A4 (b): 'pre_crc' left out of the named list: its patch is OUTSIDE",
+      [p["offset"] for p in classify_patches(spec["patches"], stock, named)[1]], [fields["pre_crc"]])
+    plant = {"offset": len(stock) - 4, "old": "", "new": "00000000", "desc": "append injected blobs to main-app payload"}
+    t("A4 (b): an append that does not start at the payload's end: OUTSIDE",
+      classify_patches(spec["patches"] + [plant], stock)[1:], ([plant], []))
 
 # C2 F2: the input hook as clang 22 lays it out in the candidate (2026-11-18), and plants of the exit check's failures.
 HOOK_BASE = [
