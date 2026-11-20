@@ -245,6 +245,12 @@ uint32_t host_bind_list(uint32_t n, uint32_t *out) {
     return 7;
 }
 
+/* C3 F5: list n's RING flag (`ring N`); 0xFF for no such list */
+uint32_t host_bind_ring(uint32_t n) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    return ctx && n < DMG_BIND_LISTS ? ctx->bind_list[n].ring : 0xFFu;
+}
+
 /* Entry n as `bentry` prints it: live, devType, eventId, list, step (as u8), slot, period, prog, then the four
  * {kind, arg (as u16)}. Returns the count of values. */
 uint32_t host_bind_entry(uint32_t n, uint32_t *out) {

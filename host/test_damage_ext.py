@@ -3428,6 +3428,79 @@ def f5_after_checks(check, kf):
     check("a CLOSE of a waiting in half (nothing drawn) is a close of a drawing instance: outcome 1, drawn 0",
           ([(x.get(4), x.get(6)) for x in m114s(lines) if x.get(2) == 1], insts(lines)[0][0]), ([(1, 0)], 0))
 
+# ---- C3 F5 (Damage FIRMWARE.md §7.8): the ring list, SET's kind 3, field 18 — written from the contract's text ----
+def blring(lst, items=0xFFFF, count=8, shift=0, pitch=32, mark=1, flags=1):
+    return bytes([27, 4, lst]) + struct.pack("<HHhhBB", items, count, shift, pitch, mark, flags)
+def m115s(lines):
+    out = []
+    for l in sends(lines):
+        for f, wt, v, raw in run_vectors._fields(bytes.fromhex(l.split()[3])):
+            if f == 115: out.append({g: x for g, w_, x, r_ in run_vectors._fields(v)})
+    return out
+
+def f5_ring_checks(check, kf):
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_BIND | FLAG_EFFECTS
+    A = (10, 10, 20, 8)
+    P1 = prog(track([seg(FILL, 2, kind=5)], 2, A))
+    ITEMS = struct.pack("<5h", 100, 101, 102, 103, 104)                    # an item table of 5 at off4 300
+    arm = lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf, m19(16, P1), m19(300, ITEMS)]
+    def lst(lines, n=0): return [x for x in blists(lines)]
+    def rings(lines): return [int(l.split()[2]) for l in lines if l.startswith("ring ")]
+    def refs(setup, msgs):
+        cmds = list(setup)
+        for m in msgs: cmds += [m, "dmg"]
+        lines = run(cmds)
+        d = [dmg([l]) for l in lines if l.startswith("dmg ")]
+        return [x["refReason"] if rc else 0 for rc, x in zip(rcs(lines)[-len(msgs):], d)]
+
+    print("-- C3 F5: LIST-RING (mode 27 sub 4): its length and flags, the shift modulo the count, a plain LIST and the empty table clear RING")
+    check("13 B taken; 12 B 1; flags 2 12; flags 0x81 12; count 0 12", refs(arm, [M(blring(0)), M(blring(0)[:-1]), M(blring(0, flags=2)),
+                                                                            M(blring(0, flags=0x81)), M(blring(0, count=0))]), [0, 1, 12, 12, 12])
+    lines = run(arm + [M(blring(0, count=5)), "ring 0", M(blring(0, count=5, shift=7)), "blist 0", M(blring(0, count=5, shift=-9)), "blist 0",
+                       M(blst(0, count=5, shift=0)), "ring 0", M(blst(0, count=5, shift=9)), "blist 0", M(blring(0, count=5, shift=3)), "blist 0",
+                       M(blring(1, count=4, flags=0)), "ring 1", "settings " + FC_RELEASE.hex(), "settings " + FC_ACQUIRE.hex(),
+                       "settings " + control(OP_FLAGS_SET, ALL).hex(), M(blst(2)), "ring 0"])
+    L = blists(lines)
+    check("RING set (1); cursor 0 + 7 mod 5 = 2; 2 - 9 mod 5 = 3 (Euclidean); a plain LIST clears RING (0) and a shift of 9 past"
+          " 5 is then lost (0xFFFF); a lost cursor stays lost under LIST-RING; flags 0 sets no RING; the empty table (a release"
+          " point, then the first mode 27) clears it", (rings(lines), [x[2] for x in L]), ([1, 0, 0, 0], [2, 3, 0xFFFF, 0xFFFF]))
+
+    print("-- C3 F5: SET's kind 3 (EFFECTS armed, else 12) and a fire on a RING list (§7.8)")
+    noeff = lease + ["settings " + control(OP_FLAGS_SET, ALL & ~FLAG_EFFECTS).hex(), "msg " + kf, m19(16, P1)]
+    K3 = ((3, 5), (0, 0), (0, 0), (0, 0))
+    check("a SET with a kind-3 parameter: 12 without EFFECTS, taken with it", [refs(noeff, [M(bset(0, ANY, UP, 0, 1, 0, params=K3))])[0],
+                                                                                refs(arm, [M(bset(0, ANY, UP, 0, 1, 0, params=K3))])[0]], [12, 0])
+    KK = ((1, 0), (2, 3), (3, 5), (1, 2))                                  # the item at v, v·pitch + 3, cursor + 5, the item at v + 2
+    def fire(cursor, step, count=5, pitch=7, flags=1, params=KK, setup=arm, eid=None):
+        lines = run(setup + [M(bset(0, ANY, UP if step > 0 else DOWN, 0, step, 0, params=params)),
+                             M(blring(0, items=300 if count == 5 else 0xFFFF, count=count, shift=cursor, pitch=pitch, flags=flags)),
+                             f"input {ANY} {UP if step > 0 else DOWN} 0", "blist 0"])
+        b = m115s(lines)[-1]
+        return (b.get(5), b.get(6), b.get(8), [b.get(f) for f in (10, 11, 12, 13)], b.get(18), blists(lines)[-1][2])
+    s16 = lambda v: v - 65536 if v > 32767 else v
+    got = fire(4, 1)
+    check("past the end (cursor 4, step +1, count 5): c' 0, v 5 — kind 1 the item at 5 mod 5 (100), kind 2 5·7 + 3 = 38, kind 3"
+          " the cursor before + 5 = 9, kind 1 + 2 at 7 mod 5 (102); field 18 = 1; the list's cursor 0",
+          (got[0], got[2], [s16(x) for x in got[3]], got[4], got[5]), (0, 0, [100, 38, 9, 102], 1, 0))
+    got = fire(0, -1)
+    check("past 0 (cursor 0, step -1): c' 4, v -1 — the item at 4 (104), -1·7 + 3 = -4, 0 + 5 = 5, the item at 1 (101); field 18",
+          (got[0], got[2], [s16(x) for x in got[3]], got[4], got[5]), (0, 4, [104, -4, 5, 101], 1, 4))
+    got = fire(1, 1)
+    check("inside the list (1 -> 2): no field 18; the same parameters as a plain list's", (got[0], [s16(x) for x in got[3]], got[4], got[5]),
+          (0, [102, 17, 6, 104], None, 2))
+    check("a one-item RING list: a scroll is the edge (outcome 1); the cursor stays", fire(0, 1, count=1, params=((0, 0),) * 4)[0::5], (1, 0))
+    lines = run(arm + [M(bset(0, RING, TAP, 0, 0, 0, params=((0, 0),) * 4)), M(blring(0, count=1)), f"input {RING} {TAP} 0", "blist 0"])
+    check("a one-item RING list: a tap (step 0) is not the edge: drawn (outcome 0), no field 18", [(b.get(5), b.get(18)) for b in m115s(lines)],
+          [(0, None)])
+    got = fire(4, 1, pitch=8000, params=((2, 0), (0, 0), (0, 0), (0, 0)))
+    check("kind 2 on a RING list outside s16 (v 5 · 8000 = 40000): 12", got[:2], (2, 12))
+    disarm = ["settings " + control(OP_FLAGS_SET, ALL & ~FLAG_EFFECTS).hex()]   # a hand disarm of EFFECTS alone
+    lines = run(arm + [M(bset(0, ANY, UP, 0, 1, 0, params=((0, 0),) * 4)), M(blring(0, count=5, shift=1))] + disarm + [f"input {ANY} {UP} 0", "blist 0"])
+    lines2 = run(arm + [M(bset(0, ANY, UP, 0, 1, 0, params=K3)), M(blst(0, count=5, shift=1))] + disarm + [f"input {ANY} {UP} 0"])
+    check("EFFECTS cleared by hand after the SET: a fire on a RING list 15, a fire on an entry with a kind-3 parameter 15",
+          [(b.get(5), b.get(6)) for b in m115s(lines) + m115s(lines2)], [(2, 15), (2, 15)])
+
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
 # owning instance open that path must stay byte-for-byte C2's"). Two things are pinned per present: with nothing open
@@ -4055,6 +4128,7 @@ def main():
     f4_wide_checks(check, kf)
     f5_draw_checks(check, kf)
     f5_after_checks(check, kf)
+    f5_ring_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

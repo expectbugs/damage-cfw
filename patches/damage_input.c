@@ -44,6 +44,7 @@ void (*volatile host_word_door)(void);
  *   [27][1] CLEAR  entry u8 (0..7, 0xFF all)                                                         (3 B)
  *   [27][2] LIST   list u8 (0..3) · items u16 (off4, 0xFFFF none) · count u16 (1..1024) · shift s16 ·
  *                  pitch s16 · mark u8                                                              (12 B)
+ *   [27][4] LIST-RING  LIST's body · flags u8 (bit 0 RING; bits 1-7 zero)  — C3 F5, FIRMWARE.md §7.8 (13 B)
  *
  * On the image lane, alone or in a batch; refused 8 in a self-test step (the container's list first,
  * zlib_glue.c). Not gated: no display gate, no present of its own, no fid. It claims the engine's word and
@@ -52,8 +53,10 @@ void (*volatile host_word_door)(void);
 #define DMG_BIND_SET      0u
 #define DMG_BIND_CLEAR    1u
 #define DMG_BIND_LIST     2u
+#define DMG_BIND_LIST_RING 4u         /* C3 F5 (§7.8) */
 #define DMG_BIND_SET_LEN  23u
 #define DMG_BIND_LIST_LEN 12u
+#define DMG_BIND_LIST_RING_LEN 13u
 #define DMG_BIND_SHORT    3u          /* CLEAR, and an unknown sub (3..255) */
 #define DMG_BIND_ALL      0xFFu
 #define DMG_BIND_ANY_DEV  0xFFu       /* a scroll entry's devType: any source */
@@ -62,12 +65,19 @@ void (*volatile host_word_door)(void);
 #define DMG_BIND_UP_ID    4u          /* UPROLL */
 #define DMG_BIND_DOWN_ID  5u          /* DOWNROLL */
 #define DMG_BIND_COUNT_MAX 1024u
-#define DMG_BIND_KINDS    3u          /* 0 arg · 1 the item table · 2 c' × pitch + arg */
+#define DMG_BIND_KINDS    3u          /* 0 arg · 1 the item table · 2 c' × pitch + arg; C3 F5 (§7.8): 3 cursor + arg, with EFFECTS */
+
+/* C3 F5 (§7.8): a mod n, Euclidean (never negative), n >= 1 */
+static int32_t damage_euclid(int32_t a, int32_t n) {
+    int32_t r = a % n;
+    return r < 0 ? r + n : r;
+}
 
 static uint32_t damage_bind_need(const uint8_t *src, uint32_t srclen) {
     if (srclen < 2u) return 2u;
     if (src[1] == DMG_BIND_SET) return DMG_BIND_SET_LEN;
     if (src[1] == DMG_BIND_LIST) return DMG_BIND_LIST_LEN;
+    if (src[1] == DMG_BIND_LIST_RING) return DMG_BIND_LIST_RING_LEN;
     return DMG_BIND_SHORT;
 }
 
@@ -113,13 +123,14 @@ static int damage_bind_check(customCfwContext *ctx, const uint8_t *src) {
     if (!(flags & DMG_FLAG_DRAW2)) { damage_refuse(src, DMG_REF_DRAW2); return -1; }
     if (!(flags & DMG_FLAG_ENGINE)) { damage_refuse(src, DMG_REF_FLAG); return -1; }
     if (!(flags & DMG_FLAG_BIND)) { damage_refuse(src, DMG_REF_FLAG); return -1; }
-    if (sub > DMG_BIND_LIST) { damage_refuse(src, DMG_REF_VALUE); return -1; }
+    if (sub > DMG_BIND_LIST && sub != DMG_BIND_LIST_RING) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (sub == DMG_BIND_CLEAR && src[2] >= DMG_BIND_ENTRIES && src[2] != DMG_BIND_ALL) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (sub == DMG_BIND_CLEAR) return 0;
-    if (sub == DMG_BIND_LIST) {
+    if (sub == DMG_BIND_LIST || sub == DMG_BIND_LIST_RING) {
         uint32_t items = rd16(src + 3), count = rd16(src + 5);
         if (src[2] >= DMG_BIND_LISTS) { damage_refuse(src, DMG_REF_VALUE); return -1; }
         if (count < 1u || count > DMG_BIND_COUNT_MAX) { damage_refuse(src, DMG_REF_VALUE); return -1; }
+        if (sub == DMG_BIND_LIST_RING && (src[12] & 0xFEu) != 0u) { damage_refuse(src, DMG_REF_VALUE); return -1; }   /* C3 F5: flags bits 1-7 */
         if (items != DMG_BIND_NONE && (ctx->texture_cache == 0 || items * 4u + 2u * count > damage_cache_size(ctx))) { damage_refuse(src, DMG_REF_RECORD); return -1; }
         return 0;
     }
@@ -131,7 +142,8 @@ static int damage_bind_check(customCfwContext *ctx, const uint8_t *src) {
     if (list >= DMG_BIND_LISTS) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (slot >= DMG_ENG_SLOTS) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (period < DMG_PERIOD_MIN || period > DMG_PERIOD_MAX) { damage_refuse(src, DMG_REF_VALUE); return -1; }
-    if (src[11] >= DMG_BIND_KINDS || src[14] >= DMG_BIND_KINDS || src[17] >= DMG_BIND_KINDS || src[20] >= DMG_BIND_KINDS) { damage_refuse(src, DMG_REF_VALUE); return -1; }
+    uint32_t kinds = DMG_BIND_KINDS + ((flags & DMG_FLAG_EFFECTS) ? 1u : 0u);   /* C3 F5 (§7.8): kind 3 while EFFECTS is armed, else 12 */
+    if (src[11] >= kinds || src[14] >= kinds || src[17] >= kinds || src[20] >= kinds) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (!tap && !damage_bind_is_scroll(dev, id, step)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (damage_bind_slot_taken(ctx, entry, list, slot)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     /* a scroll entry naming 0xFFFF walks too, and no program fits there (5); a tap entry naming it is report-only */
@@ -144,7 +156,7 @@ static void damage_bind_empty(customCfwContext *ctx) {
     for (uint32_t e = 0; e < DMG_BIND_ENTRIES; e++) ctx->bind_entry[e].live = 0;
     for (uint32_t l = 0; l < DMG_BIND_LISTS; l++) {
         damage_bind_list *L = &ctx->bind_list[l];
-        L->items = DMG_BIND_NONE; L->count = 0; L->cursor = 0; L->pitch = 0; L->mark = 0;
+        L->items = DMG_BIND_NONE; L->count = 0; L->cursor = 0; L->pitch = 0; L->mark = 0; L->ring = 0;
         L->newest = 0; L->has_newest = 0;
     }
 }
@@ -158,12 +170,14 @@ static void damage_bind_apply(customCfwContext *ctx, const uint8_t *src) {
     if (sub == DMG_BIND_CLEAR) {
         for (uint32_t e = 0; e < DMG_BIND_ENTRIES; e++)
             if (src[2] == DMG_BIND_ALL || src[2] == e) ctx->bind_entry[e].live = 0;
-    } else if (sub == DMG_BIND_LIST) {
+    } else if (sub == DMG_BIND_LIST || sub == DMG_BIND_LIST_RING) {
         damage_bind_list *L = &ctx->bind_list[src[2]];
         uint32_t old = L->cursor, count = rd16(src + 5);
         int32_t moved = (int32_t)old + (int16_t)rd16(src + 7);
         L->items = (uint16_t)rd16(src + 3); L->count = (uint16_t)count;
         L->pitch = (int16_t)rd16(src + 9); L->mark = src[11];
+        L->ring = (uint8_t)(sub == DMG_BIND_LIST_RING ? (src[12] & 1u) : 0u);   /* C3 F5 (§7.8): a plain LIST clears it */
+        if (L->ring && old != DMG_BIND_LOST) moved = damage_euclid(moved, (int32_t)count);   /* modulo the count, never lost */
         L->cursor = (old == DMG_BIND_LOST || moved < 0 || moved >= (int32_t)count) ? (uint16_t)DMG_BIND_LOST : (uint16_t)moved;
     } else {
         damage_bind_entry *en = &ctx->bind_entry[src[2]];
@@ -233,6 +247,8 @@ typedef struct {
     uint16_t seq, dev, cursor, prog4;
     int16_t  P[4];
     uint8_t  entry, outcome, reason, list, slot, mark, full, params, timed;   /* timed: field 16 measured (F7) */
+    uint8_t  wrapped;                                    /* C3 F5 (§7.8): field 18, the ring's v differed from c' */
+    uint16_t next;                                       /* C3 F5: the cursor the fire sets, c' */
 } damage_applied;
 
 static unsigned damage_applied_encode(const damage_applied *a, unsigned char *b) {
@@ -254,6 +270,7 @@ static unsigned damage_applied_encode(const damage_applied *a, unsigned char *b)
     k += damage_put_varint_field(b + k, 15, a->uptime);
     if (a->full && a->timed) k += damage_put_varint_field(b + k, 16, a->us);   /* omitted when the counter did not run */
     if (a->full) k += damage_put_varint_field(b + k, 17, a->mark);
+    if (a->full && a->outcome == 0u && a->wrapped) k += damage_put_varint_field(b + k, 18, 1u);   /* C3 F5: drew only */
     return k;
 }
 
@@ -321,12 +338,16 @@ static uint32_t damage_input_params(customCfwContext *ctx, const damage_bind_ent
         int32_t v = en->arg[i];
         if (en->kind[i] == 1u) {
             int32_t at = cn + en->arg[i];
+            if (L->ring && L->items != DMG_BIND_NONE) at = damage_euclid(at, (int32_t)L->count);   /* C3 F5: (v + arg) mod count */
             if (L->items == DMG_BIND_NONE || at < 0 || at >= (int32_t)L->count) return DMG_FIRE_EDGE;
             uint32_t off = (uint32_t)L->items * 4u + 2u * (uint32_t)at;
             if (ctx->texture_cache == 0 || off + 2u > damage_cache_size(ctx)) return DMG_REF_RECORD;
             v = (int16_t)rd16(ctx->texture_cache + off);
         } else if (en->kind[i] == 2u) {
             v = cn * (int32_t)L->pitch + en->arg[i];
+            if (v < -32768 || v > 32767) return DMG_REF_VALUE;
+        } else if (en->kind[i] == 3u) {                   /* C3 F5 (§7.8): the cursor before the move + arg, in s32 */
+            v = (int32_t)L->cursor + en->arg[i];
             if (v < -32768 || v > 32767) return DMG_REF_VALUE;
         }
         P[i] = (int16_t)v;
@@ -341,11 +362,17 @@ static uint32_t damage_input_decide(customCfwContext *ctx, const damage_bind_ent
                                     damage_instance *c, damage_applied *a) {
     uint32_t flags = ctx->dmg_flags;
     if (!(flags & DMG_FLAG_DRAW2) || !(flags & DMG_FLAG_ENGINE) || !(flags & DMG_FLAG_BIND) || !ctx->bind_live) return DMG_REF_FLAG;
+    /* C3 F5 (§7.8, step 7): a RING list, or an entry with a kind-3 parameter, needs EFFECTS (15) */
+    uint32_t k3 = en->kind[0] == 3u || en->kind[1] == 3u || en->kind[2] == 3u || en->kind[3] == 3u;
+    if ((L->ring || k3) && !(flags & DMG_FLAG_EFFECTS)) return DMG_REF_FLAG;
     if (L->cursor == DMG_BIND_LOST) return DMG_REF_LOST;
     if (en->prog4 == DMG_BIND_NONE && damage_input_local_in(ctx, en->slot, 0)) return DMG_REF_TAP_LOCAL;   /* report-only: step 11's test */
     if (en->prog4 == DMG_BIND_NONE) return 0;
-    int32_t cn = (int32_t)L->cursor + en->step;
-    if (cn < 0 || cn >= (int32_t)L->count) return DMG_FIRE_EDGE;
+    int32_t cn = (int32_t)L->cursor + en->step;          /* the virtual cursor v (a RING list's, unwrapped) */
+    if (L->ring && L->count == 1u && en->step != 0) return DMG_FIRE_EDGE;   /* C3 F5: a one-item ring's scroll; its tap is not */
+    if (!L->ring && (cn < 0 || cn >= (int32_t)L->count)) return DMG_FIRE_EDGE;
+    a->next = (uint16_t)(L->ring ? damage_euclid(cn, (int32_t)L->count) : cn);   /* c' */
+    a->wrapped = (uint8_t)(cn != (int32_t)a->next);
     uint32_t r = damage_input_params(ctx, en, L, cn, a->P);
     if (r != 0) return r;
     bzero((uint8_t *)c, sizeof *c);
@@ -418,7 +445,7 @@ static __attribute__((noinline)) void damage_input_fire(customCfwContext *ctx, c
             damage_input_close_set(ctx, en.slot, &c);
             damage_input_open(ctx, en.slot, &c, a.seq, c0, timed);
             L->newest = a.seq; L->has_newest = 1;
-            L->cursor = (uint16_t)((int32_t)L->cursor + en.step);
+            L->cursor = a.next;                                                   /* c' (C3 F5: a RING list's, wrapped) */
             opened = 1;
         }
         a.full = 1;
