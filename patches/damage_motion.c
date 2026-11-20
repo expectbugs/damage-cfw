@@ -1382,6 +1382,8 @@ static void damage_motion_apply(customCfwContext *ctx, uint8_t *shadow, damage_m
     damage_instance *c = &m->cand, *in = &ctx->eng_inst[m->slot];
     if (m->sub == DMG_MOTION_PLAY) {
         c->owns = (c->pflags & DMG_PROG_OWN) ? 1u : 0u;  /* C3 (§7.3): it meets by its owned rect from its close pass on */
+        if (c->owns) ctx->eng_live_shadow = shadow;      /* C3: the live pointer (this task's read of the container), as its
+                                                          * own present_shadow will publish it a moment later */
         for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
             damage_instance *o = &ctx->eng_inst[i];
             if (o->state == DMG_INST_EMPTY) continue;
@@ -1705,10 +1707,12 @@ static void damage_present_owners(customCfwContext *ctx) {
  * stock's one free of buffer A (0x004DCB24) — comes here, on the ui_task (a page rebuild or the cleanup of a failed build,
  * the shutdown, the timeout page, the main event handler), r0 the image container's handle; the caller does not read r0
  * after the call (0x00493DB2 writes it). Not a start path (FORK.md §3.1): it runs only when an EvenHub page goes.
- *   - No context, or EFFECTS clear (read once at entry, without the word, as the input hook reads BIND): nothing taken,
- *     counted or written — the stock function at once (C2's destroy, its window between a job's publication and its copy
- *     included; no owner exists with EFFECTS clear, §7.3).
- *   - EFFECTS armed: the display gate, taken as FUN_0047381E takes it — FUN_00441C44 with its wait of 1,000 ticks
+ *   - No context, or no owning instance open (each slot's state and owns mark read once without the word, as
+ *     present_shadow reads them: only this task makes an owner, so the read is exact): nothing taken, counted or written —
+ *     the stock function at once. On a build never armed that is every destroy: C2's, its window between a job's
+ *     publication and its copy included (C3-decisions K.2: the site keys on an owner being open, not on EFFECTS).
+ *   - An owner open, whatever EFFECTS says (one left by a hand disarm, or by a clear that landed on one lens): the
+ *     display gate, taken as FUN_0047381E takes it — FUN_00441C44 with its wait of 1,000 ticks
  *     (0x0047383C), the result read here (FUN_0047381E logs a failure and returns nothing). Taken: a job that was pending
  *     has been copied (the display task gives the gate only after its copy hook). Not taken (the display task has not run
  *     its queue for that long): a job still pending is withdrawn, its stale mark set, so no copy reads the old block.
@@ -1722,7 +1726,9 @@ typedef void (*dmg_image_destroy_fn)(void *handle);
 #define DMG_GATE_WAIT     1000u                                 /* FUN_0047381E's own wait: `mov.w r1, #0x3e8` at 0x0047383C */
 void damage_container_destroy(void *handle) {
     customCfwContext *ctx = peekCustomCfwContext();                               /* peek, never get */
-    if (ctx == 0 || !(ctx->dmg_flags & DMG_FLAG_EFFECTS)) { DMG_IMAGE_DESTROY(handle); return; }
+    uint32_t owner = 0;
+    if (ctx) for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) owner |= ctx->eng_inst[i].state != DMG_INST_EMPTY && ctx->eng_inst[i].owns;
+    if (!owner) { DMG_IMAGE_DESTROY(handle); return; }
     uint32_t h = damage_gate_handle();
     uint32_t taken = h != 0u && DMG_GATE_TRY(h, DMG_GATE_WAIT) != 0u;
     if (!taken && ctx->direct_pending) {                                          /* withdrawn: never copied from the old block */

@@ -2200,13 +2200,20 @@ def destroy_checks(check, kf):
     check("the gate not had at the destroy (another holder, the display task held): the pending job is withdrawn, the owner"
           " still ends, the stock destroy still runs; when the display task runs the job's refresh, nothing is copied from the"
           " old block (the owned rect and around it)", (dest(lines)[0][0], owns(lines), marked(lines)), (1, [[0, 0]], False))
-    print("-- C3 F2: the destroy site with EFFECTS clear, or no context: the stock function and nothing else")
-    lines = run(arm + [m19(16, DN), play(0), "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE).hex(), "ctxcrc",
-                       "destroy", "ctxcrc", "own 0"])
-    c = val(lines, "ctxcrc")
-    check("with EFFECTS clear (an owner left open by a disarm, set up so: none exists otherwise) the site calls the stock"
-          " function and nothing else: no gate take, no claim, not a byte of the context written, the owner untouched",
-          (dest(lines)[0][0], c[0] == c[1], owns(lines)), (1, True, [[1, 1]]))
+    print("-- C3 F3 (C3-decisions K.2): the destroy site keys on an owner being open, not on EFFECTS")
+    PO = prog2(track([seg2(FILL, 4, kind=9)], 2, A))                    # not owning
+    for flags, what in ((ALL, "set"), (FLAG_DRAW2 | FLAG_ENGINE, "clear")):
+        lines = run(arm + [m19(16, PO), play(0), "settings " + control(OP_FLAGS_SET, flags).hex(), "ctxcrc", "destroy",
+                           "ctxcrc"])
+        c = val(lines, "ctxcrc")
+        check(f"with no owner open (a non-owning instance drawing, EFFECTS {what}) the site calls the stock function and"
+              " nothing else: no gate take, no claim, not a byte of the context written",
+              (dest(lines)[0][0], c[0] == c[1]), (1, True))
+    lines = run(arm + [m19(16, DN), play(0), "tick 1034", "wake", "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE).hex(),
+                       "destroy", "own 0", "tick 1068", "wake", "fpx 40 40 200 120", "create", "tick 1080", away, rd])
+    check("an owner open with EFFECTS clear (left by a hand disarm) is ended at the destroy (its outcome-1 body) and no"
+          " later step or copy reads the old block",
+          (dest(lines)[0][0], owns(lines), [outcome(b) for b in m114(lines)], marked(lines)), (1, [[0, 0]], [(0, 1)], False))
     lines = run(["lens R", "ctxslot 0", "destroy", "ctxany", "ctxslot 1"])
     check("with no context the site makes none (peek, never get) and calls the stock function",
           (dest(lines)[0][0], val(lines, "ctxany")), (1, [["0"]]))
