@@ -122,9 +122,9 @@
  *   C3 F1 (Damage FIRMWARE.md §7.3): `own N` (slot N's owns mark, version, record flags, owned rect), `pfail` (present_shadow's
  *                    next claim fails), `snapdoor HEX` (a request between the owned rects' snapshot and the job's publication),
  *                    `visits` (the output pixels the engine's renderers visited since the last ask; then reset)
- *   C3 F2: `shadow swap` (the container rebuilt: buffer A moved and zeroed, the old block overwritten with 0xEE),
- *                    `fastforce 0|1|2` (every opening walk on its own choice, the fast path, C2's), `keepcut N`, `walked`,
- *                    `fastdiff SEED N` (the renderers' differential test), and `own N` gains the path bit
+ *   C3 F2: `fastforce 0|1|2` (every opening walk on its own choice, the fast path, C2's), `keepcut N`, `walked`,
+ *                    `fastdiff SEED N` (the renderers' differential test), and `own N` gains the path bit;
+ *                    `destroy` (the C3 destroy site, then common_image_destroy's stand-in), `create`, `ctxcrc`
  * Every message the patch code sends answers "send TYPE SID HEX" — from the RIGHT lens
  * only: the stock senders refuse on the left lens (FUN_00475b14 -> FUN_0046f258 -> 8), and
  * so does h_send, so a test sees what the phone would.
@@ -187,6 +187,8 @@ uint32_t host_own(uint32_t n, uint32_t *out);
 extern volatile uint32_t host_visits;               /* damage_draw.c, host only (C3): output pixels the renderers visited */
 extern volatile uint32_t host_walked, host_fast_force, host_keep_cut, host_fast_fallbacks;   /* damage_draw.c, host only (C3 F2) */
 uint32_t host_keep(uint32_t n, uint32_t t, uint32_t s, uint32_t *out);
+void damage_container_destroy(void *handle);        /* zlib_glue.c's neighbour: the C3 destroy site (damage_motion.c) */
+uint32_t host_ctx_crc(void);
 uint32_t host_fast_diff(uint32_t seed, uint32_t cases, uint32_t *first, uint32_t *scaled, uint32_t *rows);
 int damage_input_hook(const uint8_t *record, uint32_t len);   /* damage_input.c: the patched site's target */
 
@@ -203,7 +205,7 @@ int damage_input_hook(const uint8_t *record, uint32_t len);   /* damage_input.c:
 #define BUF_B       0x20130000u   /* reconstruction buffer B */
 #define HOST_FB     0x20160000u   /* the physical framebuffer the hook copies into */
 #define HOST_PANEL  0x20190000u   /* what the lens shows: the panel the refresh transfers into */
-#define BUF_A2      0x201C0000u   /* C3: the other place `shadow swap` moves buffer A to (a rebuilt container's) */
+#define BUF_A2      0x201C0000u   /* C3: the other place `create` puts buffer A (a rebuilt container's) */
 #define POOL_BASE   0x20300000u   /* FW_MALLOC's pool (the context must sit in firmware SRAM) */
 #define POOL_END    0x20340000u
 #define CARRIER_BYTES 165888u     /* 576 x 288, the EvenHub carrier's allocation */
@@ -213,7 +215,7 @@ int damage_input_hook(const uint8_t *record, uint32_t len);   /* damage_input.c:
 #define ZLIB_VER_ADDR     0x0078d654u
 
 static uint32_t lens_side = 1;          /* FW_SIDE(): 1 right, 2 left */
-static uint32_t cur_a = BUF_A;          /* C3: where the modeled container's buffer A is now (`shadow swap`) */
+static uint32_t cur_a = BUF_A;          /* C3: where the modeled container's buffer A is now (`create`) */
 static int panel_on = 1;                /* the display task's panel-on word (0x004744a8) */
 static int hold_jobs = 0, held_job = 0;
 static int queue_fail = 0;               /* C1 (F2b) `qfail`: FUN_00474066's put fails */
@@ -432,13 +434,35 @@ static uint32_t h_flags_set(uint32_t id, uint32_t f) { (void)id; os_flags_set++;
 static int gate_busy;
 static unsigned gate_tries;
 static uint32_t gate_try_wait = 0xFFFFFFFFu;
+static int h_display_queue(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t w, uint32_t hh);
 static uint32_t h_gate_try(uint32_t h, uint32_t ticks) {
     gate_tries++;
     gate_try_wait = ticks;
     if (h == 0) { fprintf(stderr, "cfw_host: the gate try was called with a null handle\n"); exit(3); }
     if (gate_busy) return 0;
+    /* C3: a try that waits (the destroy site's, 1,000 ticks) while a held job is queued: the display task runs that job
+     * meanwhile — its copy hook, then its give — and the take follows (the engine thread's tries wait 0: unchanged) */
+    if (ticks && held_job) {
+        held_job = 0;
+        hold_jobs = 0;                                    /* the display task is no longer busy elsewhere */
+        h_display_queue(held_args[0], held_args[1], held_args[2], held_args[3], held_args[4], held_args[5]);
+    }
     gate_takes++;
     return 1;
+}
+/* C3 F2 (Damage FIRMWARE.md §7.3, §7.13): common_image_destroy FUN_004DCA3C's stand-in — counted, the queue's presents
+ * at the call recorded, the current buffer A overwritten with the marker 0xEE (every pixel 14) before its "free", and the
+ * state's +0x8 cleared as stock clears it (0x004DCB2A); `create` gives the container a new, zeroed buffer A */
+static unsigned destroy_calls, destroy_presents_at, destroy_takes_at;
+static void h_image_destroy(void *handle) {
+    destroy_calls++;
+    destroy_presents_at = presents;
+    destroy_takes_at = gate_takes;
+    uint32_t a;
+    memcpy(&a, (uint8_t *)handle + 0x08, 4);
+    if (a) memset((void *)(uintptr_t)a, 0xEE, 153600u);
+    a = 0;
+    memcpy((uint8_t *)handle + 0x08, &a, 4);
 }
 static uint32_t h_flags_wait(uint32_t id, uint32_t f, uint32_t o, uint32_t t) {
     (void)id; (void)f; (void)o; (void)t;
@@ -507,6 +531,7 @@ static const struct jump jumps[] = {
     {0x00449499u, h_timer_start}, {0x004493b1u, h_timer_new}, {0x004494d9u, h_timer_stop}, {0x0044953fu, h_timer_stop},
     {0x00464b2fu, h_app_start}, {0x004e0cbbu, h_void}, {0x004e0ccfu, h_lookup}, {0x004da383u, h_complete_emit},
     {0x0047381fu, h_display_wait}, {0x0047386bu, h_display_signal}, {0x00474067u, h_display_queue},
+    {0x004dca3du, h_image_destroy},                       /* C3 F2: common_image_destroy's stand-in */
     {0x0046ca15u, h_display_copy}, {0x004ca565u, h_panel_refresh},
     {0x005455e5u, h_int_void}, {0x0054566du, h_int_void}, {0x0045f8fdu, h_event_forward}, {0x0058705du, h_compass_notify},
     {0x00474cd3u, h_malloc}, {0x00474d17u, h_free}, {0x00484181u, h_heap_malloc}, {0x0048429fu, h_heap_free},
@@ -807,15 +832,17 @@ int main(void) {
             memcpy(c + size + off, buf, n);
         } else if (!strncmp(line, "allocfail ", 10)) {
             alloc_fail_at = (unsigned)strtoul(line + 10, 0, 10);
-        } else if (!strncmp(line, "shadow swap", 11)) {
-            /* C3 F2 (Damage FIRMWARE.md §7.3; C3-F2-facts.md): the container rebuilt between two presents — buffer A moves to
-             * the other place, zeroed (common_image_create zeroes its new A, 0x004DC2A4), and the old block is overwritten
-             * with the marker 0xEE (every pixel 14), so any read of it shows */
-            uint32_t old = cur_a;
-            cur_a = cur_a == BUF_A ? BUF_A2 : BUF_A;
+        } else if (!strncmp(line, "destroy", 7)) {
+            /* C3 F2: evenhub_container_list_destroy's call through the site (0x00493DAC): answers "destroy CALLS PRESENTS
+             * TAKES" — the stand-in's calls, and the queue's presents and the gate takes when it ran */
+            damage_container_destroy(state);
+            printf("destroy %u %u %u\n", destroy_calls, destroy_presents_at, destroy_takes_at);
+        } else if (!strncmp(line, "create", 6)) {
+            cur_a = cur_a == BUF_A ? BUF_A2 : BUF_A;     /* C3 F2: a new container's buffer A, zeroed (0x004DC2A4) */
             memset((void *)(uintptr_t)cur_a, 0, 153600u);
-            memset((void *)(uintptr_t)old, 0xEE, 153600u);
             memcpy(state + 0x08, &cur_a, 4);
+        } else if (!strncmp(line, "ctxcrc", 6)) {
+            printf("ctxcrc %08x gate %u/%u\n", host_ctx_crc(), gate_takes, gate_gives);   /* C3 F2: the context's bytes */
         } else if (!strncmp(line, "shadow ", 7)) {
             uint32_t a = line[7] != '0' ? cur_a : 0u;
             memcpy(state + 0x08, &a, 4);

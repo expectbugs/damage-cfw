@@ -287,6 +287,19 @@ uint32_t host_own(uint32_t n, uint32_t *out) {
     return 9;
 }
 
+/* C3 F2: a CRC-32 of the whole context block (the destroy site's EFFECTS-clear pin: nothing written) */
+uint32_t host_ctx_crc(void) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (!ctx) return 0;
+    const uint8_t *b = (const uint8_t *)ctx;
+    uint32_t crc = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < sizeof *ctx; i++) {
+        crc ^= b[i];
+        for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
 /* C3 F2: slot N's (4: the candidate row) kept start for track T, segment S: pos, len, passed, row */
 uint32_t host_keep(uint32_t n, uint32_t t, uint32_t s, uint32_t *out) {
     customCfwContext *ctx = peekCustomCfwContext();

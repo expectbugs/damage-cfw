@@ -550,7 +550,11 @@ WORD_ARGS_READ = (1, "b3f044539d62a97b37a92686ecf754359ed883b67da87f1d1aac982d61
 # input dispatcher FUN_00442D86; accepted 2026-11-17) is on the installed build since C2 was flashed (2026-11-19), so it
 # is no longer new; C3 adds no site (Damage FIRMWARE.md §7: "No new patch site"). The next build that needs one names
 # it here, in view.
-NAMED_NEW_SITES = {}
+NAMED_NEW_SITES = {0x00493DAC: "bl damage_container_destroy: evenhub_container_list_destroy FUN_00493D02's call of "
+                               "common_image_destroy FUN_004DCA3C, the only way to stock's one free of buffer A (Damage "
+                               "FIRMWARE.md §7.1, §7.3; C3-F2-facts.md), C3's one new site -- it runs only when an EvenHub "
+                               "page is rebuilt or left, not a boot-time path (FORK.md §3.1); accepted 2026-11-19 "
+                               "(C3-decisions I)"}
 C2_INPUT_SITE = {0x00443FB0: "bl damage_input_hook (C2's site, the self-test's example)"}
 
 # C2 F2: the input hook (Damage FIRMWARE.md §6.2: it never consumes) and the ui_task it runs on (§5.2's table)
@@ -2338,10 +2342,12 @@ def selftest():
     t("C2 F2: step 6: its entry removed FAILS it", new_site_problems([0x00443FB0], {}), ([0x00443FB0], []))
     t("C2 F2: step 6: a second new site FAILS", new_site_problems([0x00443FB0, 0x00450000], C2_INPUT_SITE), ([0x00450000], []))
     t("C2 F2: step 6: a name the build lacks FAILS", new_site_problems([], C2_INPUT_SITE), ([], [0x00443FB0]))
-    # C3 F0: against the installed C2 build, C2's site is not new, and nothing is named: no new site passes, any new one FAILS
-    t("C3 F0: step 6: no new site and nothing named passes", new_site_problems([], NAMED_NEW_SITES), ([], []))
+    # C3 F0: against the installed C2 build, C2's site is not new; C3 F2 (C3-decisions I): the destroy site is the one named
+    t("C3 F2: step 6: the destroy site 0x00493DAC, named, passes", new_site_problems([0x00493DAC], NAMED_NEW_SITES), ([], []))
     t("C3 F0: step 6: C2's site seen as new again (the reference left at c1) FAILS",
-      new_site_problems([0x00443FB0], NAMED_NEW_SITES), ([0x00443FB0], []))
+      new_site_problems([0x00493DAC, 0x00443FB0], NAMED_NEW_SITES), ([0x00443FB0], []))
+    t("C3 F2: step 6: a build without the destroy site FAILS (a name the build lacks)", new_site_problems([], NAMED_NEW_SITES),
+      ([], [0x00493DAC]))
     # C2 F2: the input hook's exits, on the hook as clang lays it out (the candidate's object, 2026-11-18) and on plants
     for name, rows, want in HOOK_PLANTS:
         got = input_hook_exits({INPUT_HOOK: rows})

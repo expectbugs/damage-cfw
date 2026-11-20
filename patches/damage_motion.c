@@ -191,7 +191,7 @@ static void damage_engine_release_point(customCfwContext *ctx, int cache_goes) {
 #define DMG_PROG_LAND    0x02u                 /* flags bit 1: its last step copies the shadow in (needs OWN) */
 #define DMG_PROG_READS   0x80u                 /* the instance's own mark in its copy of the flags (the record's bit 7 is
                                                 * 5): an OWN program that reads the shadow — LAND, a `new` source or
-                                                * backdrop — drawn only on a direct present (C3-F2-facts.md (B)) */
+                                                * backdrop (the hook's guard when no pointer is published) */
 /* who walks a program (§7.2's rules differ by it), and the EFFECTS value the message or fire read once */
 #define DMG_WALK_NAMES   1u                    /* the records and tables the segments name (every walk but a SET's) */
 #define DMG_WALK_OWN_OK  2u                    /* a PLAY or a PLAY-AFTER: an OWN program may run */
@@ -1579,7 +1579,6 @@ static uint32_t damage_gate_handle(void) {
 typedef struct {
     uint32_t t0;
     uint8_t  state, period, T, d;
-    uint8_t  direct;         /* C3: an owner that reads the shadow — drawn only on a direct present, so never planned */
 } damage_plan_slot;
 
 typedef struct {
@@ -1599,7 +1598,7 @@ static void damage_engine_plan(const damage_plan_in *in, uint32_t now, damage_pl
     int have = 0;
     for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
         const damage_plan_slot *s = &in->slot[i];
-        if (s->state != DMG_INST_DRAWING || s->direct) continue;
+        if (s->state != DMG_INST_DRAWING) continue;
         uint32_t P = s->period, T = s->T, d = s->d;
         if (P < DMG_PERIOD_MIN || P > DMG_PERIOD_MAX) continue;      /* a torn or foreign read: skipped */
         if (T == 0u || d >= T) continue;                             /* nothing left to draw */
@@ -1630,7 +1629,6 @@ static void damage_engine_snapshot(const customCfwContext *ctx, damage_plan_in *
         const damage_instance *s = &ctx->eng_inst[i];
         damage_plan_slot *p = &in->slot[i];
         p->state = s->state; p->t0 = s->t0; p->period = s->period; p->T = s->T; p->d = s->d;
-        p->direct = (uint8_t)(s->owns && (s->pflags & DMG_PROG_READS));   /* C3: read without the word (a torn read costs a wake) */
     }
     in->outstanding = ctx->eng_outstanding;
 }
@@ -1682,21 +1680,12 @@ static uint32_t damage_engine_wake(customCfwContext *ctx) {
 #else
 #define DMG_PRESENT_CLAIM(ctx) damage_engine_claim(ctx)
 #endif
-static void damage_present_owners(customCfwContext *ctx, const uint8_t *shadow) {
+static void damage_present_owners(customCfwContext *ctx) {
     ctx->own_q_n = 0;
     uint32_t any = 0;
-    const uint8_t *last = ctx->eng_last_shadow;
     for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) any |= ctx->eng_inst[i].state != DMG_INST_EMPTY && ctx->eng_inst[i].owns;
-    if (!any) { ctx->eng_last_shadow = shadow; return; }
-    if (!DMG_PRESENT_CLAIM(ctx)) { __atomic_add_fetch(&ctx->eng_folds, 1u, __ATOMIC_SEQ_CST); return; }   /* compared at the next */
-    ctx->eng_last_shadow = shadow;
-    /* C3 (§7.3; C3-F2-facts.md): the live pointer (this task's own read of the container) differing from the one the last
-     * present published: the container was rebuilt between them — every owning instance ends as a close ends it (the
-     * mark, the stale mark, a drawing one's outcome-1 body, sent at the end of image_worker); nothing of the old block
-     * was read, and nothing is */
-    if (last != 0 && last != shadow)
-        for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++)
-            if (ctx->eng_inst[i].state != DMG_INST_EMPTY && ctx->eng_inst[i].owns) damage_motion_close(ctx, i);
+    if (!any) return;
+    if (!DMG_PRESENT_CLAIM(ctx)) { __atomic_add_fetch(&ctx->eng_folds, 1u, __ATOMIC_SEQ_CST); return; }
     uint32_t lens = damage_lens(), n = 0;
     for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
         const damage_instance *in = &ctx->eng_inst[i];
@@ -1709,6 +1698,48 @@ static void damage_present_owners(customCfwContext *ctx, const uint8_t *shadow) 
     }
     ctx->own_q_n = (uint8_t)n;
     damage_engine_letdown(ctx);
+}
+
+/* ==== C3 (FIRMWARE.md §7.3, §7.14; C3-decisions I; C3-F2-facts.md): the one new patch site =========================
+ * evenhub_container_list_destroy FUN_00493D02's call of common_image_destroy FUN_004DCA3C at 0x00493DAC — the only way to
+ * stock's one free of buffer A (0x004DCB24) — comes here, on the ui_task (a page rebuild or the cleanup of a failed build,
+ * the shutdown, the timeout page, the main event handler), r0 the image container's handle; the caller does not read r0
+ * after the call (0x00493DB2 writes it). Not a start path (FORK.md §3.1): it runs only when an EvenHub page goes.
+ *   - No context, or EFFECTS clear (read once at entry, without the word, as the input hook reads BIND): nothing taken,
+ *     counted or written — the stock function at once (C2's destroy, its window between a job's publication and its copy
+ *     included; no owner exists with EFFECTS clear, §7.3).
+ *   - EFFECTS armed: the display gate, taken as FUN_0047381E takes it — FUN_00441C44 with its wait of 1,000 ticks
+ *     (0x0047383C), the result read here (FUN_0047381E logs a failure and returns nothing). Taken: a job that was pending
+ *     has been copied (the display task gives the gate only after its copy hook). Not taken (the display task has not run
+ *     its queue for that long): a job still pending is withdrawn, its stale mark set, so no copy reads the old block.
+ *     Then the engine word (the ui_task's claim does not fail on the glasses: the display task never blocks holding it;
+ *     were it ever to fail, a release point ends every instance), every owning instance ended as a close ends it (the
+ *     mark, the stale mark, a drawing one's outcome-1 body), the published shadow pointer withdrawn, the word let down,
+ *     the gate given back if this took it, the close bodies sent outside both, and the stock function last — never
+ *     skipped, never before the owners are ended. */
+typedef void (*dmg_image_destroy_fn)(void *handle);
+#define DMG_IMAGE_DESTROY ((dmg_image_destroy_fn)0x004DCA3Du)   /* FUN_004DCA3C common_image_destroy (C3-F2-facts.md 2) */
+#define DMG_GATE_WAIT     1000u                                 /* FUN_0047381E's own wait: `mov.w r1, #0x3e8` at 0x0047383C */
+void damage_container_destroy(void *handle) {
+    customCfwContext *ctx = peekCustomCfwContext();                               /* peek, never get */
+    if (ctx == 0 || !(ctx->dmg_flags & DMG_FLAG_EFFECTS)) { DMG_IMAGE_DESTROY(handle); return; }
+    uint32_t h = damage_gate_handle();
+    uint32_t taken = h != 0u && DMG_GATE_TRY(h, DMG_GATE_WAIT) != 0u;
+    if (!taken && ctx->direct_pending) {                                          /* withdrawn: never copied from the old block */
+        ctx->direct_pending = 0; ctx->direct_shadow = 0; ctx->own_q_n = 0; ctx->dmg_hint_q_on = 0; ctx->dmg_panel_stale = 1;
+    }
+    if (damage_engine_claim(ctx)) {
+        for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++)
+            if (ctx->eng_inst[i].state != DMG_INST_EMPTY && ctx->eng_inst[i].owns) damage_motion_close(ctx, i);
+        ctx->eng_live_shadow = 0;
+        damage_engine_letdown(ctx);
+    } else {
+        damage_engine_release_point(ctx, 0);                                     /* a guard: not reached on the glasses */
+        ctx->eng_live_shadow = 0;
+    }
+    if (taken) FW_DISPLAY_SIGNAL();
+    damage_motion_send_ui(ctx);
+    DMG_IMAGE_DESTROY(handle);
 }
 
 /* ---- the copy hook's draw (§5.3) ------------------------------------------------------------------- */
@@ -1769,6 +1800,7 @@ static __attribute__((noinline)) uint32_t damage_engine_present(customCfwContext
         return path == DMG_PATH_DIRECT ? DMG_PRESENT_DREW : 0u;
     }
     uint32_t r = 0;
+    if (path == DMG_PATH_PRESERVE) shadow = ctx->eng_live_shadow;   /* C3 (§7.3): under the word, read once */
     /* the direct path draws only under a live lease (§5.6: "`direct_active` with a live lease"; C1-R1 item
      * 20): a v1 frame (modes 3 and 9 check no lease) after a lapse nothing has noticed is copied as stock
      * copies it, and for the engine its present is the stock path's — every drawing instance turns done,
@@ -1799,9 +1831,8 @@ static __attribute__((noinline)) uint32_t damage_engine_present(customCfwContext
                                                                   * its owned rect, left out of the copy, holds step d */
                 k = d;
             }
-            /* C3 (§7.3; C3-F2-facts.md (B)): an owner that reads the shadow (`new`, LAND) is drawn only on a direct
-             * present, through the job's pointer; on the preserve path (no shadow) its due step waits, and the plan does
-             * not wake for it */
+            /* C3 (§7.3): an owner that reads the shadow (`new`, LAND) with no published pointer — none since mode 11 or an
+             * armed destroy withdrew it, both of which end every owner first — is not drawn (a guard; no input reaches it) */
             if ((in->pflags & DMG_PROG_READS) && shadow == 0) continue;
             uint32_t c0 = DMG_DWT_CYCCNT;
             if (in->owns && k == T && (in->pflags & DMG_PROG_LAND)) {

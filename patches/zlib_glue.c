@@ -795,7 +795,8 @@ static void present_shadow(uint8_t *state, uint32_t w, uint32_t h, cfw_rectlist 
 
     /* Damage C3 (FIRMWARE.md §7.3): the owned rect of every slot that owns rides the job — recorded under the engine word,
      * the word let down, before the job is published (damage_motion.c damage_present_owners) */
-    damage_present_owners(ctx, shadow);
+    ctx->eng_live_shadow = shadow;                    /* C3 (§7.3): the live pointer, published under the gate */
+    damage_present_owners(ctx);
     DMG_HOST_SNAP_DOOR();
 
     /* Damage mode 24: the batch's present hint rides the job (the worker holds the display
@@ -973,7 +974,7 @@ static int cfw_cleanup_session(void) {
     ctx->direct_shadow = 0;
     ctx->direct_failed = 0;
     damage_session_cleanup(ctx);                     /* a release point: the instances and the cache go (C1) */
-    ctx->eng_last_shadow = 0;                        /* C3: the session's container may go; nothing is left to compare */
+    ctx->eng_live_shadow = 0;                        /* C3: the session's container may go; no owner is left to read it */
 
     /* Suppress callbacks before asking the timer service to stop/delete them;
      * a callback already dispatched on the timer thread will then be harmless. */
@@ -1082,9 +1083,8 @@ void display_copy_hook(void) {
                  * rows only, so it goes and the refresh is full */
                 ctx->dmg_hint_r_on = 0;
                 /* Damage C1 (damage_motion.c, FIRMWARE.md §5.3): an engine refresh draws its due steps
-                 * over the preserved frame, and cleans the cache itself; C3 (§7.3; C3-F2-facts.md): no shadow on this
-                 * path — no pointer here is provably live (stock frees buffer A without the gate), so an owner that
-                 * reads the shadow is not drawn on it */
+                 * over the preserved frame, and cleans the cache itself; C3 (§7.3): the shadow it reads is the one
+                 * present_shadow last published, read under the engine word (an armed destroy withdraws it first) */
                 damage_engine_present(ctx, DMG_PATH_PRESERVE, 0);
                 return;                                  /* preserve the physical direct frame */
             }

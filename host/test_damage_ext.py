@@ -1947,18 +1947,15 @@ def own_checks(check, kf):
           (owns(lines)[0][:2], fr[0] == "9" * 819, fr[1], t40[-2]), ([2, 1], True, "5" * 70, [1]))
     check("a CLOSE ends the mark and its present copies the shadow into the rect that was owned; telemetry 40 then 0",
           (fr[2] == "5" * 819, owns(lines)[1][:2], t40[-1]), (True, [0, 0], [0]))
-    away = frame(2, r=(300, 300, 10, 10))                             # a phone frame elsewhere: a direct present
-    lines = run(arm + [m19(16, PL), play(0), frame(3), "tick 1034", away, "tick 1068", away, INSIDE, "own 0", "tick 1080", "wake",
-                       INSIDE, "tick 1102", away, INSIDE, "own 0", "inst 0", frame(6), INSIDE])
+    lines = run(arm + [m19(16, PL), play(0), frame(3), "tick 1034", "wake", "tick 1068", "wake", INSIDE, "own 0", "tick 1102",
+                       "wake", INSIDE, "own 0", "inst 0", frame(6), INSIDE])
     fr = val(lines, "fpx")
     m114 = [l for l in sends(lines) if l.split()[3][8:12] == "9207"]
-    check("LAND (drawn on direct presents, C3-F2-facts.md (B)): steps 1-3 keep the rect at 9 over the frame (3); an engine wake"
-          " plans nothing for it (it reads the shadow) and draws nothing; at step T, on the next phone frame, the shadow is"
-          " copied in (3), the mark ends and the instance is done, its last-step notify sent (outcome 0); the next frame is"
-          " copied whole (6)",
-          (fr[0] == "9" * 819, owns(lines)[0][:2], [int(x) for x in val(lines, "wake")], fr[1] == "9" * 819, fr[2] == "3" * 819,
-           owns(lines)[1][:2], len(m114), fr[3] == "6" * 819),
-          (True, [1, 1], [-1], True, True, [2, 0], 1, True))
+    check("LAND: steps 1-3 keep the rect at 9 over the frame (3); at step T, on the engine's own refresh (the preserve path,"
+          " the shadow present_shadow last published), the shadow is copied in (3), the mark ends and the instance is done, its"
+          " last-step notify sent (outcome 0); the next frame is copied whole (6)",
+          (fr[0] == "9" * 819, owns(lines)[0][:2], fr[1] == "3" * 819, owns(lines)[1][:2], len(m114), fr[2] == "6" * 819),
+          (True, [1, 1], True, [2, 0], 1, True))
 
     print("-- C3 F1: what ends the mark (§7.3): a cache write's close, the stock path, a keyframe, a release point")
     lines = run(arm + [m19(16, PO), play(0)] + run4 + [m19(16, PO), "own 0", INSIDE, frame(7), INSIDE])
@@ -2157,41 +2154,62 @@ def clip_checks(check, kf):
     lines = run(arm + [m19(16, SC), "tick 1000", play(0), "fpx 10 10 8 6"])
     check("the scaled draw covers the area (15 over the backdrop's 2)", fpx(lines), ["f" * 48])
 
-# ---- C3 F2-first (Damage FIRMWARE.md §7.3; C3-F2-facts.md): a container rebuilt under an owner — the `shadow swap` door ----
-def rebuild_checks(check, kf):
+# ---- C3 F2 (Damage FIRMWARE.md §7.3, §7.13; C3-decisions I): the container's destroy through the one new site ----
+def destroy_checks(check, kf):
     lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
-    arm = lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS).hex(), "msg " + kf,
-                   "msg " + batch_hex(*[bytes([21]) + rect(60 + 3 * i, 60, 2, 70) + bytes([1 + i % 15]) for i in range(40)])]
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS
+    LV = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15]                # never 14: the stand-in's marker is 14
+    paint = "msg " + batch_hex(bytes([21]) + rect(40, 40, 200, 120) + bytes([3]),   # the keyframe has 14s: covered first
+                               *[bytes([21]) + rect(60 + 3 * i, 60, 2, 70) + bytes([LV[i % 14]]) for i in range(40)])
+    arm = lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf, paint]
     A = (81, 70, 57, 41)
-    rd, pxa = "fpx %d %d %d %d" % A, "px %d %d %d %d" % A
+    rd = "fpx %d %d %d %d" % A
     DN = prog2(track([seg2(DRAW, 4, kind=SRC_NEW, xL=81, y=70, dxL=3, lvl0=15, lvl1=15)], 5, A), flags=OWN)   # reads the shadow
-    PO = prog2(track([seg2(FILL, 4, kind=9)], 2, A), flags=OWN)                                        # reads none
     away = "msg " + batch_hex(bytes([21]) + rect(400, 400, 10, 10) + bytes([1]))
-    def val(lines, w): return [l.split()[1] for l in lines if l.startswith(w + " ")]
+    def val(lines, w): return [l.split()[1:] for l in lines if l.startswith(w + " ")]
     def owns(lines): return [[int(v) for v in l.split()[2:4]] for l in lines if l.startswith("own ")]
+    def dest(lines): return [[int(v) for v in x] for x in val(lines, "destroy")]
     def m114(lines): return [l.split()[3] for l in sends(lines) if l.split()[3][8:12] == "9207"]
     def outcome(body):
-        """(slot, outcome) of one field-114 package"""
         inner = run_vectors._fields(bytes.fromhex(body))[-1][2]
         f = {n: v for n, wt, v, raw in run_vectors._fields(inner)}
         return (f.get(2), f.get(4))
-    print("-- C3 F2-first: a rebuilt container ends every owner and nothing reads the old block (§7.3; C3-F2-facts.md (B))")
-    lines = run(arm + [m19(16, DN), play(0), rd, "shadow swap", "tick 1034", "wake", rd, "own 0", "tick 1040", away, "own 0", rd, pxa])
-    f = val(lines, "fpx")
-    check("an owner reading `new`, the container rebuilt (buffer A moved, the old block marked 14): the engine's wake plans"
-          " nothing and draws nothing (no byte of the old block shown); the next phone frame ends the owner (slot empty, its"
-          " outcome-1 body sent) and is copied whole from the new block",
-          (f[0] == f[1], [int(x) for x in val(lines, "wake")], owns(lines), "e" in f[2], f[2] == val(lines, "px")[0],
-           [outcome(b) for b in m114(lines)]),
-          (True, [-1], [[1, 1], [0, 0]], False, True, [(0, 1)]))
-    lines = run(arm + [m19(16, DN), play(0), "shadow swap", away, "own 0", rd, pxa])
-    f = val(lines, "fpx")
-    check("the same with the rebuild seen on the direct path: the frame right after it ends the owner and shows the new block",
-          (owns(lines), "e" in f[0], f[0] == val(lines, "px")[0]), ([[0, 0]], False, True))
-    lines = run(arm + [m19(16, PO), play(0), "tick 1034", "wake", "tick 1068", "wake", "tick 1102", "wake", "own 0", "shadow swap",
-                       "tick 1110", away, "own 0", rd])
-    check("a done owner (step T held) ends silently at the rebuild: no body, the rect copied from the new block",
-          (owns(lines), len(m114(lines)), "e" in val(lines, "fpx")[0]), ([[2, 1], [0, 0]], 1, False))
+    def marked(lines): return any("e" in x[0] for x in val(lines, "fpx"))
+    print("-- C3 F2: the destroy site (§7.3): with EFFECTS armed, every owner ends before the free")
+    lines = run(arm + [m19(16, DN), play(0), "tick 1034", "wake", "destroy", "own 0", "tick 1068", "wake", rd, "create",
+                       "tick 1080", away, rd, "px %d %d %d %d" % A])
+    check("an owner reading `new`, the container destroyed before a preserve-path step: the stock destroy runs once, after the"
+          " owner has ended (slot empty, its outcome-1 body sent); the next engine wake draws nothing from the old block (marked"
+          " 14 by the stand-in); the new container's first frame is copied whole",
+          (dest(lines)[0][0], owns(lines), [outcome(b) for b in m114(lines)], marked(lines),
+           val(lines, "fpx")[1][0] == val(lines, "px")[0][0]),
+          (1, [[0, 0]], [(0, 1)], False, True))
+    lines = run(arm + [m19(16, DN), play(0), "destroy", "create", away, "own 0", rd, "px %d %d %d %d" % A])
+    check("the same before a direct present: ended at the destroy, the frame after it copied whole from the new block",
+          (owns(lines), marked(lines), val(lines, "fpx")[0][0] == val(lines, "px")[0][0]), ([[0, 0]], False, True))
+    lines = run(arm + [m19(16, DN), play(0), "crc", "hold 1", "msg " + batch_hex(bytes([21]) + rect(81, 70, 57, 41) + bytes([9])),
+                       "crc", "destroy", "crc", rd])
+    pres = [int(l.split()[4]) for l in lines if l.startswith("crc ")]
+    gates = [tuple(int(v) for v in l.split()[6].split("/")) for l in lines if l.startswith("crc ")]
+    check("a job published and not yet copied at the destroy (the display task held) is copied first: the stand-in runs after"
+          " that present, the owned rect left as the owner had it and the rest from the frame; the gate given back (taken and"
+          " given alike)", (pres[1] == pres[0], dest(lines)[0][1] == pres[0] + 1, marked(lines), gates[-1][0] == gates[-1][1]),
+          (True, True, False, True))
+    lines = run(arm + [m19(16, DN), play(0), "hold 1", away, "gate busy 1", "destroy", "gate busy 0", "own 0", "hold 0", rd,
+                       "engstat", "crc"])
+    check("the gate not had at the destroy (another holder, the display task held): the pending job is withdrawn, the owner"
+          " still ends, the stock destroy still runs; when the display task runs the job's refresh, nothing is copied from the"
+          " old block", (dest(lines)[0][0], owns(lines), marked(lines)), (1, [[0, 0]], False))
+    print("-- C3 F2: the destroy site with EFFECTS clear, or no context: the stock function and nothing else")
+    lines = run(arm + [m19(16, DN), play(0), "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE).hex(), "ctxcrc",
+                       "destroy", "ctxcrc", "own 0"])
+    c = val(lines, "ctxcrc")
+    check("with EFFECTS clear (an owner left open by a disarm, set up so: none exists otherwise) the site calls the stock"
+          " function and nothing else: no gate take, no claim, not a byte of the context written, the owner untouched",
+          (dest(lines)[0][0], c[0] == c[1], owns(lines)), (1, True, [[1, 1]]))
+    lines = run(["lens R", "ctxslot 0", "destroy", "ctxany", "ctxslot 1"])
+    check("with no context the site makes none (peek, never get) and calls the stock function",
+          (dest(lines)[0][0], val(lines, "ctxany")), (1, [["0"]]))
 
 # ---- C3 F2 (Damage FIRMWARE.md §7.12): the fast DRAW path — the path per instance, the kept starts, the renderers ----
 def fast_checks(check, kf):
@@ -2936,7 +2954,7 @@ def main():
     new_checks(check, kf)
     owned_fire_checks(check, kf)
     clip_checks(check, kf)
-    rebuild_checks(check, kf)
+    destroy_checks(check, kf)
     fast_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))

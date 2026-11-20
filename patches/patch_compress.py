@@ -224,6 +224,15 @@ DISPLAY_REFRESH_BL_SITES = {
 # Stock bytes read from the image (Damage research/fwread.py dis 0x443f90 0x443fc0; calls 0x442d86 finds this
 # one site, 2026-11-18): 0x443fb0  f7fe fee9  bl 0x00442d86
 INPUT_DISPATCH_BL_SITE = (0x443fb0, "fe f7 e9 fe")
+# C3 (Damage FIRMWARE.md §7.3, §7.1; C3-decisions I; C3-F2-facts.md): evenhub_container_list_destroy FUN_00493D02's call
+# of common_image_destroy FUN_004DCA3C -- the only way to stock's one free of the image container's buffer A
+# (0x004DCB24) -- redirected to damage_container_destroy, which with EFFECTS clear (or no context) calls the stock
+# function and nothing else, and armed ends every owning instance and withdraws the published shadow pointer first.
+# C3's one new site: it runs only when an EvenHub page is rebuilt or left (the rebuild, a failed build's cleanup, the
+# shutdown, the timeout page, the main event handler), not on a start path (FORK.md Sec 3.1; accepted 2026-11-19).
+# Stock bytes read from the image (Damage research/fwread.py, the lane's whole-app disassembly; calls 0x4dca3c finds this
+# one site): 0x493dac  f048 fe46  bl 0x004dca3c  (r0 = [r4, #0x10], the node's handle, loaded at 0x493daa)
+CONTAINER_DESTROY_BL_SITE = (0x493dac, "48 f0 46 fe")
 
 def enc_bl(pc, target):
     """Encode a Thumb-2 BL (T1) from instruction address `pc` to `target`."""
@@ -335,6 +344,7 @@ def layout(img):
     compass_event_addr = base + _fn(built, "compass_event_forward")["offset"]
     refresh_hook_addr = base + _fn(built, "damage_refresh_hook")["offset"]
     input_hook_addr = base + _fn(built, "damage_input_hook")["offset"]
+    container_destroy_addr = base + _fn(built, "damage_container_destroy")["offset"]
 
     # --- assemble the appended payload bytes (old_ps .. end) ---
     pad = blob_off - old_ps                     # alignment gap before the blob
@@ -420,6 +430,9 @@ def layout(img):
           for site, orig in DISPLAY_REFRESH_BL_SITES.items()],
         (g2f(INPUT_DISPATCH_BL_SITE[0]), INPUT_DISPATCH_BL_SITE[1], enc_bl(INPUT_DISPATCH_BL_SITE[0], input_hook_addr),
          f"bl damage_input_hook @ {INPUT_DISPATCH_BL_SITE[0]:#x} (C2 local input: the ui_task's event loop, FIRMWARE.md §6.2)"),
+        (g2f(CONTAINER_DESTROY_BL_SITE[0]), CONTAINER_DESTROY_BL_SITE[1],
+         enc_bl(CONTAINER_DESTROY_BL_SITE[0], container_destroy_addr),
+         f"bl damage_container_destroy @ {CONTAINER_DESTROY_BL_SITE[0]:#x} (C3: the image container's destroy, FIRMWARE.md §7.3)"),
     ]
     return bytes(append), in_place, (idx, comp_off, old_ps)
 
