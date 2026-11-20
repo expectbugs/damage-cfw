@@ -189,6 +189,9 @@ static void damage_engine_release_point(customCfwContext *ctx, int cache_goes) {
 #define DMG_HEAD2_BYTES  8u
 #define DMG_PROG_OWN     0x01u                 /* flags bit 0: the program owns its area (§7.3) */
 #define DMG_PROG_LAND    0x02u                 /* flags bit 1: its last step copies the shadow in (needs OWN) */
+#define DMG_PROG_READS   0x80u                 /* the instance's own mark in its copy of the flags (the record's bit 7 is
+                                                * 5): an OWN program that reads the shadow — LAND, a `new` source or
+                                                * backdrop — drawn only on a direct present (C3-F2-facts.md (B)) */
 /* who walks a program (§7.2's rules differ by it), and the EFFECTS value the message or fire read once */
 #define DMG_WALK_NAMES   1u                    /* the records and tables the segments name (every walk but a SET's) */
 #define DMG_WALK_OWN_OK  2u                    /* a PLAY or a PLAY-AFTER: an OWN program may run */
@@ -559,7 +562,7 @@ static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uin
     uint32_t tracks = rec[1], len = rd16(rec + 2), v2 = rec[0] == 2u, names = use & DMG_WALK_NAMES;
     if ((rec[0] != 1u && !v2) || tracks < 1u || tracks > DMG_ENG_TRACKS) return 0;
     if (len < 4u || len > size - off) return 0;
-    uint32_t lo = off, hi = off + len, pos = 4u, pflags = 0u, sb = v2 ? DMG_SEG2_BYTES : DMG_SEG_BYTES;
+    uint32_t lo = off, hi = off + len, pos = 4u, pflags = 0u, sb = v2 ? DMG_SEG2_BYTES : DMG_SEG_BYTES, reads = 0u;
     if (v2 && !(use & DMG_WALK_EFFECTS)) return 0;                     /* version 2 is malformed unless EFFECTS is armed */
     if (v2 && len < DMG_HEAD2_BYTES) return 0;
     if (v2) { pflags = rec[4]; pos = DMG_HEAD2_BYTES; }
@@ -578,6 +581,7 @@ static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uin
         if (!(back <= 15u || back == DMG_BACK_SELF || back == DMG_BACK_NONE || (v2 && back == DMG_BACK_NEW))) return 0;
         if (back == DMG_BACK_SELF && (pflags & DMG_PROG_OWN)) return 0;   /* C3: `self` never in an OWN program */
         if (back == DMG_BACK_NEW && !(pflags & DMG_PROG_OWN)) return 0;   /* C3: `new` only in one */
+        if (back == DMG_BACK_NEW) reads = 1;
         if (pl > 1u || h[3] != 0u) return 0;
         uint32_t hs = pl ? 20u : 12u;
         if (len - pos < hs) return 0;
@@ -597,6 +601,7 @@ static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uin
             if (g.verb == DMG_VERB_DRAW && ((g.opt & ~DMG_OPT_DRAW) || (g.kind != DMG_SRC_RECORD && g.kind != DMG_SRC_SELF && !(v2 && g.kind == DMG_SRC_NEW)))) return 0;
             if (g.verb == DMG_VERB_REVEAL && ((g.opt & ~DMG_OPT_REVEAL) || g.kind == 1u || g.kind > (v2 ? DMG_SRC_NEW : DMG_SRC_LEVEL))) return 0;
             if (v2 && !damage_motion_seg2_ok(&g, pflags)) return 0;
+            if ((g.verb == DMG_VERB_DRAW || g.verb == DMG_VERB_REVEAL) && g.kind == DMG_SRC_NEW) reads = 1;
             if (!names) continue;
             if ((g.verb == DMG_VERB_DRAW || g.verb == DMG_VERB_REVEAL) && g.kind == DMG_SRC_RECORD &&
                 !damage_motion_name_record(ctx, (uint32_t)g.src * 4u, &lo, &hi)) return 0;
@@ -614,6 +619,7 @@ static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uin
     }
     if (pos != len) return 0;
     in->first_lo = lo; in->first_hi = hi;
+    if ((pflags & DMG_PROG_OWN) && (reads || (pflags & DMG_PROG_LAND))) in->pflags = (uint8_t)(pflags | DMG_PROG_READS);
     return 1;
 }
 
@@ -665,19 +671,19 @@ static int damage_motion_ease_rises(const uint8_t *cache, const damage_seg *g) {
     return 1;
 }
 
-/* C3 (§7.2): the none-backdrop rule's exception — in an OWN program, a track that is a REVEAL with a non-decreasing ease
- * (read here as: at least one non-WAIT segment, every non-WAIT segment a REVEAL whose ease never falls) keeps the panel's
- * picture where it does not paint. */
+/* C3 (§7.2): the none-backdrop rule's exception — in an OWN program, a track whose segments are WAITs and exactly one
+ * REVEAL whose ease never falls keeps the panel's picture where it does not paint (two REVEALs are not excepted: the
+ * second's uncovered part would be the first's result, which a fold past the first's last step never drew). */
 static int damage_motion_reveal_keeps(customCfwContext *ctx, const damage_instance *in, const damage_track *tr) {
-    uint32_t any = 0;
+    uint32_t reveals = 0;
     for (uint32_t s = 0; s < tr->segs; s++) {
         damage_seg g;
         damage_motion_seg(damage_motion_segp(ctx, in, tr, s), in->param, tr->perlens, in->version == 2u, &g);
         if (g.verb == DMG_VERB_WAIT) continue;
         if (g.verb != DMG_VERB_REVEAL || !damage_motion_ease_rises(ctx->texture_cache, &g)) return 0;
-        any = 1;
+        reveals++;
     }
-    return (int)any;
+    return reveals == 1u;
 }
 
 /* A `none` backdrop's area (both rects) inside one earlier track's area whose backdrop is not `none` (2). C3 (§7.2, for a
@@ -1493,6 +1499,7 @@ static uint32_t damage_gate_handle(void) {
 typedef struct {
     uint32_t t0;
     uint8_t  state, period, T, d;
+    uint8_t  direct;         /* C3: an owner that reads the shadow — drawn only on a direct present, so never planned */
 } damage_plan_slot;
 
 typedef struct {
@@ -1512,7 +1519,7 @@ static void damage_engine_plan(const damage_plan_in *in, uint32_t now, damage_pl
     int have = 0;
     for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
         const damage_plan_slot *s = &in->slot[i];
-        if (s->state != DMG_INST_DRAWING) continue;
+        if (s->state != DMG_INST_DRAWING || s->direct) continue;
         uint32_t P = s->period, T = s->T, d = s->d;
         if (P < DMG_PERIOD_MIN || P > DMG_PERIOD_MAX) continue;      /* a torn or foreign read: skipped */
         if (T == 0u || d >= T) continue;                             /* nothing left to draw */
@@ -1543,6 +1550,7 @@ static void damage_engine_snapshot(const customCfwContext *ctx, damage_plan_in *
         const damage_instance *s = &ctx->eng_inst[i];
         damage_plan_slot *p = &in->slot[i];
         p->state = s->state; p->t0 = s->t0; p->period = s->period; p->T = s->T; p->d = s->d;
+        p->direct = (uint8_t)(s->owns && (s->pflags & DMG_PROG_READS));   /* C3: read without the word (a torn read costs a wake) */
     }
     in->outstanding = ctx->eng_outstanding;
 }
@@ -1594,12 +1602,21 @@ static uint32_t damage_engine_wake(customCfwContext *ctx) {
 #else
 #define DMG_PRESENT_CLAIM(ctx) damage_engine_claim(ctx)
 #endif
-static void damage_present_owners(customCfwContext *ctx) {
+static void damage_present_owners(customCfwContext *ctx, const uint8_t *shadow) {
     ctx->own_q_n = 0;
     uint32_t any = 0;
+    const uint8_t *last = ctx->eng_last_shadow;
     for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) any |= ctx->eng_inst[i].state != DMG_INST_EMPTY && ctx->eng_inst[i].owns;
-    if (!any) return;
-    if (!DMG_PRESENT_CLAIM(ctx)) { __atomic_add_fetch(&ctx->eng_folds, 1u, __ATOMIC_SEQ_CST); return; }
+    if (!any) { ctx->eng_last_shadow = shadow; return; }
+    if (!DMG_PRESENT_CLAIM(ctx)) { __atomic_add_fetch(&ctx->eng_folds, 1u, __ATOMIC_SEQ_CST); return; }   /* compared at the next */
+    ctx->eng_last_shadow = shadow;
+    /* C3 (§7.3; C3-F2-facts.md): the live pointer (this task's own read of the container) differing from the one the last
+     * present published: the container was rebuilt between them — every owning instance ends as a close ends it (the
+     * mark, the stale mark, a drawing one's outcome-1 body, sent at the end of image_worker); nothing of the old block
+     * was read, and nothing is */
+    if (last != 0 && last != shadow)
+        for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++)
+            if (ctx->eng_inst[i].state != DMG_INST_EMPTY && ctx->eng_inst[i].owns) damage_motion_close(ctx, i);
     uint32_t lens = damage_lens(), n = 0;
     for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
         const damage_instance *in = &ctx->eng_inst[i];
@@ -1702,14 +1719,10 @@ static __attribute__((noinline)) uint32_t damage_engine_present(customCfwContext
                                                                   * its owned rect, left out of the copy, holds step d */
                 k = d;
             }
-            /* C3: an owner reads the shadow (`new`, LAND). With none — no direct copy since the context was made or since
-             * mode 11, which no open owner outlives: a PLAY's own present is a direct copy — it cannot be drawn: it turns
-             * done and owns nothing, as on the stock path, and the step is folded (a guard; no input reaches it) */
-            if (in->owns && shadow == 0) {
-                in->state = DMG_INST_DONE; in->owns = 0;
-                __atomic_add_fetch(&ctx->eng_folds, 1u, __ATOMIC_SEQ_CST);
-                continue;
-            }
+            /* C3 (§7.3; C3-F2-facts.md (B)): an owner that reads the shadow (`new`, LAND) is drawn only on a direct
+             * present, through the job's pointer; on the preserve path (no shadow) its due step waits, and the plan does
+             * not wake for it */
+            if ((in->pflags & DMG_PROG_READS) && shadow == 0) continue;
             uint32_t c0 = DMG_DWT_CYCCNT;
             if (in->owns && k == T && (in->pflags & DMG_PROG_LAND)) {
                 /* C3 (§7.3): LAND — step T is the shadow copied into this lens's owned rect, in place of its tracks; the

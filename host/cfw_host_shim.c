@@ -122,6 +122,7 @@
  *   C3 F1 (Damage FIRMWARE.md §7.3): `own N` (slot N's owns mark, version, record flags, owned rect), `pfail` (present_shadow's
  *                    next claim fails), `snapdoor HEX` (a request between the owned rects' snapshot and the job's publication),
  *                    `visits` (the output pixels the engine's renderers visited since the last ask; then reset)
+ *   C3 F2: `shadow swap` (the container rebuilt: buffer A moved and zeroed, the old block overwritten with 0xEE)
  * Every message the patch code sends answers "send TYPE SID HEX" — from the RIGHT lens
  * only: the stock senders refuse on the left lens (FUN_00475b14 -> FUN_0046f258 -> 8), and
  * so does h_send, so a test sees what the phone would.
@@ -197,6 +198,7 @@ int damage_input_hook(const uint8_t *record, uint32_t len);   /* damage_input.c:
 #define BUF_B       0x20130000u   /* reconstruction buffer B */
 #define HOST_FB     0x20160000u   /* the physical framebuffer the hook copies into */
 #define HOST_PANEL  0x20190000u   /* what the lens shows: the panel the refresh transfers into */
+#define BUF_A2      0x201C0000u   /* C3: the other place `shadow swap` moves buffer A to (a rebuilt container's) */
 #define POOL_BASE   0x20300000u   /* FW_MALLOC's pool (the context must sit in firmware SRAM) */
 #define POOL_END    0x20340000u
 #define CARRIER_BYTES 165888u     /* 576 x 288, the EvenHub carrier's allocation */
@@ -206,6 +208,7 @@ int damage_input_hook(const uint8_t *record, uint32_t len);   /* damage_input.c:
 #define ZLIB_VER_ADDR     0x0078d654u
 
 static uint32_t lens_side = 1;          /* FW_SIDE(): 1 right, 2 left */
+static uint32_t cur_a = BUF_A;          /* C3: where the modeled container's buffer A is now (`shadow swap`) */
 static int panel_on = 1;                /* the display task's panel-on word (0x004744a8) */
 static int hold_jobs = 0, held_job = 0;
 static int queue_fail = 0;               /* C1 (F2b) `qfail`: FUN_00474066's put fails */
@@ -616,7 +619,7 @@ int main(void) {
             if (!unhex(line + 8, resp, sizeof resp, &n)) { printf("error respond hex\n"); continue; }
             settings_send_wrapper(1, 9, resp, (unsigned)n);
         } else if (!strncmp(line, "crc", 3)) {
-            uLong s = crc32(0L, (const Bytef *)(uintptr_t)BUF_A, 153600u);
+            uLong s = crc32(0L, (const Bytef *)(uintptr_t)cur_a, 153600u);
             uLong f = crc32(0L, (const Bytef *)(uintptr_t)HOST_FB, 153600u);
             uLong pn = crc32(0L, (const Bytef *)(uintptr_t)HOST_PANEL, 153600u);
             printf("crc %08lx %08lx presents %u gate %u/%u bmp %u panel %08lx\n", s, f, presents, gate_takes, gate_gives, bmp_calls, pn);
@@ -748,7 +751,7 @@ int main(void) {
             printf("px ");
             for (unsigned y = y0; y < y0 + hh; y++)
                 for (unsigned x = x0; x < x0 + w; x++) {
-                    uint8_t b = ((uint8_t *)(uintptr_t)BUF_A)[y * 320u + (x >> 1)];
+                    uint8_t b = ((uint8_t *)(uintptr_t)cur_a)[y * 320u + (x >> 1)];
                     printf("%x", (x & 1u) ? (b & 15u) : (b >> 4));
                 }
             printf("\n");
@@ -799,8 +802,17 @@ int main(void) {
             memcpy(c + size + off, buf, n);
         } else if (!strncmp(line, "allocfail ", 10)) {
             alloc_fail_at = (unsigned)strtoul(line + 10, 0, 10);
+        } else if (!strncmp(line, "shadow swap", 11)) {
+            /* C3 F2 (Damage FIRMWARE.md §7.3; C3-F2-facts.md): the container rebuilt between two presents — buffer A moves to
+             * the other place, zeroed (common_image_create zeroes its new A, 0x004DC2A4), and the old block is overwritten
+             * with the marker 0xEE (every pixel 14), so any read of it shows */
+            uint32_t old = cur_a;
+            cur_a = cur_a == BUF_A ? BUF_A2 : BUF_A;
+            memset((void *)(uintptr_t)cur_a, 0, 153600u);
+            memset((void *)(uintptr_t)old, 0xEE, 153600u);
+            memcpy(state + 0x08, &cur_a, 4);
         } else if (!strncmp(line, "shadow ", 7)) {
-            uint32_t a = line[7] != '0' ? BUF_A : 0u;
+            uint32_t a = line[7] != '0' ? cur_a : 0u;
             memcpy(state + 0x08, &a, 4);
         } else if (!strncmp(line, "toolong", 7)) {
             host_send_toolong();
