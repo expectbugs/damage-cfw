@@ -1979,9 +1979,12 @@ static void damage_present_owners(customCfwContext *ctx) {
  *     withdrawn, its stale mark set, so no copy reads the old block — whichever way the take went (V2F E-2): taken, a
  *     job is normally copied already (the display task gives the gate only after its copy hook), but one can still be
  *     pending when the image worker published it after its own take ended without the gate; not taken, the display task
- *     has not run its queue for that long. The withdrawal is safe either way: the display task (priority 45) cannot be
- *     inside its copy hook while this ui_task code (44) runs — nothing in the hook blocks — so a pending job is one it
- *     has not started; it finds no job and takes the preserve or stock path. Then the engine word (the ui_task's claim does not fail on the glasses: the display task never blocks holding it;
+ *     has not run its queue for that long. The withdrawal is safe either way: the display task (priority 45) preempts
+ *     this ui_task code (44), and its copy hook does not wait between its first and its last read of the shadow — the
+ *     one wait it can make, the settlement's free of the cache inside damage_engine_present (the heap lock, 0x004842AE),
+ *     comes after its last read — so a job still pending is either not started (the display task then finds no job and
+ *     takes the preserve or stock path) or past its last read of the shadow; no copy reads the old block. Then the
+ *     engine word (the ui_task's claim does not fail on the glasses: the display task never blocks holding it;
  *     were it ever to fail, a release point ends every instance), every owning instance ended as a close ends it (the
  *     mark, the stale mark, a drawing one's outcome-1 body), the published shadow pointer withdrawn, the word let down,
  *     the gate given back if this took it, the close bodies sent outside both, and the stock function last — never

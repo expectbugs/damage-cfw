@@ -517,12 +517,12 @@ NAMED_BYTE_CHANGES = {}
 # its stack slot to the source's argument), every one a context base, an instance, track or segment pointer inside
 # eng_inst[0..3] or on a stack, a buffer, a pointer to a walk's local, or an integer — never the busy word's address
 # (formed only inside the claim, the let-down and damage_engine_decide); the readings are in DAMAGE.md (C3 F5).
-# C3 X3 (the fix round after V2F; the pin label left for the lead to move after the next reviewer's re-read): still 92,
+# C3 X3 (the fix round after V2F; the label moved to 58741c4a… once the focused read FX re-read every changed entry): still 92,
 # one site swapped — display_copy_hook's call of cfw_draw_flags [r1] is now resolved (r1 = the framebuffer pointer loaded
 # from 0x200007B8), and its call of the stock data-cache clean FUN_0047510E [r3] is new: r3 holds the context base (ctx,
 # reloaded from its stack slot), never ctx + 0xF18, and the callee, handed a descriptor in r0, never reads r3 on that path
 # and stores only to the SCB's cache registers and its own stack (read at instruction level, C3-X3F-built.md).
-UNREAD_ARGS = (92, "cdb9c14f08d8f3a4a45bd62a1df35839584e5ecbc0250aa79504e2ef89e9ee0c", (
+UNREAD_ARGS = (92, "58741c4a70719f167202281afe7b3470f32c57e1fb9403fed527904bb004030b", (
     'cfw_builtin_draw_string bl cfw_builtin_glyph [r0]',
     'cfw_builtin_draw_string bl cfw_builtin_glyph [r1]',
     'cfw_builtin_draw_string bl cfw_builtin_glyph [r1]',
@@ -627,11 +627,11 @@ UNREAD_ARGS = (92, "cdb9c14f08d8f3a4a45bd62a1df35839584e5ecbc0250aa79504e2ef89e9
 # test) before any read, and with no context returns without reading it; FUN_0047386A pushes r2/r3 (not r1), calls the
 # in-interrupt test FUN_00442228 (reads IPSR only) and writes r1 on every path before its next call (0x0047387E,
 # 0x00473890, 0x0047389E).
-# C3 X3 (V2F E-2's line changed the destroy's code; the pin label left for the lead): - 2 — damage_container_destroy's two
+# C3 X3 (V2F E-2's line changed the destroy's code; the label moved with FX's re-read): - 2 — damage_container_destroy's two
 # calls no longer receive the word's address: the let-down now holds it in r0, which is overwritten (0 or 1, then ctx)
 # before the gate's give and the send; reached from the let-down, r1 holds the word's VALUE (ldrexb) and r2 0, and no path
 # leaves the word's address in r1-r3 there (read at instruction level, C3-X3F-built.md; step 8's reading names no key).
-WORD_ARGS_READ = (1, "cdb9c14f08d8f3a4a45bd62a1df35839584e5ecbc0250aa79504e2ef89e9ee0c",
+WORD_ARGS_READ = (1, "58741c4a70719f167202281afe7b3470f32c57e1fb9403fed527904bb004030b",
                   ("damage_engine_present blx 0x0047510f [r3]",))
 
 # C3 F5: the stores of the word's width (1 B) at offset 0 that step 8's reading cannot place (the register they go through
@@ -640,7 +640,7 @@ WORD_ARGS_READ = (1, "cdb9c14f08d8f3a4a45bd62a1df35839584e5ecbc0250aa79504e2ef89
 # (r0 = r9 + slot·0x294, eng_inst[after] with after below 4 tested first: its state byte); damage_refresh_hook's
 # eng_owed_mask (r2 = ctx + 0x185C, spilled at 0x7C06 as r8 = r9 + 0x185C); damage_motion_seg's first store (r12 = its
 # stacked fifth argument, a damage_seg: a caller's local, an eval's on a stack, or ctx->eng_eval.g at ctx + 0x2754).
-STORES_READ = (3, "cdb9c14f08d8f3a4a45bd62a1df35839584e5ecbc0250aa79504e2ef89e9ee0c",
+STORES_READ = (3, "58741c4a70719f167202281afe7b3470f32c57e1fb9403fed527904bb004030b",
                ("damage_engine_present strbeq r2, [r0]",
                 "damage_motion_seg strb.w r6, [r12]",
                 "damage_refresh_hook strb r1, [r2]"))

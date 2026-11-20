@@ -3937,9 +3937,10 @@ def x3_stale_rect_checks(check, kf):
           [True, True, True])
 
 def x3_destroy_checks(check, kf):
-    """V2F E-2: the destroy withdraws any pending job, whichever way its gate take went. The display task cannot be inside
-    its copy hook while the ui_task runs the destroy (priority 45 over 44; nothing in the hook blocks), so a pending job is
-    one the display task has not started: withdrawn, it copies nothing from the old block. With the gate taken and nothing
+    """V2F E-2: the destroy withdraws any pending job, whichever way its gate take went. The display task (priority 45)
+    preempts the ui_task (44) and its copy hook does not wait between its first and its last read of the shadow (its one
+    wait, the settlement's free on the heap lock, comes after), so a pending job is either not started — withdrawn, it
+    copies nothing from the old block — or past its last read of the shadow. With the gate taken and nothing
     pending the line does nothing (`direct_pending` is 0). The host's waiting gate try runs a held job before it takes;
     `gate pending 1` makes it take with the job left held — the gate free with a job pending, which the glasses reach when
     the worker published after its own take ended without the gate and the display task then started another transfer."""
@@ -4003,6 +4004,37 @@ def x3_window_checks(check, kf):
           " and a RETARGET whose new P moves it there", got, [(-1, 5), (-1, 5), (2, 5), (-1, 5), (-1, 5)])
     got = [last_ref(run(arm + [m19(16, GOOD), play(0), "dmg"])), fire(GOOD)]
     check("the control: a window inside it (2 + 4 of 6) is taken at a PLAY and a fire", got, [(0, 0), (0, 0)])
+
+def x3_fastkeep_checks(check, kf):
+    """The sweep (C3 X3, the first whole default sweep on C3): on the fast path the record a DRAW names is validated by
+    damage_fast_keep alone (damage_motion_name_record runs only on C2's path), and its three checks had no row before
+    func_range skipped the forward declaration — none was pinned. A version-2 DRAW (always the fast path) of: a record
+    whose header starts at the cache's end, with a well-formed record planted past the end (`cachetail`: the read is
+    what the bound stops); a record 0 wide, 0 tall, 641 wide (past the 320-B row buffer a scaled draw decodes a row
+    into) or 2,049 tall; a stream holding fewer pixels than w·h; a token running past the pixels. Each is 5 at the
+    PLAY; the control taken."""
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS
+    arm = lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf]
+    A = (10, 10, 60, 40)
+    D = lambda src4: prog2(track([seg2(DRAW, 4, src=src4, xL=12, y=12, lvl0=15, lvl1=15)], 2, A))
+    def rec(w, h, pix=None):
+        return struct.pack("<HH", w, h) + rle1(pix if pix is not None else [(i * 5) % 16 for i in range(w * h)])
+    def last_ref(lines): return (rcs(lines)[-1], dmg([l for l in lines if l.startswith("dmg ")])["refReason"])
+    def plays(r):
+        return last_ref(run(arm + [m19(0x80, r), m19(16, D(0x80)), play(0), "dmg"]))
+    print("-- C3 X3 (the sweep): the fast path's own record checks (damage_fast_keep)")
+    # the cache is 64 KiB (no op 5): byte 65,536 is its end; past it `cachetail` plants an 8 x 1 record
+    end = last_ref(run(arm + [m19(16, D(16384)), "cachetail 0 " + rec(8, 1).hex(), play(0), "dmg"]))
+    check("a version-2 DRAW of a record whose header starts at the cache's end is 5, whatever lies past the end",
+          end, (-1, 5))
+    check("a version-2 DRAW of a record 0 wide, 0 tall, 641 wide or 2,049 tall is 5; 640 x 1 and 1 x 2,048 taken",
+          [plays(struct.pack("<HH", 0, 4)), plays(struct.pack("<HH", 4, 0)), plays(rec(641, 1)), plays(rec(1, 2049)),
+           plays(rec(640, 1)), plays(rec(1, 2048))], [(-1, 5)] * 4 + [(0, 0)] * 2)
+    short = struct.pack("<HH", 8, 2) + rle1([3] * 8)                   # 16 pixels named, 8 given
+    over = struct.pack("<HH", 8, 2) + rle1([3] * 8) + bytes([4, 20])   # the second row's token counts 20
+    check("a version-2 DRAW of a stream holding fewer pixels than w x h, or with a token past the pixels, is 5; the whole"
+          " stream taken", [plays(short), plays(over), plays(rec(8, 2))], [(-1, 5), (-1, 5), (0, 0)])
 
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
@@ -4641,6 +4673,7 @@ def main():
     x3_stale_rect_checks(check, kf)
     x3_destroy_checks(check, kf)
     x3_window_checks(check, kf)
+    x3_fastkeep_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
