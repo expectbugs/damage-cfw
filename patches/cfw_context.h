@@ -221,7 +221,7 @@ typedef struct {
  * field 16, 2 bytes from 16 on). A field added to damage_send_telemetry is added here; damage_ext.c
  * checks both buffers against it. */
 #define DMG_TELEMETRY_TAG1_FIELDS 14u    /* 1..12, 14, 15 */
-#define DMG_TELEMETRY_TAG2_FIELDS 25u    /* 16..40 (C3: 40, FIRMWARE.md §7.9) */
+#define DMG_TELEMETRY_TAG2_FIELDS 26u    /* 16..41 (C3: 40, FIRMWARE.md §7.9; F5: 41, the display task's stack margin) */
 #define DMG_TELEMETRY_BODY_MAX (DMG_TELEMETRY_TAG1_FIELDS * (1u + 5u) + DMG_TELEMETRY_TAG2_FIELDS * (2u + 5u))
 #define DMG_PACKAGE_OVERHEAD   8u        /* 08 03 10 00, the field's tag (2 B for 110..127), its length (2 B to 16,383) */
 
@@ -502,6 +502,9 @@ typedef struct {
     damage_glyph_font eng_glyph[DMG_GLYPH_FONTS];   /* GLYPHS' walk (F4, F5): the fonts met in this walk, the codes walked
                                              * and each one's RLE length (the budget's Lg) — each (font, code) once a walk */
     damage_eval eng_eval;                   /* the paint's track state (100 B), one track at a time (C3 F5) */
+    uint16_t disp_stack_free;               /* C3 F5: the display task's stack bytes never written (its 0xA5 fill), read by
+                                             * the display task itself at each refresh while EFFECTS is armed (telemetry 41) */
+    uint8_t  disp_stack_seen, disp_spare;
     uint8_t  eng_rowbuf[320];               /* the 320-B row buffer (a 640-px row): PIECES layer old and SHRINK (a source row before it is
                                              * overwritten), the fast DRAW path's scaled draw (a decoded source row) */
     damage_seg_start eng_start[DMG_ENG_SLOTS + 1u][DMG_ENG_SEGS];   /* F2 (§7.12): per slot, each DRAW/REVEAL segment of a

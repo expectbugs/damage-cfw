@@ -3753,6 +3753,26 @@ def f5_budget_checks(check, kf):
           % (sum(lists), C_A1, C_A1 & 0xFFFFFFFF), (dmg([l for l in lines if l.startswith("dmg ")])["refReason"], C_A1 & 0xFFFFFFFF <= BUDGET_CAP),
           (12, True))
 
+# ---- C3 F5: telemetry 41 — the display task's stack margin (its 0xA5 fill), stage 5 only ----
+def f5_stack_checks(check, kf):
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    tel = "settings " + control(OP_TELEMETRY, 9).hex()
+    def t41(lines):
+        out = []
+        for l in sends(lines):
+            if l.split()[3][8:12] != "fa06": continue
+            body = run_vectors._fields(bytes.fromhex(l.split()[3]))[-1][2]
+            out.append([v for f, wt, v, raw in run_vectors._fields(body) if f == 41])
+        return out
+    frame = "msg " + batch_hex(bytes([21]) + rect(0, 0, 8, 8) + bytes([3]))
+    def go(flags, used):
+        return t41(run(lease + ["settings " + control(OP_FLAGS_SET, flags).hex(), "msg " + kf, f"stackplant {used}", frame, tel]))[-1]
+    print("-- C3 F5: telemetry 41 (§7.9's stage 5): the display task reads its own stack's fill at each refresh, EFFECTS only")
+    check("EFFECTS armed: field 41 is the bytes still 0xA5 at the stack's bottom (0x800 - 1,500 = 548; 0x800 - 2,000 = 48);"
+          " EFFECTS clear: no field 41 (nothing read)",
+          [go(FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS, 1500), go(FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS, 2000), go(FLAG_DRAW2 | FLAG_ENGINE, 1500)],
+          [[548], [48], []])
+
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
 # owning instance open that path must stay byte-for-byte C2's"). Two things are pinned per present: with nothing open
@@ -4383,6 +4403,7 @@ def main():
     f5_ring_checks(check, kf)
     f5_late_checks(check, kf)
     f5_budget_checks(check, kf)
+    f5_stack_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

@@ -528,6 +528,9 @@ static void damage_send_telemetry(customCfwContext *ctx, unsigned request_id, in
         if (st == DMG_INST_DRAWING && in->by_after && in->d == 0u) effects |= 1u << (4u + i);
     }
     n += damage_put_varint_field(body + n, 40, effects);
+    /* C3 F5: 41, the display task's stack margin — the bytes at the bottom of its stack its 0xA5 fill still holds — once the
+     * display task has read it (only while EFFECTS is armed: stage 5) */
+    if (ctx->disp_stack_seen) n += damage_put_varint_field(body + n, 41, ctx->disp_stack_free);
     damage_send_package(ctx->dmg_reply_buf, sizeof(ctx->dmg_reply_buf), DMG_TELEMETRY_FIELD, body, n);
 }
 
@@ -590,8 +593,29 @@ static void damage_send_presented(customCfwContext *ctx) {
  * copy, the stamp otherwise. display_copy_hook sets dmg_direct_presented after each
  * direct copy; this consumes it. Never allocates; never runs the DWT calibration
  * (the copy hook already did, for this same frame). */
+/* C3 F5: the display task's stack margin, read by the display task itself (this hook runs on it, FUN_00473C44), of its own
+ * stack only: its TCB is pxCurrentTCB while it runs (0x20074A20, PendSV's literal at 0x005FA134, read at 0x005FA0E0), the
+ * stack's lowest byte TCB->pxStack (+0x30: prvInitialiseNewTask fills [pxStack, pxStack + depth·4) with 0xA5 at
+ * 0x0045494A-0x00454950 and passes it on as the limit, 0x004549E8); the bytes still 0xA5 from there up are the ones no call
+ * or exception frame ever reached. The count stops at the first other byte, below this frame and inside the task's 0x800
+ * (tools/verify.py TASK_STACK, created at 0x00473962): it reads nothing outside its own stack. */
+#define DMG_PX_CURRENT_TCB   0x20074A20u
+#define DMG_TCB_PXSTACK      0x30u
+#define DMG_DISPLAY_STACK    0x800u
+static void damage_stack_margin(customCfwContext *ctx) {
+    uint8_t here = 0;
+    const uint8_t *tcb = *(const uint8_t *const volatile *)(uintptr_t)DMG_PX_CURRENT_TCB;
+    if (tcb == 0) return;
+    const volatile uint8_t *base = *(const volatile uint8_t *const *)(tcb + DMG_TCB_PXSTACK);
+    uint32_t n = 0;
+    while (n < DMG_DISPLAY_STACK && (const uint8_t *)base + n < &here && base[n] == 0xA5u) n++;
+    ctx->disp_stack_free = (uint16_t)n;
+    ctx->disp_stack_seen = 1;
+}
+
 int damage_refresh_hook(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f) {
     customCfwContext *ctx = peekCustomCfwContext();
+    if (ctx && (ctx->dmg_flags & DMG_FLAG_EFFECTS)) damage_stack_margin(ctx);   /* C3 F5: stage 5 only */
     /* C1 (damage_motion.c, FIRMWARE.md §5.8): the engine's owed last-step notifies are read before the
      * pass-through test — an engine refresh is not a Damage frame's transfer — and sent after the refresh,
      * the gate given back and outside the engine word. The refresh runs only with the panel on, so a last
