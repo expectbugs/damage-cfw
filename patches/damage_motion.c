@@ -1470,7 +1470,7 @@ static uint32_t damage_motion_closes(customCfwContext *ctx, const damage_instanc
  * by the C its own walk kept, the candidate `c` (opened into or restarting `slot`) by its new C; an instance waits on
  * another when it is a PLAY-AFTER whose `after` slot holds that other's recorded triple (the candidate PLAY-AFTER on the
  * owner in `after` it will record, when that one draws); each counts f(i) = max(C_i, Σ f(w) over the instances waiting on
- * i), the sum over those that wait on none (a cycle's members, only a reused tag's, wait on none). 64-bit, against the cap.
+ * i), the sum over those that wait on none (a cycle, which only a reused tag makes, is cut at its lowest slot: that slot's own wait is dropped, the others keep theirs). 64-bit, against the cap.
  * A version-1 program is not refused (its C is kept and counts in others' sums). */
 static uint64_t damage_budget_C(const damage_instance *in) { return (uint64_t)in->cost[0] | ((uint64_t)in->cost[1] << 32); }
 static int damage_budget_ok(customCfwContext *ctx, const damage_instance *c, uint32_t slot, uint32_t closes) {
@@ -1492,7 +1492,7 @@ static int damage_budget_ok(customCfwContext *ctx, const damage_instance *c, uin
         const damage_instance *w = a == slot ? c : &ctx->eng_inst[a];
         if (i == slot ? w->owns != 0u : (w->tag == o->after_tag && w->ordinal == o->after_ordinal)) on[i] = (int32_t)a;
     }
-    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {                     /* a cycle (a reused tag): its members wait on none */
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {                     /* a cycle (a reused tag): cut at its lowest slot only */
         int32_t j = on[i];
         for (uint32_t n = 0; n < DMG_ENG_SLOTS && j >= 0 && j != (int32_t)i; n++) j = on[j];
         if (j == (int32_t)i) on[i] = -1;
