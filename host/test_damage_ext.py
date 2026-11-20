@@ -2886,6 +2886,17 @@ def f4_checks(check, kf):
           len(set(want)), [sum(ch != "3" for ch in w) for w in want]))
     check("each (font, code) pair walked once a message: 6 codes of one font (the alphabet's six; cells' 0 and 32 name none)",
           [int(x[0]) for x in val(lines, "glyphwalks")][1], 6)
+    for what, n, noise, back, flags in (("n = N + 1 (n 4, N 3: every cell's s_c is 1)", 4, 3, 3, 0),
+                                        ("over the backdrop `new` in an OWN program (settled cells draw no box)", 6, 1, BNEW, OWN)):
+        pr = prog2(track([seg2(GLYPHS, n, kind=0, src=5888 // 4, h0=0x77, lvl0=15, lvl1=15)], back, A), flags=flags)
+        rd = "fpx %d %d %d %d" % A
+        lines = run(arm + [m19(5888 // 4, CT), m19(6000 // 4, _cells(cells, AA, noise)), "px %d %d %d %d" % A, m19(16, pr), "tick 1000",
+                           play(0), rd] + [x for j in range(1, n) for x in (f"tick {1000 + 34 * j}", "wake", rd)])
+        sh = grid(val(lines, "px")[0][0], A)
+        base = sh if back == BNEW else {(A[0] + c, A[1] + r): back for r in range(A[3]) for c in range(A[2])}
+        want = [flat(cells_model(base, A, cells, [65, 66, 67, 68, 69, 70], noise, n, 0x77, k, 15), A) for k in range(1, n + 1)]
+        check(f"CELLS {what}: steps 1..{n} equal the text's schedule", (rcs(lines)[-1], [x[0] for x in val(lines, "fpx")] == want),
+              (0, True))
 
     print("-- C3 F4: RAIN against §7.6's heads, lit cells, trail levels, flicker; reveal 0, and in place 1 and 2")
     B = (60, 50, 80, 60)
@@ -3016,9 +3027,15 @@ def f4_checks(check, kf):
         before, after = [x[0] for x in val(lines, "fpx")]               # after: step 4 of 8 (at T no cell is lit)
         inside = lambda i: B[0] <= i % 640 < B[0] + B[2] and B[1] <= i // 640 < B[1] + B[3]
         return (rcs(lines)[-1], all(before[i] == after[i] for i in range(640 * 480) if not inside(i)),
-                sum(after[i] not in "12" for i in range(640 * 480) if inside(i)))   # glyph pixels: not the backdrop, not fillLvl
+                sum(after[i] not in "12" for i in range(640 * 480) if inside(i)), after)   # glyph pixels: not the backdrop, not fillLvl
     cuts = [cut_run(c) for c in (0, 1, 3)]
-    print("  note  the cut runs (rc, outside unchanged, pixels changed inside): uncut %s, 1 B %s, 3 B %s" % tuple(cuts))
+    print("  note  the cut runs (rc, outside unchanged, glyph pixels inside): uncut %s, 1 B %s, 3 B %s" % tuple(c[:3] for c in cuts))
+    nog = {(B[0] + c, B[1] + r): 2 for r in range(B[3]) for c in range(B[2])}      # step 4's boxes, no glyph drawn
+    nog = rain_model(nog, nog, B, (8, 3, 10, 12, 15, 4, 0, 1, 3, 2), [32], 0, 4, _E(0, 8, 4), 15)
+    within = all(cut[3][y * 640 + x] in ("%x" % nog[(x, y)], cuts[0][3][y * 640 + x]) for cut in cuts[1:]
+                 for y in range(B[1], B[1] + B[3]) for x in range(B[0], B[0] + B[2]))
+    check("a cut glyph's every drawn pixel is one the uncut draw puts at that place (inside its cell): a stream cut short ends"
+          " the draw, nothing else changes", within, True)
     check("a glyph whose stream is cut short (a host door: 1 B, 3 B) ends its draw: the run to step 4 draws nothing outside the"
           " area, and fewer glyph pixels the shorter the stream (a 1-B token may hold a run)", (all(c[1] for c in cuts), cuts[0][2] > cuts[2][2] > cuts[1][2]),
           (True, True))
