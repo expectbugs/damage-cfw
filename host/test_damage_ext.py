@@ -2633,6 +2633,130 @@ def f3_refusal_checks(check, kf):
     check("SHRINK without OWN: a SET 5, a fire 5 (outcome 2), a COMMIT 5",
           (set_r, fire_r, commit_r), ((-1, 5), [applied(1, RING, UP, 2000, reason=5, outcome=2).split()[3]], (-1, 5)))
 
+def pieces_new_model(shadow, area, back, t, steps, gw, gh, model, x, y, dx, dy, f0, f1, seed, stagger, ease, tab, lvl, opt):
+    """§7.4's layer new at local step t: over the backdrop level, pieces in index order"""
+    l, tt, w, h = area
+    xs = [l + (i * w) // gw for i in range(gw + 1)]; ys = [tt + (j * h) // gh for j in range(gh + 1)]
+    lut = [(i * lvl) // 15 for i in range(16)]
+    out = {(qx, qy): back for qy in range(tt, tt + h) for qx in range(l, l + w)}
+    for j in range(gh):
+        for i in range(gw):
+            pidx = j * gw + i
+            if stagger:
+                n2 = steps - stagger; d = H3(seed, pidx, 1) % (stagger + 1)
+                tp = min(max(t - d, 0), n2); e = _E(ease, n2, tp, tab)
+            else:
+                e = _E(ease, steps, t, tab)
+            f = f0 + _mul12(f1 - f0, e)
+            if model == 0: Dx, Dy = _mul12(dx, f), _mul12(dy, f)
+            elif model == 1:
+                cx, cy = (xs[i] + xs[i + 1]) >> 1, (ys[j] + ys[j + 1]) >> 1; Dx, Dy = _mul12(cx - x, f), _mul12(cy - y, f)
+            else:
+                r = H3(seed, pidx, t if opt & 0x40 else 0); rx, ry = _s16(r & 0xFFFF), _s16(r >> 16)
+                Dx, Dy = _mul(rx, _mul12(dx, f)) >> 15, _mul(ry, _mul12(dy, f)) >> 15
+            for qy in range(max(ys[j] + Dy, tt), min(ys[j + 1] + Dy, tt + h)):
+                for qx in range(max(xs[i] + Dx, l), min(xs[i + 1] + Dx, l + w)):
+                    v = shadow[(qx - Dx, qy - Dy)]
+                    if opt & 0x10 and v == 0: continue
+                    out[(qx, qy)] = lut[v]
+    return out
+
+def f3_wide_checks(check, kf):
+    import random
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS
+    LV = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15]
+    paint = "msg " + batch_hex(bytes([21]) + rect(0, 0, 640, 480) + bytes([2]),
+                               *[bytes([21]) + rect(30 + 5 * i + (i % 3), 20 + (i * 7) % 40, 1 + i % 4, 200) + bytes([LV[i % 14]]) for i in range(60)],
+                               *[bytes([21]) + rect(20, 30 + 9 * r, 400, 1 + r % 3) + bytes([(r * 5) % 16]) for r in range(20)])
+    arm = lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf, paint]
+    def val(lines, w): return [l.split()[1:] for l in lines if l.startswith(w + " ")]
+    def grid(hexs, area):
+        l, t, w, h = area
+        return {(l + c, t + r): int(hexs[r * w + c], 16) for r in range(h) for c in range(w)}
+    def flat(g, area):
+        l, t, w, h = area
+        return "".join("%x" % g[(l + c, t + r)] for r in range(h) for c in range(w))
+    print("-- C3 F3: PIECES layer new against §7.4's function (uniform, radial, random; stagger; reseed; transparency)")
+    A = (51, 36, 47, 33)
+    for what, kw in (("uniform, f0 4096 -> f1 0 (assembling)", dict(model=0, gw=1, gh=1, dx=-23, dy=11, f0=4096, f1=0)),
+                     ("radial 6x4, f0 0 -> f1 5000, ramp 15 -> 6", dict(model=1, gw=6, gh=4, x=70, y=50, f0=0, f1=5000, lvl1=6)),
+                     ("random 5x5, stagger 3, transparent", dict(model=2, gw=5, gh=5, dx=30, dy=-20, f0=4096, f1=0, stagger=3, opt=0x10, seed=9)),
+                     ("random 4x2, reseed every step, the tag mixed", dict(model=2, gw=4, gh=2, dx=25, dy=9, f0=0, f1=4096, opt=0xC0, seed=5))):
+        n = 6
+        seg = seg2(PIECES, n, kind=SRC_NEW, xL=kw.get("x", 0), xR=kw.get("x", 0), y=kw.get("y", 0), dxL=kw.get("dx", 0),
+                   dxR=kw.get("dx", 0), dy=kw.get("dy", 0), lvl0=15, lvl1=kw.get("lvl1", 15), h0=kw.get("seed", 0),
+                   w0=kw["f0"] & 0xFFFF, w1=kw["f1"] & 0xFFFF, aux0=kw["gw"] | (kw["gh"] << 8),
+                   aux1=kw["model"] | (kw.get("stagger", 0) << 8), opt=kw.get("opt", 0))
+        pr = prog2(track([seg], 4, A), flags=OWN)
+        rd = "fpx %d %d %d %d" % A
+        cmds = arm + ["px %d %d %d %d" % A, m19(16, pr), "tick 1000", play(0, tag=0x1234), rd] + \
+               [x for j in range(1, n) for x in (f"tick {1000 + 34 * j}", "wake", rd)]
+        lines = run(cmds)
+        sh = grid(val(lines, "px")[0][0], A)
+        seed = kw.get("seed", 0) ^ (0x1234 if kw.get("opt", 0) & 0x80 else 0)
+        want = [flat(pieces_new_model(sh, A, 4, k, n, kw["gw"], kw["gh"], kw["model"], kw.get("x", 0), kw.get("y", 0), kw.get("dx", 0),
+                                      kw.get("dy", 0), kw["f0"], kw["f1"], seed, kw.get("stagger", 0), 0, None,
+                                      15 + _mul12(kw.get("lvl1", 15) - 15, _E(0, n, k)), kw.get("opt", 0)), A) for k in range(1, n + 1)]
+        check(f"PIECES layer new, {what}: steps 1..{n} equal the text's function", [x[0] for x in val(lines, "fpx")], want)
+
+    print("-- C3 F3: random in-place programs under random schedules against the text's function (folds included)")
+    rnd = random.Random(1119)
+    runs = same = taken = 0
+    for n_prog in range(70):
+        l, t = rnd.randint(0, 560), rnd.randint(0, 420)
+        area = (l, t, rnd.randint(8, min(48, 640 - l)), rnd.randint(6, min(36, 480 - t)))
+        pre, n, post = rnd.randint(0, 2), rnd.randint(2, 7), rnd.randint(0, 1)
+        ease = rnd.choice((0, 1, 2))
+        tab = None
+        if ease == 2:
+            pts = sorted(rnd.randint(0, 4096) for _ in range(n - 1)); tab = pts + [4096]
+        lvl0, lvl1 = rnd.randint(4, 15), rnd.randint(0, 15)
+        vac = rnd.randint(0, 15)
+        if rnd.random() < 0.55:
+            model = rnd.choice((0, 1, 2))
+            gw, gh = (1, 1) if model == 0 else (1, rnd.randint(1, 12)) if model == 2 else (rnd.randint(1, 8), rnd.randint(1, 8))
+            x, y = area[0] + rnd.randint(-10, area[2] + 10), area[1] + rnd.randint(-10, area[3] + 10)
+            dx = rnd.randint(-40, 40) if model != 1 else 0
+            dy = rnd.randint(-30, 30) if model == 0 else 0
+            f1 = rnd.randint(0, 6000)
+            seed = rnd.randint(0, 0xFFFF)
+            seg = seg2(PIECES, n, ease=ease, table=200 if tab else 0, kind=0, src=vac, xL=x, xR=x, y=y, dxL=dx, dxR=dx, dy=dy,
+                       lvl0=lvl0, lvl1=lvl1, h0=seed, w1=f1, aux0=gw | (gh << 8), aux1=model)
+            model_f = lambda base, b, k, mv: pieces_old_model(base, area, mv, b, k, gw, gh, model, vac, x, y, dx, dy, f1, seed)
+        else:
+            Wa, Ha = area[2], area[3]
+            w0 = rnd.choice((0, Wa, rnd.randint(1, Wa))); w1 = rnd.randint(0, w0) if w0 else 0
+            h0 = rnd.choice((0, Ha, rnd.randint(1, Ha))); h1 = rnd.randint(0, h0) if h0 else 0
+            anchor = rnd.choice((0, 1, 2)) | (rnd.choice((0, 1, 2)) << 2)
+            seg = seg2(SHRINK, n, ease=ease, table=200 if tab else 0, src=vac, lvl0=lvl0, lvl1=lvl1, w0=w0, w1=w1, h0=h0, h1=h1, anchor=anchor)
+            model_f = lambda base, b, k, mv: shrink_model(base, area, mv, b, k, w0, w1, h0, h1, anchor, vac)
+        segs = [seg2(WAIT, 1)] * pre + [seg] + [seg2(WAIT, 1)] * post
+        T = pre + n + post
+        pr = prog2(track(segs, NONE, area), flags=OWN)
+        mv = Mover(pre, n, ease, tab, lvl0, lvl1)
+        ticks = [1000 + 34 * j for j in range(1, T)]
+        for trial in range(3):
+            sub = ticks if trial == 0 else sorted(rnd.sample(ticks, rnd.randint(0, len(ticks))))
+            rd = "fpx %d %d %d %d" % area
+            cmds = arm + ([m19(200, table(*tab))] if tab else []) + [rd, m19(16, pr), "tick 1000", play(0), rd]
+            for tk in sub: cmds += [f"tick {tk}", "wake", rd]
+            cmds += [f"tick {1000 + 34 * T}", "wake", rd]
+            lines = run(cmds)
+            runs += 1
+            if rcs(lines)[-1] != 0: continue
+            taken += 1
+            pics = [x[0] for x in val(lines, "fpx")]
+            base, d, ok = grid(pics[0], area), 0, True
+            for i, tk in enumerate([1000] + sub + [1000 + 34 * T]):
+                k = min(T, 1 + (tk - 1000) // 34)
+                if k > d:
+                    base = model_f(base, d, k, mv); d = k
+                if flat(base, area) != pics[i + 1]: ok = False
+            same += ok
+    print(f"  note  {runs} schedule runs of 70 random programs, {taken} taken")
+    check("every taken run equals the text's function at every present, whatever steps its schedule folds", same, taken)
+
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
 # owning instance open that path must stay byte-for-byte C2's"). Two things are pinned per present: with nothing open
@@ -3255,6 +3379,7 @@ def main():
     fast_checks(check, kf)
     f3_checks(check, kf)
     f3_refusal_checks(check, kf)
+    f3_wide_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
