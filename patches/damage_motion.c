@@ -1735,10 +1735,12 @@ typedef struct {
     uint32_t wait;           /* OS ticks; DMG_OS_WAIT_FOREVER with nothing drawing */
     uint32_t period;         /* the smallest P among the due slots (0 when none is due) */
     uint8_t  act;            /* a step is due and no engine refresh is outstanding */
+    uint8_t  due;            /* C3 F5 (§7.10): the due slots, a bit each */
+    uint8_t  next;           /* C3 F5: every due slot's k is exactly d + 1 */
 } damage_plan_out;
 
 static void damage_engine_plan(const damage_plan_in *in, uint32_t now, damage_plan_out *out) {
-    uint32_t period = 0;
+    uint32_t period = 0, due = 0, next = 1;
     int32_t best = 0;
     int have = 0;
     for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) {
@@ -1754,12 +1756,16 @@ static void damage_engine_plan(const damage_plan_in *in, uint32_t now, damage_pl
         if (k > T) k = T;
         if (k > d) {                                                 /* due now */
             if (period == 0u || P < period) period = P;
+            due |= 1u << i;
+            next &= k == d + 1u;                                     /* C3 F5 (§7.10): one step late at most */
             continue;
         }
         r = (int32_t)(s->t0 + d * P - now);                          /* step d + 1 */
         if (!have || r < best) { best = r; have = 1; }
     }
     out->period = period;
+    out->due = (uint8_t)due;
+    out->next = (uint8_t)next;
     out->act = 0;
     if (period != 0u) {
         out->act = in->outstanding ? 0u : 1u;
@@ -1793,7 +1799,8 @@ static void damage_engine_snapshot(const customCfwContext *ctx, damage_plan_in *
  * refused it, §5.9) is not this thread's to drive: its flag is never set again, so it waits for ever. */
 static uint32_t damage_engine_wake(customCfwContext *ctx) {
     if (peekCustomCfwContext() != ctx) return DMG_OS_WAIT_FOREVER;
-    damage_plan_in in;
+    uint32_t late = (ctx->dmg_flags & DMG_FLAG_EFFECTS) != 0u;  /* C3 F5 (§7.10): EFFECTS, read once, before the first plan */
+    damage_plan_in in, in2;
     damage_plan_out out;
     damage_engine_snapshot(ctx, &in);
     damage_engine_plan(&in, FW_MS_TICK, &out);
@@ -1809,8 +1816,15 @@ static uint32_t damage_engine_wake(customCfwContext *ctx) {
         return out.wait;
     }
     __atomic_add_fetch(&ctx->eng_frames, 1u, __ATOMIC_SEQ_CST);   /* field 32: the thread's successful puts (A.11) */
-    damage_engine_snapshot(ctx, &in);
-    damage_engine_plan(&in, FW_MS_TICK, &out);
+    uint32_t due1 = out.due;
+    damage_engine_snapshot(ctx, &in2);
+    damage_engine_plan(&in2, FW_MS_TICK, &out);
+    /* C3 F5 (§7.10): the late step — with EFFECTS, a present that drew (a slot due before the put has a larger d after it)
+     * and every slot due now exactly one step late, the next wake is 1 tick away, not a period; every other case is C2's
+     * wait (a present that drew nothing, a real overrun at k >= d + 2). Nothing is kept across wakes. */
+    uint32_t drew = 0;
+    for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) drew |= ((due1 >> i) & 1u) && in2.slot[i].d > in.slot[i].d;
+    if (late && drew && out.act && out.next) return 1u;
     return out.wait;
 }
 

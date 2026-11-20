@@ -3501,6 +3501,29 @@ def f5_ring_checks(check, kf):
     check("EFFECTS cleared by hand after the SET: a fire on a RING list 15, a fire on an entry with a kind-3 parameter 15",
           [(b.get(5), b.get(6)) for b in m115s(lines) + m115s(lines2)], [(2, 15), (2, 15)])
 
+# ---- C3 F5 (Damage FIRMWARE.md §7.10): the plan's late step — the four host pins ----
+def f5_late_checks(check, kf):
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    P1 = prog(track([seg(FILL, 6, kind=5)], 2, (10, 10, 20, 8)))         # T 6, P 34
+    P2 = prog(track([seg(FILL, 6, kind=7)], 2, (200, 10, 20, 8)))        # another, at off4 64
+    def arm(flags): return lease + ["settings " + control(OP_FLAGS_SET, flags).hex(), "msg " + keyframe_hex(), m19(16, P1), m19(64, P2)]
+    ON, OFF = FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS, FLAG_DRAW2 | FLAG_ENGINE
+    def waits(lines): return [int(l.split()[1]) for l in lines if l.startswith("wake ")]
+    def d_of(lines): return [int(l.split()[4]) for l in lines if l.startswith("inst ")]
+    print("-- C3 F5: the late step (§7.10): 1 tick only after a present that drew, with every due slot exactly one step late")
+    # step 1 at 1000 (the PLAY's present); at 1034 step 2 is due: the wake draws it, and the present takes 34 ticks
+    base = lambda f: arm(f) + [play(0, prog4=16), "tick 1034"]
+    lines = run(base(ON) + ["puttick 34", "wake", "inst 0"])
+    check("EFFECTS, progress (d 1 -> 2) and step 3 due at d + 1 after the put: the wait is 1 tick", (waits(lines), d_of(lines)), ([1], [2]))
+    lines = run(base(ON) + ["puttick 34", "eng claim", "wake", "eng letdown", "inst 0"])
+    check("the copy hook lost the word (a door), so the present drew nothing: one period (34)", (waits(lines), d_of(lines)), ([34], [1]))
+    lines = run(base(ON) + ["puttick 68", "wake", "inst 0"])
+    check("a real overrun (the present took two periods: k = d + 2 after it): one period", (waits(lines), d_of(lines)), ([34], [2]))
+    lines = run(base(OFF) + ["puttick 34", "wake", "inst 0"])
+    check("EFFECTS clear: C2's wait (one period) with the same progress", (waits(lines), d_of(lines)), ([34], [2]))
+    lines = run(arm(ON) + [play(0, prog4=16), "tick 1017", play(1, prog4=64), "tick 1034", "puttick 17", "wake", "inst 0", "inst 1"])
+    check("two slots: slot 0 drew step 2 and slot 1 (t0 1017) is at d + 1 after the put: 1 tick", (waits(lines), d_of(lines)), ([1], [2, 1]))
+
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
 # owning instance open that path must stay byte-for-byte C2's"). Two things are pinned per present: with nothing open
@@ -4129,6 +4152,7 @@ def main():
     f5_draw_checks(check, kf)
     f5_after_checks(check, kf)
     f5_ring_checks(check, kf)
+    f5_late_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

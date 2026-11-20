@@ -126,7 +126,7 @@
  *                    `fastdiff SEED N` (the renderers' differential test), and `own N` gains the path bit;
  *                    `destroy` (the C3 destroy site, then common_image_destroy's stand-in), `create`, `ctxcrc`;
  *   C3 F4: `glyphcut N` (every glyph's stream cut to N bytes), `glyphwalks` (glyph records walked; then reset)
- *   C3 F5: `ring N` (list N's RING flag)
+ *   C3 F5: `ring N` (list N's RING flag), `puttick N` (the next display put's present takes N ticks)
  * Every message the patch code sends answers "send TYPE SID HEX" — from the RIGHT lens
  * only: the stock senders refuse on the left lens (FUN_00475b14 -> FUN_0046f258 -> 8), and
  * so does h_send, so a test sees what the phone would.
@@ -223,6 +223,7 @@ static uint32_t cur_a = BUF_A;          /* C3: where the modeled container's buf
 static int panel_on = 1;                /* the display task's panel-on word (0x004744a8) */
 static int hold_jobs = 0, held_job = 0;
 static int queue_fail = 0;               /* C1 (F2b) `qfail`: FUN_00474066's put fails */
+static uint32_t put_tick = 0;            /* C3 F5 `puttick N`: the next put's copy hook is followed by N ticks */
 static int split_jobs = 0, refresh_pending = 0;   /* the copy and the refresh of one job, apart */
 static uint32_t pending_refresh[6];
 static uint32_t held_args[6];
@@ -341,6 +342,10 @@ static int h_display_queue(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint3
     }
     presents++;
     display_copy_hook();
+    if (put_tick) {                        /* C3 F5 `puttick N`: the present took N ticks (the late step's pins) */
+        *(volatile uint32_t *)(uintptr_t)FW_MS_TICK_ADDR += put_tick;
+        put_tick = 0;
+    }
     gate_gives++;
     if (split_jobs) {                     /* the refresh waits for `split 0`: the worker runs meanwhile */
         refresh_pending = 1;
@@ -856,6 +861,8 @@ int main(void) {
             uint32_t b[7] = {0};
             host_bind_state(b);
             printf("bind %u %u %u %u %u %u %u\n", b[0], b[1], b[2], b[3], b[4], b[5], b[6]);
+        } else if (!strncmp(line, "puttick ", 8)) {
+            put_tick = (uint32_t)strtoul(line + 8, 0, 10);       /* C3 F5: time passing in the next put's present */
         } else if (!strncmp(line, "ring ", 5)) {
             unsigned n = (unsigned)strtoul(line + 5, 0, 10);
             printf("ring %u %u\n", n, host_bind_ring(n));          /* C3 F5: list N's RING flag */
