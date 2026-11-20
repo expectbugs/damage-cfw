@@ -400,6 +400,20 @@ commit.
   clear runs C2's renderers. Host: `fastforce`, `keepcut`, `walked`, `keep`, `fastfall`, `fastdiff` (the renderers'
   differential test), `destroy`, `create`, `ctxcrc`; `run_vectors.py --fast on|off` (the twice-run). The patch set is
   not regenerated in this stage.
+- **Build C3, its third patch stage (F3, 2026-11-19; Damage `FIRMWARE.md` §7.2, §7.4, §7.5), not flashed — on `c3`:**
+  PIECES and SHRINK, the in-place verbs of OWN programs. `patches/damage_effects.c` (new, included after
+  `damage_motion.c`): §7.6's hash; an in-place track's one moving segment, its level L and G(b -> k) as a byte table;
+  PIECES layer old in place from base step b = d (rows by grid band — up-movers ascending, down-movers descending, then
+  the vacated rows — each through the 320-B row buffer and G's byte table, the vacate level not passed through G); layer
+  new from the live shadow (stagger, reseed, transparency); SHRINK in place (the drop order's kept rows and columns;
+  rows by the same order rule; columns a pixel at a time when the width scales), its kept-index marks in the context.
+  `damage_motion.c`: F1's stage limit kept for GLYPHS only; PIECES' and SHRINK's field rules (5); in place only in an OWN
+  program; an in-place track's backdrop none and every non-WAIT segment's ease rising (5); a staggered table read at
+  n = steps - stagger; the values' 12s (the grid, the models, the factor's ends, stagger, the vacate level, every eased
+  level, SHRINK's sizes) and the in-place track's rules (one moving segment, the first and only in-place track, no later
+  track meeting it while it moves pixels); E never read past a table's own n. The destroy site keys on an owner being
+  open, not on EFFECTS (C3-decisions K.2). Host: a model of §7.4/§7.5 written from the text, the fold-invariant harness,
+  the refusals. The patch set is not regenerated in this stage.
 
 A local convenience: `g2_2.2.6.10.bin` in the repo root may be a symlink to Damage's archived stock
 image (`*.bin` is ignored by git).
