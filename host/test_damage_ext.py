@@ -1751,6 +1751,147 @@ def effects_flag_checks(check, kf):
     lines = run(["lens L", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, FLAG_EFFECTS).hex(), "dmg"])
     check("the left lens arms it too (read from its context)", (dmg(lines)["flags"], dmg(lines)["status"]), (FLAG_EFFECTS, 0))
 
+# ---- C3 F1 (Damage FIRMWARE.md §7.2): version-2 records, the walk's rules, the context rules — written from the text ----
+PIECES, SHRINK, GLYPHS = 4, 5, 6
+BNEW, SRC_NEW, SRC_SELF = 0x21, 4, 2
+OWN, LAND = 1, 2
+def seg2(verb, steps, w0=0, w1=0, aux0=0, aux1=0, **kw):
+    # §5.4's 32 B, then w0 · w1 · aux0 · aux1 u16 (40 B, §7.2)
+    return seg(verb, steps, **kw) + struct.pack("<HHHH", w0, w1, aux0, aux1)
+def prog2(*tracks, flags=0, extra=b"", ntracks=None, z5=0, z6=0):
+    # version 2 · tracks · length u16 · flags · 0 · 0 u16 (8 B, §7.2)
+    body = b"".join(tracks) + extra
+    return (bytes([2, len(tracks) if ntracks is None else ntracks]) + (8 + len(body)).to_bytes(2, "little")
+            + bytes([flags, z5]) + struct.pack("<H", z6) + body)
+
+def v2_walk_checks(check, kf):
+    REC = bytes([8, 0, 4, 0, 0xFF, 0xFF, 0x2F])                       # an 8x4 record of level 15 at off4 4
+    A = (10, 10, 20, 8)
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    arm = lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS).hex(), "msg " + kf, m19(4, REC)]
+    noeff = lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE).hex(), "msg " + kf, m19(4, REC)]
+    def plays(setup, progs, msg=None):
+        """(rc, mode, reason) of a PLAY (or `msg`) of each program, written at off4 16 with every instance closed first"""
+        cmds = list(setup)
+        for pr in progs: cmds += [close(0xFF), m19(16, pr), msg or play(0), "dmg"]
+        lines = run(cmds)
+        d = [dmg([l]) for l in lines if l.startswith("dmg ")]
+        r = rcs(lines)[-3 * len(progs) + 2::3]
+        return [(rc, x["refMode"], x["refReason"]) if rc else 0 for rc, x in zip(r, d)]
+    fill = lambda **k: track([seg2(FILL, 4, kind=5)], 2, A, **k)
+    ok, R5, R2, R12 = 0, (-1, 26, 5), (-1, 26, 2), (-1, 26, 12)
+
+    print("-- C3 F1: a version-2 record (§7.2), the header and EFFECTS")
+    check("a version-2 PLAY with EFFECTS clear is refused 5 (malformed unless EFFECTS is armed)", plays(noeff, [prog2(fill())]), [R5])
+    check("with EFFECTS armed: a plain version-2 program, an OWN one, OWN with LAND — each taken",
+          plays(arm, [prog2(fill()), prog2(fill(), flags=OWN), prog2(fill(), flags=OWN | LAND)]), [ok, ok, ok])
+    check("the header: flags bit 2, bit 7, the reserved byte, the reserved u16, LAND without OWN, a length below the 8-B header"
+          " — each 5", plays(arm, [prog2(fill(), flags=4), prog2(fill(), flags=0x80), prog2(fill(), z5=1), prog2(fill(), z6=1),
+                                    prog2(fill(), flags=LAND), bytes([2, 1, 6, 0, 0, 0])]), [R5] * 6)
+    lines = run(arm + [m19(16, prog2(fill())), play(0, P=(0, 0, 0, 0)), "ppx 10 10 20 8"])
+    ref = run(arm + [m19(16, prog(track([seg(FILL, 4, kind=5)], 2, A))), play(0), "ppx 10 10 20 8"])
+    check("a version-2 FILL draws as its version-1 twin (the 40-B segment read as 32 + 8)",
+          [l for l in lines if l.startswith("ppx")], [l for l in ref if l.startswith("ppx")])
+
+    print("-- C3 F1: version-2 segments: pref 14-17, unused fields, the anchor, kinds, backdrops (§7.2)")
+    check("pref codes 14-17 name w0, w1, aux0, aux1 on a version-2 segment (substituted 0 here: taken); 18 is 5; 14 on a"
+          " version-1 segment is 5",
+          plays(arm, [prog2(track([seg2(FILL, 4, kind=5, pref0=pref(c))], 2, A)) for c in (14, 15, 16, 17, 18)]
+                     + [prog(track([seg(FILL, 4, kind=5, pref0=pref(14))], 2, A))]), [ok] * 4 + [R5, R5])
+    check("w0, w1, aux0 or aux1 not 0 on a FILL, a REVEAL or a WAIT: 5",
+          plays(arm, [prog2(track([seg2(FILL, 4, kind=5, w0=1)], 2, A)),
+                      prog2(track([seg2(REVEAL, 4, kind=3, src=3, dxL=20, dy=8, aux1=1)], 2, A)),
+                      prog2(track([seg2(WAIT, 2, w1=1), seg2(FILL, 2, kind=5)], 2, A)),
+                      prog2(track([seg2(FILL, 4, kind=5, aux0=7)], 2, A))]), [R5] * 4)
+    D = lambda anchor, **k: prog2(track([seg2(DRAW, 4, src=4, xL=12, y=11, lvl0=15, lvl1=15, anchor=anchor, **k)], 2, A))
+    check("a version-2 DRAW's anchor: vertical 1 with horizontal 2 (0x09), horizontal 1 (0x04) taken; vertical 3, horizontal 3,"
+          " bit 4 — 5; a version-1 DRAW's anchor 4 — 5; a FILL's anchor 1 — 5",
+          plays(arm, [D(0x09), D(0x04), D(0x03), D(0x0C), D(0x10),
+                      prog(track([seg(DRAW, 4, src=4, xL=12, y=11, lvl0=15, lvl1=15, anchor=4)], 2, A)),
+                      prog2(track([seg2(FILL, 4, kind=5, anchor=1)], 2, A))]), [ok, ok, R5, R5, R5, R5, R5])
+    check("on a version-1 record: DRAW kind 4, REVEAL kind 4, the backdrop 0x21 — each 5 (version 1 keeps §5.4's enumerations)",
+          plays(arm, [prog(track([seg(DRAW, 4, kind=4, xL=10, y=10, lvl0=15, lvl1=15)], 2, A)),
+                      prog(track([seg(REVEAL, 4, kind=4, xL=10, y=10)], 2, A)),
+                      prog(track([seg(FILL, 4, kind=5)], BNEW, A))]), [R5] * 3)
+    check("a verb above 6, and DRAW kind 3 or 5, REVEAL kind 5, a backdrop 0x22: 5",
+          plays(arm, [prog2(track([seg2(7, 4)], 2, A)), D(0, kind=3), D(0, kind=5),
+                      prog2(track([seg2(REVEAL, 4, kind=5)], 2, A), flags=OWN),
+                      prog2(track([seg2(FILL, 4, kind=5)], 0x22, A))]), [R5] * 5)
+    check("F1 STAGE LIMIT (C3-spec §3; built by F3, F4, F5): PIECES, SHRINK and GLYPHS segments, a DRAW's w0/w1 (two axes),"
+          " its aux0/aux1 (the window) and a scaled DRAW of `new` are refused 5 in this stage",
+          plays(arm, [prog2(track([seg2(PIECES, 4, kind=4, aux0=0x0101)], 2, A), flags=OWN),
+                      prog2(track([seg2(SHRINK, 4)], NONE, A), flags=OWN),
+                      prog2(track([seg2(GLYPHS, 4)], 2, A)),
+                      D(0, w0=8, w1=8), D(0, aux0=1, aux1=2),
+                      prog2(track([seg2(DRAW, 4, kind=SRC_NEW, xL=10, y=10, lvl0=15, lvl1=15, h0=8, h1=4)], 2, A), flags=OWN)]),
+          [R5] * 6)
+    check("a DRAW of `self` with a source window (aux0, aux1 not 0) is 5 whatever the stage (§7.5: kinds 2 and 4)",
+          plays(arm, [prog2(track([seg2(DRAW, 4, kind=SRC_SELF, xL=10, y=10, lvl0=15, lvl1=15, aux1=2)], 2, A))]), [R5])
+
+    print("-- C3 F1: the context rules (§7.2): OWN, `self`, `new`")
+    check("`self` never in an OWN program — its backdrop, a DRAW of it, a REVEAL of it: 5; the same without OWN taken",
+          plays(arm, [prog2(track([seg2(FILL, 4, kind=5)], SELF, A), flags=OWN),
+                      prog2(track([seg2(DRAW, 4, kind=SRC_SELF, xL=10, y=10, lvl0=15, lvl1=15)], 2, A), flags=OWN),
+                      prog2(track([seg2(REVEAL, 4, kind=SRC_SELF, xL=10, y=10)], 2, A), flags=OWN),
+                      prog2(track([seg2(FILL, 4, kind=5)], SELF, A))], msg=play(0, cap4=200)), [R5, R5, R5, ok])
+    check("`new` only in an OWN program — its backdrop, a DRAW of it, a REVEAL of it: 5 without OWN; each taken with it",
+          plays(arm, [prog2(track([seg2(FILL, 4, kind=5)], BNEW, A)),
+                      prog2(track([seg2(DRAW, 4, kind=SRC_NEW, xL=10, y=10, lvl0=15, lvl1=15)], 2, A)),
+                      prog2(track([seg2(REVEAL, 4, kind=SRC_NEW, xL=10, y=10)], 2, A)),
+                      prog2(track([seg2(FILL, 4, kind=5)], BNEW, A), flags=OWN),
+                      prog2(track([seg2(DRAW, 4, kind=SRC_NEW, xL=10, y=10, lvl0=15, lvl1=15)], 2, A), flags=OWN),
+                      prog2(track([seg2(REVEAL, 4, kind=SRC_NEW, xL=10, y=10)], 2, A), flags=OWN)]), [R5] * 3 + [ok] * 3)
+    check("a RETARGET of an OWN instance is 12 (§7.2, before the walk); of a plain version-2 instance taken",
+          [plays(arm, [prog2(fill(), flags=OWN)], msg=None) == [ok],
+           rcs(run(arm + [m19(16, prog2(fill(), flags=OWN)), play(0), retarget(0), "dmg"]))[-1],
+           dmg(run(arm + [m19(16, prog2(fill(), flags=OWN)), play(0), retarget(0), "dmg"]))["refReason"],
+           rcs(run(arm + [m19(16, prog2(fill())), play(0), retarget(0)]))[-1]], [True, -1, 12, 0])
+
+    print("-- C3 F1: an OWN program at a SET, a fire, a COMMIT (§7.2: 5); a SET's narrower check")
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_BIND | FLAG_EFFECTS
+    barm = lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf, m19(4, REC)]
+    def sets(setup, progs):
+        cmds = list(setup)
+        for pr in progs: cmds += [m19(16, pr), M(bset(0, ANY, UP, 0, 1, 0)), "dmg"]
+        lines = run(cmds)
+        d = [dmg([l]) for l in lines if l.startswith("dmg ")]
+        return [(rc, x["refMode"], x["refReason"]) if rc else 0 for rc, x in zip(rcs(lines)[-2 * len(progs) + 1::2], d)]
+    S5 = (-1, 27, 5)
+    check("a SET naming an OWN program, one with a `new` backdrop or source: 5; a plain version-2 program: taken; with EFFECTS"
+          " clear a version-2 program: 5",
+          sets(barm, [prog2(fill(), flags=OWN), prog2(track([seg2(FILL, 4, kind=5)], BNEW, A)),
+                      prog2(track([seg2(DRAW, 4, kind=SRC_NEW, xL=10, y=10, lvl0=15, lvl1=15)], 2, A)), prog2(fill())])
+          + sets(lease + ["settings " + control(OP_FLAGS_SET, ALL & ~FLAG_EFFECTS).hex(), "msg " + kf], [prog2(fill())]),
+          [S5, S5, S5, 0, S5])
+    bound = barm + [m19(16, prog2(fill())), M(bset(0, ANY, UP, 0, 1, 0)), M(blst(0, count=8, shift=0, mark=1))]
+    lines = run(bound + ["tick 2000", "input 4 4 0", "loc 0", m19(16, prog2(fill(), flags=OWN)), "input 4 4 0", "loc 0"])
+    check("a fire of a plain version-2 program opens its local instance; the program rewritten OWN (the write closes it), the"
+          " next fire is refused 5 (outcome 2), nothing opens",
+          ([l.split()[3] for l in asends(lines) if l.split()[3][8:12] == "9a07"], [x[0] for x in locs(lines)]),
+          ([applied(1, RING, UP, 2000, cursor=1, P=(0, 0, 0, 0)).split()[3],
+            applied(2, RING, UP, 2000, reason=5, outcome=2, cursor=1).split()[3]], [1, 0]))
+    lines = run(bound + ["tick 2000", "input 4 4 0", m19(64, prog2(fill(), flags=OWN)), M(commit_msg(0, 1, 0, 1, prog4=64)), "dmg"])
+    check("a COMMIT naming an OWN program is refused 5", (rcs(lines)[-1], dmg(lines)["refMode"], dmg(lines)["refReason"]), (-1, 26, 5))
+
+    print("-- C3 F1: the none-backdrop rule for a version-2 record (§7.2)")
+    REVR = lambda **k: track([seg2(REVEAL, 4, xL=12, y=11, src=4, **k)], NONE, (12, 11, 8, 4))
+    TAB = table(2048, 1024, 3000, 4096)                                # E falls at j = 2
+    check("a REVEAL with none backdrop over no earlier track: taken in an OWN program (its uncovered part keeps the panel's"
+          " picture), 2 without OWN, 2 in OWN with a falling ease table; a DRAW alone with none backdrop in OWN: 2; inside an"
+          " earlier track whose backdrop is `new`: taken",
+          plays(arm + [m19(100, TAB)],
+                [prog2(REVR(), flags=OWN), prog2(REVR()), prog2(REVR(ease=2, table=100), flags=OWN),
+                 prog2(track([seg2(DRAW, 4, src=4, xL=12, y=11, lvl0=15, lvl1=15)], NONE, (12, 11, 8, 4)), flags=OWN),
+                 prog2(track([seg2(WAIT, 4)], BNEW, A), track([seg2(DRAW, 4, src=4, xL=12, y=11, lvl0=15, lvl1=15)], NONE,
+                       (12, 11, 8, 4)), flags=OWN)]), [ok, R2, R2, R2, ok])
+
+    print("-- C3 F1: EFFECTS cleared mid-motion (§7.9: a disarm closes nothing)")
+    lines = run(arm + [m19(16, prog2(fill())), "tick 2000", play(0), "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE).hex(),
+                       "tick 2034", "wake", "tick 2068", "wake", "tick 2102", "wake", "inst 0", play(1), "dmg"])
+    ins = [[int(v) for v in l.split()[2:]] for l in lines if l.startswith("inst ")]
+    check("the open version-2 instance draws on to step T and is done (state 2, d 4); the next version-2 PLAY is refused 5",
+          (ins[0][0], ins[0][2], rcs(lines)[-1], dmg(lines)["refReason"]), (2, 4, -1, 5))
+
 # ---- C3 F1 (Damage FIRMWARE.md §7.3): the first risk — the copy every phone frame goes through, with no owner open ----
 # Written on C2's tree before any of C3's owning instance was built (the build spec's F1, the lead's brief: "with no
 # owning instance open that path must stay byte-for-byte C2's"). Two things are pinned per present: with nothing open
@@ -2347,6 +2488,7 @@ def main():
     vscale_checks(check, kf)
     ownfree_checks(check, kf)
     effects_flag_checks(check, kf)
+    v2_walk_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

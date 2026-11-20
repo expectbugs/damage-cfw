@@ -178,6 +178,21 @@ static void damage_engine_release_point(customCfwContext *ctx, int cache_goes) {
 #define DMG_ANCHOR_TOP    0u                   /* C2 (FIRMWARE.md §6.6): a scaled DRAW's anchor */
 #define DMG_ANCHOR_CENTRE 1u
 #define DMG_ANCHOR_BOTTOM 2u
+/* C3 (FIRMWARE.md §7.2): version-2 records — an 8-B header (version 2 · tracks · length u16 · flags · 0 · 0 u16) and 40-B
+ * segments (§5.4's 32 B, then w0 · w1 · aux0 · aux1 u16), three verbs, the source and the backdrop `new` */
+#define DMG_VERB_PIECES  4u
+#define DMG_VERB_SHRINK  5u
+#define DMG_VERB_GLYPHS  6u
+#define DMG_SRC_NEW      4u                    /* DRAW, REVEAL (and PIECES layer new, F3): this lens's track area of the shadow */
+#define DMG_BACK_NEW     0x21u
+#define DMG_SEG2_BYTES   40u
+#define DMG_HEAD2_BYTES  8u
+#define DMG_PROG_OWN     0x01u                 /* flags bit 0: the program owns its area (§7.3) */
+#define DMG_PROG_LAND    0x02u                 /* flags bit 1: its last step copies the shadow in (needs OWN) */
+/* who walks a program (§7.2's rules differ by it), and the EFFECTS value the message or fire read once */
+#define DMG_WALK_NAMES   1u                    /* the records and tables the segments name (every walk but a SET's) */
+#define DMG_WALK_OWN_OK  2u                    /* a PLAY or a PLAY-AFTER: an OWN program may run */
+#define DMG_WALK_EFFECTS 4u                    /* EFFECTS was armed: a version-2 record may be walked */
 
 /* CMSIS-RTOS2 wrappers (Damage FIRMWARE.md §5.2's table: shapes V, names I). The attribute offsets read
  * at instruction level 2026-11-15 (research/fwread.py dis): osThreadNew FUN_004490E2 reads attr +0x00 the
@@ -403,14 +418,16 @@ static int damage_motion_keyframe(const uint8_t *src) {
 typedef struct {
     uint8_t  verb, steps, ease, kind, lvl0, lvl1, opt, z0, anchor, z1, bad;
     uint16_t src, table, h0, h1;
+    uint16_t w0, w1, aux0, aux1;   /* C3: a version-2 segment's (0 for version 1) */
     int32_t  x[2], y, dx[2], dy;   /* per lens: [0] LEFT (xL, dxL), [1] RIGHT (xR, dxR) */
 } damage_seg;
 
 /* Substitution first: pref bit 7 = used, bits 0-1 the parameter, bits 2-6 the field (0 src · 1 xL · 2 xR ·
- * 3 xL and xR · 4 y · 5 dxL · 6 dxR · 7 dxL and dxR · 8 dy · 9 lvl0 · 10 lvl1 · 11 h0 · 12 h1 · 13 steps);
- * u8 fields take the low byte; pref0 then pref1. A field past 13 is malformed (`bad`, 5). A track that is
+ * 3 xL and xR · 4 y · 5 dxL · 6 dxR · 7 dxL and dxR · 8 dy · 9 lvl0 · 10 lvl1 · 11 h0 · 12 h1 · 13 steps;
+ * C3, a version-2 segment: 14 w0 · 15 w1 · 16 aux0 · 17 aux1, each taking the whole value); u8 fields take the low
+ * byte; pref0 then pref1. A field past 13 (version 1) or 17 (version 2) is malformed (`bad`, 5). A track that is
  * not per lens uses xL / dxL on both lenses. */
-static void damage_motion_seg(const uint8_t *s, const int16_t *P, uint32_t perlens, damage_seg *g) {
+static void damage_motion_seg(const uint8_t *s, const int16_t *P, uint32_t perlens, uint32_t v2, damage_seg *g) {
     g->verb = s[0]; g->steps = s[1]; g->ease = s[2]; g->kind = s[3];
     g->src = (uint16_t)rd16(s + 4);
     g->x[0] = (int16_t)rd16(s + 6); g->x[1] = (int16_t)rd16(s + 8); g->y = (int16_t)rd16(s + 10);
@@ -418,6 +435,8 @@ static void damage_motion_seg(const uint8_t *s, const int16_t *P, uint32_t perle
     g->lvl0 = s[18]; g->lvl1 = s[19]; g->opt = s[20]; g->z0 = s[21];
     g->table = (uint16_t)rd16(s + 22); g->h0 = (uint16_t)rd16(s + 24); g->h1 = (uint16_t)rd16(s + 26);
     g->anchor = s[28]; g->z1 = s[29]; g->bad = 0;
+    g->w0 = 0; g->w1 = 0; g->aux0 = 0; g->aux1 = 0;
+    if (v2) { g->w0 = (uint16_t)rd16(s + 32); g->w1 = (uint16_t)rd16(s + 34); g->aux0 = (uint16_t)rd16(s + 36); g->aux1 = (uint16_t)rd16(s + 38); }
     for (uint32_t i = 0; i < 2u; i++) {
         uint8_t pref = s[30 + i];
         if (!(pref & 0x80u)) continue;
@@ -437,6 +456,10 @@ static void damage_motion_seg(const uint8_t *s, const int16_t *P, uint32_t perle
         case 11: g->h0 = (uint16_t)v; break;
         case 12: g->h1 = (uint16_t)v; break;
         case 13: g->steps = (uint8_t)v; break;
+        case 14: if (v2) g->w0 = (uint16_t)v; else g->bad = 1; break;
+        case 15: if (v2) g->w1 = (uint16_t)v; else g->bad = 1; break;
+        case 16: if (v2) g->aux0 = (uint16_t)v; else g->bad = 1; break;
+        case 17: if (v2) g->aux1 = (uint16_t)v; else g->bad = 1; break;
         default: g->bad = 1; break;
         }
     }
@@ -475,6 +498,38 @@ static const uint8_t *damage_motion_prog(customCfwContext *ctx, const damage_ins
     return ctx->texture_cache + (uint32_t)in->prog4 * 4u;
 }
 
+/* C3 (§7.2): a segment's size in the instance's record (32 B version 1, 40 B version 2), and segment s of track tr */
+static uint32_t damage_motion_segb(const damage_instance *in) { return in->version == 2u ? DMG_SEG2_BYTES : DMG_SEG_BYTES; }
+static const uint8_t *damage_motion_segp(customCfwContext *ctx, const damage_instance *in, const damage_track *tr, uint32_t s) {
+    return damage_motion_prog(ctx, in) + tr->seg_off + s * damage_motion_segb(in);
+}
+
+/* C3 (§6.6, §7.2): the anchor — version 1: a DRAW's 0..2, any other verb's 0; version 2: a DRAW's (and SHRINK's) bits 0-1
+ * (vertical) and 2-3 (horizontal) each 0..2, bits 4-7 zero; any other verb's 0. Each 5 at the walk. */
+static int damage_motion_anchor_ok(const damage_seg *g, uint32_t v2) {
+    if (g->verb != DMG_VERB_DRAW && !(v2 && g->verb == DMG_VERB_SHRINK)) return g->anchor == 0u;
+    if (!v2) return g->anchor <= DMG_ANCHOR_BOTTOM;
+    return (g->anchor & 3u) != 3u && ((g->anchor >> 2) & 3u) != 3u && (g->anchor >> 4) == 0u;
+}
+
+/* C3 (§7.2): a version-2 segment's further rules at the walk (5), after the rules version 1 shares (verb, ease, reserved
+ * bytes, anchor, opt bits, kinds): w0, w1, aux0 and aux1 0 on every verb that does not use them (§5.4's "a field a verb
+ * does not use is ignored" stands for the 32 B of verbs 0-3); a DRAW of `self` or `new` has no source window; the
+ * context rules — `self` never in an OWN program, `new` only in one. Every check is one line. */
+static int damage_motion_seg2_ok(const damage_seg *g, uint32_t pflags) {
+    uint32_t own = pflags & DMG_PROG_OWN, src = g->verb == DMG_VERB_DRAW || g->verb == DMG_VERB_REVEAL;
+    /* F1 STAGE LIMIT (C3-spec §3): PIECES, SHRINK and GLYPHS are built by F3 and F4, their field rules with them */
+    if (g->verb >= DMG_VERB_PIECES) return 0;
+    if (g->verb != DMG_VERB_DRAW && (g->w0 | g->w1 | g->aux0 | g->aux1) != 0u) return 0;
+    if (g->verb == DMG_VERB_DRAW && g->kind != DMG_SRC_RECORD && (g->aux0 | g->aux1) != 0u) return 0;   /* §7.5: kinds 2 and 4 */
+    /* F1 STAGE LIMIT: the two-axis DRAW (w0, w1), the source window (aux0, aux1) and a scaled `new` are F5's (§7.5) */
+    if (g->verb == DMG_VERB_DRAW && (g->w0 | g->w1 | g->aux0 | g->aux1) != 0u) return 0;
+    if (g->verb == DMG_VERB_DRAW && g->kind == DMG_SRC_NEW && (g->h0 | g->h1) != 0u) return 0;
+    if (src && g->kind == DMG_SRC_SELF && own) return 0;                   /* `self` never in an OWN program */
+    if (src && g->kind == DMG_SRC_NEW && !own) return 0;                   /* `new` only in one */
+    return 1;
+}
+
 /* A v2 image record named by a segment: valid, and its bytes [off, off + 4 + RLE) folded into the range. */
 static int damage_motion_name_record(customCfwContext *ctx, uint32_t off, uint32_t *lo, uint32_t *hi) {
     damage_image2 img;
@@ -485,20 +540,33 @@ static int damage_motion_name_record(customCfwContext *ctx, uint32_t off, uint32
 }
 
 /* The program record and every record and table it names, inside the cache and well formed (5). Fills
- * each track's shape and area and the first read range [lowest, highest) (§5.6). With `names` 0 (C2, mode 27's
+ * each track's shape and area and the first read range [lowest, highest) (§5.6). Without DMG_WALK_NAMES (C2, mode 27's
  * SET, FIRMWARE.md §6.3) only the record's own structure — the header, tracks and segments, enumerations and
  * reserved bytes — is read: the records and tables a segment names depend on the parameters (src and steps
- * are substituted), so a bound fire walks them again with its own (§6.2 step 10). */
-static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uint32_t names) {
+ * are substituted), so a bound fire walks them again with its own (§6.2 step 10).
+ * C3 (§7.2): a version-2 record — its header's flags (bits 2-7 and the reserved bytes zero, LAND only with OWN), only
+ * with EFFECTS armed (DMG_WALK_EFFECTS, the value the message or fire read once), OWN only at a PLAY or PLAY-AFTER
+ * (DMG_WALK_OWN_OK: a SET, a fire and a COMMIT 5; a RETARGET of an OWN instance is 12 earlier), the `new` backdrop only
+ * in an OWN program and `self` never there, 40-B segments and their rules (damage_motion_seg2_ok). Sets the instance's
+ * version and record flags. */
+static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uint32_t use) {
     if (ctx->texture_cache == 0) return 0;
     uint32_t size = damage_cache_size(ctx);
     uint32_t off = (uint32_t)in->prog4 * 4u;
     if (off > size || size - off < 4u) return 0;
     const uint8_t *rec = ctx->texture_cache + off;
-    uint32_t tracks = rec[1], len = rd16(rec + 2);
-    if (rec[0] != 1u || tracks < 1u || tracks > DMG_ENG_TRACKS) return 0;
+    uint32_t tracks = rec[1], len = rd16(rec + 2), v2 = rec[0] == 2u, names = use & DMG_WALK_NAMES;
+    if ((rec[0] != 1u && !v2) || tracks < 1u || tracks > DMG_ENG_TRACKS) return 0;
     if (len < 4u || len > size - off) return 0;
-    uint32_t lo = off, hi = off + len, pos = 4u;
+    uint32_t lo = off, hi = off + len, pos = 4u, pflags = 0u, sb = v2 ? DMG_SEG2_BYTES : DMG_SEG_BYTES;
+    if (v2 && !(use & DMG_WALK_EFFECTS)) return 0;                     /* version 2 is malformed unless EFFECTS is armed */
+    if (v2 && len < DMG_HEAD2_BYTES) return 0;
+    if (v2) { pflags = rec[4]; pos = DMG_HEAD2_BYTES; }
+    if (v2 && ((pflags & ~(uint32_t)(DMG_PROG_OWN | DMG_PROG_LAND)) || rec[5] != 0u || rd16(rec + 6) != 0u)) return 0;
+    if ((pflags & DMG_PROG_LAND) && !(pflags & DMG_PROG_OWN)) return 0;    /* LAND needs OWN */
+    if ((pflags & DMG_PROG_OWN) && !(use & DMG_WALK_OWN_OK)) return 0;     /* an OWN program only by PLAY or PLAY-AFTER */
+    in->version = (uint8_t)(v2 ? 2u : 1u);
+    in->pflags = (uint8_t)pflags;
     in->tracks = (uint8_t)tracks;
     for (uint32_t t = 0; t < tracks; t++) {
         damage_track *tr = &in->track[t];
@@ -506,7 +574,9 @@ static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uin
         const uint8_t *h = rec + pos;
         uint32_t segs = h[0], back = h[1], pl = h[2];
         if (segs < 1u || segs > 8u) return 0;
-        if (!(back <= 15u || back == DMG_BACK_SELF || back == DMG_BACK_NONE)) return 0;
+        if (!(back <= 15u || back == DMG_BACK_SELF || back == DMG_BACK_NONE || (v2 && back == DMG_BACK_NEW))) return 0;
+        if (back == DMG_BACK_SELF && (pflags & DMG_PROG_OWN)) return 0;   /* C3: `self` never in an OWN program */
+        if (back == DMG_BACK_NEW && !(pflags & DMG_PROG_OWN)) return 0;   /* C3: `new` only in one */
         if (pl > 1u || h[3] != 0u) return 0;
         uint32_t hs = pl ? 20u : 12u;
         if (len - pos < hs) return 0;
@@ -515,16 +585,17 @@ static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uin
         tr->backdrop = (uint8_t)back; tr->segs = (uint8_t)segs; tr->perlens = (uint8_t)pl;
         pos += hs;
         tr->seg_off = (uint16_t)pos;
-        if ((len - pos) / DMG_SEG_BYTES < segs) return 0;
-        for (uint32_t s = 0; s < segs; s++, pos += DMG_SEG_BYTES) {
+        if ((len - pos) / sb < segs) return 0;
+        for (uint32_t s = 0; s < segs; s++, pos += sb) {
             damage_seg g;
-            damage_motion_seg(rec + pos, in->param, pl, &g);
-            if (g.bad || g.verb > DMG_VERB_REVEAL || g.ease > DMG_EASE_TABLE) return 0;
-            if (g.z0 != 0u || g.z1 != 0u || g.anchor > DMG_ANCHOR_BOTTOM) return 0;   /* reserved bytes; anchor 0..2 (C2, §6.6) */
-            if (g.verb != DMG_VERB_DRAW && g.anchor != 0u) return 0;     /* only a DRAW has one (C2-decisions I.7: C1's refusal) */
+            damage_motion_seg(rec + pos, in->param, pl, v2, &g);
+            if (g.bad || g.verb > (v2 ? DMG_VERB_GLYPHS : DMG_VERB_REVEAL) || g.ease > DMG_EASE_TABLE) return 0;
+            if (g.z0 != 0u || g.z1 != 0u) return 0;                     /* reserved bytes */
+            if (!damage_motion_anchor_ok(&g, v2)) return 0;              /* C2, §6.6 (C2-decisions I.7: C1's refusal); C3, §7.2 */
             if ((g.verb == DMG_VERB_WAIT || g.verb == DMG_VERB_FILL) && g.opt != 0u) return 0;
-            if (g.verb == DMG_VERB_DRAW && ((g.opt & ~DMG_OPT_DRAW) || (g.kind != DMG_SRC_RECORD && g.kind != DMG_SRC_SELF))) return 0;
-            if (g.verb == DMG_VERB_REVEAL && ((g.opt & ~DMG_OPT_REVEAL) || g.kind == 1u || g.kind > DMG_SRC_LEVEL)) return 0;
+            if (g.verb == DMG_VERB_DRAW && ((g.opt & ~DMG_OPT_DRAW) || (g.kind != DMG_SRC_RECORD && g.kind != DMG_SRC_SELF && !(v2 && g.kind == DMG_SRC_NEW)))) return 0;
+            if (g.verb == DMG_VERB_REVEAL && ((g.opt & ~DMG_OPT_REVEAL) || g.kind == 1u || g.kind > (v2 ? DMG_SRC_NEW : DMG_SRC_LEVEL))) return 0;
+            if (v2 && !damage_motion_seg2_ok(&g, pflags)) return 0;
             if (!names) continue;
             if ((g.verb == DMG_VERB_DRAW || g.verb == DMG_VERB_REVEAL) && g.kind == DMG_SRC_RECORD &&
                 !damage_motion_name_record(ctx, (uint32_t)g.src * 4u, &lo, &hi)) return 0;
@@ -545,18 +616,16 @@ static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uin
     return 1;
 }
 
-static int damage_motion_walk(customCfwContext *ctx, damage_instance *in) { return damage_motion_walk_as(ctx, in, 1u); }
 
 /* C2 (FIRMWARE.md §6.2 step 10, §6.3, §6.5): a walked program with a track whose backdrop or any segment is
  * `self`. A bound program and a COMMIT's are refused it (5): a local draw captures nothing. Neither the backdrop
  * nor a segment's kind is ever substituted. */
 static int damage_motion_has_self(customCfwContext *ctx, const damage_instance *in) {
-    const uint8_t *rec = damage_motion_prog(ctx, in);
     for (uint32_t t = 0; t < in->tracks; t++) {
         const damage_track *tr = &in->track[t];
         if (tr->backdrop == DMG_BACK_SELF) return 1;
         for (uint32_t s = 0; s < tr->segs; s++) {
-            const uint8_t *sp = rec + tr->seg_off + s * DMG_SEG_BYTES;
+            const uint8_t *sp = damage_motion_segp(ctx, in, tr, s);
             if ((sp[0] == DMG_VERB_DRAW || sp[0] == DMG_VERB_REVEAL) && sp[3] == DMG_SRC_SELF) return 1;
         }
     }
@@ -581,13 +650,45 @@ static int damage_rect_inside(const uint16_t *a, const uint16_t *b) {   /* a ins
            (uint32_t)a[1] + a[3] <= (uint32_t)b[1] + b[3];
 }
 
-/* A `none` backdrop's area (both rects) inside one earlier track's area whose backdrop is not `none` (2). */
-static int damage_motion_backdrops(const damage_instance *in) {
+/* C3 (§7.2): a track paints its whole area when its backdrop is a level, `self` or `new` (F3: or it is in place). For a
+ * version-1 record this is "its backdrop is not `none`" exactly (0x21 is 5 there). */
+static int damage_motion_paints_whole(const damage_track *tr) {
+    return tr->backdrop != DMG_BACK_NONE;
+}
+
+/* C3 (§7.2): an ease that never falls — ease 0 or 1, or a table whose E[0..n] never falls (the table was walked: 5). */
+static int damage_motion_ease_rises(const uint8_t *cache, const damage_seg *g) {
+    if (g->ease != DMG_EASE_TABLE) return 1;
+    for (uint32_t j = 1; j <= g->steps; j++)
+        if (damage_motion_E(cache, g, j) < damage_motion_E(cache, g, j - 1u)) return 0;
+    return 1;
+}
+
+/* C3 (§7.2): the none-backdrop rule's exception — in an OWN program, a track that is a REVEAL with a non-decreasing ease
+ * (read here as: at least one non-WAIT segment, every non-WAIT segment a REVEAL whose ease never falls) keeps the panel's
+ * picture where it does not paint. */
+static int damage_motion_reveal_keeps(customCfwContext *ctx, const damage_instance *in, const damage_track *tr) {
+    uint32_t any = 0;
+    for (uint32_t s = 0; s < tr->segs; s++) {
+        damage_seg g;
+        damage_motion_seg(damage_motion_segp(ctx, in, tr, s), in->param, tr->perlens, in->version == 2u, &g);
+        if (g.verb == DMG_VERB_WAIT) continue;
+        if (g.verb != DMG_VERB_REVEAL || !damage_motion_ease_rises(ctx->texture_cache, &g)) return 0;
+        any = 1;
+    }
+    return (int)any;
+}
+
+/* A `none` backdrop's area (both rects) inside one earlier track's area whose backdrop is not `none` (2). C3 (§7.2, for a
+ * version-2 record, in place of §5.5's at its position): a track whose backdrop is none and which does not paint its
+ * whole area lies inside an earlier track's area that does — except a REVEAL in an OWN program with a non-decreasing ease. */
+static int damage_motion_backdrops(customCfwContext *ctx, const damage_instance *in) {
     for (uint32_t t = 0; t < in->tracks; t++) {
-        if (in->track[t].backdrop != DMG_BACK_NONE) continue;
+        if (damage_motion_paints_whole(&in->track[t])) continue;
+        if ((in->pflags & DMG_PROG_OWN) && damage_motion_reveal_keeps(ctx, in, &in->track[t])) continue;
         int held = 0;
         for (uint32_t e = 0; e < t && !held; e++)
-            held = in->track[e].backdrop != DMG_BACK_NONE &&
+            held = damage_motion_paints_whole(&in->track[e]) &&
                    damage_rect_inside(in->track[t].area[0], in->track[e].area[0]) &&
                    damage_rect_inside(in->track[t].area[1], in->track[e].area[1]);
         if (!held) return 0;
@@ -604,7 +705,7 @@ static void damage_motion_source_size(customCfwContext *ctx, const damage_track 
         *w = 0; *h = 0;
         return;
     }
-    if (g->kind == DMG_SRC_SELF) { *w = tr->area[0][2]; *h = tr->area[0][3]; return; }
+    if (g->kind == DMG_SRC_SELF || g->kind == DMG_SRC_NEW) { *w = tr->area[0][2]; *h = tr->area[0][3]; return; }   /* C3: `new` */
     *w = g->dx[0]; *h = g->dy;
 }
 
@@ -631,14 +732,13 @@ static int damage_motion_scale_ok(const uint8_t *cache, const damage_seg *g) {
  * 0..F at every j = 0..n, the H rule above (C2), T <= 255. (A RETARGET's shape is checked earlier, right
  * after 16: damage_motion_shape.) Sets T. At a PLAY, a RETARGET, a COMMIT and a fire alike. */
 static int damage_motion_values(customCfwContext *ctx, damage_instance *in) {
-    const uint8_t *rec = damage_motion_prog(ctx, in);
     uint32_t T = 0;
     for (uint32_t t = 0; t < in->tracks; t++) {
         const damage_track *tr = &in->track[t];
         uint32_t total = 0;
         for (uint32_t s = 0; s < tr->segs; s++) {
             damage_seg g;
-            damage_motion_seg(rec + tr->seg_off + s * DMG_SEG_BYTES, in->param, tr->perlens, &g);
+            damage_motion_seg(damage_motion_segp(ctx, in, tr, s), in->param, tr->perlens, in->version == 2u, &g);
             if (g.steps == 0u) return 0;
             if (!damage_motion_scale_ok(ctx->texture_cache, &g)) return 0;
             total += g.steps;
@@ -670,13 +770,12 @@ static int damage_motion_values(customCfwContext *ctx, damage_instance *in) {
  * track order, each starting 4-byte aligned at `cap`; the capture range [cap·4, the end of the last)
  * inside the cache and not meeting this PLAY's own first range (5). Sets each track's cap4. */
 static int damage_motion_captures(customCfwContext *ctx, damage_instance *in) {
-    const uint8_t *rec = damage_motion_prog(ctx, in);
     uint32_t at = (uint32_t)in->cap4 * 4u, end = at, any = 0;
     for (uint32_t t = 0; t < in->tracks; t++) {
         damage_track *tr = &in->track[t];
         uint32_t self = tr->backdrop == DMG_BACK_SELF;
         for (uint32_t s = 0; s < tr->segs; s++) {
-            const uint8_t *sp = rec + tr->seg_off + s * DMG_SEG_BYTES;
+            const uint8_t *sp = damage_motion_segp(ctx, in, tr, s);
             if ((sp[0] == DMG_VERB_DRAW || sp[0] == DMG_VERB_REVEAL) && sp[3] == DMG_SRC_SELF) self = 1;
         }
         tr->cap4 = DMG_NO_CAPTURE;
@@ -708,8 +807,7 @@ typedef struct {
 static void damage_motion_value(customCfwContext *ctx, const damage_instance *in, uint32_t t, uint32_t s,
                                 uint32_t j, int use_from, damage_eval *e) {
     const damage_track *tr = &in->track[t];
-    const uint8_t *rec = damage_motion_prog(ctx, in);
-    damage_motion_seg(rec + tr->seg_off + s * DMG_SEG_BYTES, in->param, tr->perlens, &e->g);
+    damage_motion_seg(damage_motion_segp(ctx, in, tr, s), in->param, tr->perlens, in->version == 2u, &e->g);
     const damage_seg *g = &e->g;
     int32_t E = damage_motion_E(ctx->texture_cache, g, j);
     int from = use_from && in->ordinal != 0u && tr->from.set;
@@ -721,7 +819,7 @@ static void damage_motion_value(customCfwContext *ctx, const damage_instance *in
         e->y = from ? damage_motion_ease(f->y, g->y + g->dy - f->y, E) : damage_motion_ease(g->y, g->dy, E);
         e->lvl = from ? damage_motion_ease(f->lvl, (int32_t)g->lvl1 - f->lvl, E)
                       : damage_motion_ease(g->lvl0, (int32_t)g->lvl1 - (int32_t)g->lvl0, E);
-        if (g->kind == DMG_SRC_SELF) { e->sw = tr->area[0][2]; e->sh = tr->area[0][3]; }
+        if (g->kind == DMG_SRC_SELF || g->kind == DMG_SRC_NEW) { e->sw = tr->area[0][2]; e->sh = tr->area[0][3]; }   /* C3: `new` */
         if (g->h0 != 0u || g->h1 != 0u) {
             int32_t h0 = from && f->h != 0u ? (int32_t)f->h : (int32_t)g->h0;
             e->H = damage_motion_ease(h0, (int32_t)g->h1 - h0, E);
@@ -753,21 +851,21 @@ static void damage_motion_value(customCfwContext *ctx, const damage_instance *in
 static int damage_motion_eval(customCfwContext *ctx, const damage_instance *in, uint32_t t, uint32_t k, damage_eval *e) {
     const damage_track *tr = &in->track[t];
     const uint8_t *sp = damage_motion_prog(ctx, in) + tr->seg_off;
-    uint32_t segs = tr->segs, acc = 0, cur = segs - 1u, j = 0;
+    uint32_t segs = tr->segs, acc = 0, cur = segs - 1u, j = 0, sb = damage_motion_segb(in);
     for (uint32_t s = 0; s < segs; s++) {
-        uint32_t n = damage_motion_seg_steps(sp + s * DMG_SEG_BYTES, in->param);
+        uint32_t n = damage_motion_seg_steps(sp + s * sb, in->param);
         if (s == segs - 1u) j = n;                        /* past the end: the last segment's final step */
         if (k <= acc + n) { cur = s; j = k - acc; break; }
         acc += n;
     }
-    if (sp[cur * DMG_SEG_BYTES] != DMG_VERB_WAIT) { damage_motion_value(ctx, in, t, cur, j, 1, e); return 1; }
+    if (sp[cur * sb] != DMG_VERB_WAIT) { damage_motion_value(ctx, in, t, cur, j, 1, e); return 1; }
     for (uint32_t b = cur; b-- > 0u; )
-        if (sp[b * DMG_SEG_BYTES] != DMG_VERB_WAIT) {
-            damage_motion_value(ctx, in, t, b, damage_motion_seg_steps(sp + b * DMG_SEG_BYTES, in->param), 1, e);
+        if (sp[b * sb] != DMG_VERB_WAIT) {
+            damage_motion_value(ctx, in, t, b, damage_motion_seg_steps(sp + b * sb, in->param), 1, e);
             return 1;
         }
     for (uint32_t f = cur + 1u; f < segs; f++)
-        if (sp[f * DMG_SEG_BYTES] != DMG_VERB_WAIT) { damage_motion_value(ctx, in, t, f, 0, 1, e); return 1; }
+        if (sp[f * sb] != DMG_VERB_WAIT) { damage_motion_value(ctx, in, t, f, 0, 1, e); return 1; }
     return 0;
 }
 
@@ -829,7 +927,7 @@ static int32_t damage_motion_source(customCfwContext *ctx, const damage_track *t
             damage_render_runs(buf, DMG_STRIDE, c, x, y, img.rle, img.rle_len, img.width, img.height, lut, transparent);
             return (int32_t)img.height;
         }
-        damage_render_scaled(buf, DMG_STRIDE, c, x, y + damage_motion_anchor(g->anchor, (int32_t)img.height, e->H),
+        damage_render_scaled(buf, DMG_STRIDE, c, x, y + damage_motion_anchor(g->anchor & 3u, (int32_t)img.height, e->H),
                              img.rle, img.rle_len, img.width, img.height, (uint32_t)e->H, lut, transparent);
         return e->H;
     } else if (g->kind == DMG_SRC_SELF) {
@@ -946,10 +1044,9 @@ static int damage_motion_areas_meet(const damage_instance *a, const damage_insta
  * force. Unset when it has none. */
 static void damage_motion_start_state(customCfwContext *ctx, const damage_instance *in, uint32_t t, damage_track_state *st) {
     const damage_track *tr = &in->track[t];
-    const uint8_t *sp = damage_motion_prog(ctx, in) + tr->seg_off;
     st->set = 0;
     for (uint32_t s = 0; s < tr->segs; s++) {
-        if (sp[s * DMG_SEG_BYTES] == DMG_VERB_WAIT) continue;
+        if (damage_motion_segp(ctx, in, tr, s)[0] == DMG_VERB_WAIT) continue;
         damage_eval e;
         damage_motion_value(ctx, in, t, s, 0, 0, &e);
         st->x[0] = e.x[0]; st->x[1] = e.x[1]; st->y = e.y; st->lvl = (uint8_t)e.lvl; st->ext = e.ext; st->set = 1;
@@ -1021,12 +1118,18 @@ static void damage_motion_prepare(customCfwContext *ctx, const uint8_t *src, dam
  * cache ends them all); the walk would refuse it (5). */
 static int damage_motion_shape(customCfwContext *ctx, const damage_instance *in) {
     if (ctx->texture_cache == 0) return 1;
-    const uint8_t *rec = damage_motion_prog(ctx, in);
+    if (in->pflags & DMG_PROG_OWN) return 0;                         /* C3 (§7.2): an OWN program */
     for (uint32_t t = 0; t < in->tracks; t++) {
         const damage_track *tr = &in->track[t];
-        const uint8_t *sp = rec + tr->seg_off;
+        const uint8_t *sp = damage_motion_segp(ctx, in, tr, 0), *sq = damage_motion_segp(ctx, in, tr, 1);
         if (tr->segs > 2u) return 0;
-        if (tr->segs == 2u && (sp[0] != DMG_VERB_WAIT || sp[DMG_SEG_BYTES] == DMG_VERB_WAIT)) return 0;
+        if (tr->segs == 2u && (sp[0] != DMG_VERB_WAIT || sq[0] == DMG_VERB_WAIT)) return 0;
+        if (tr->backdrop == DMG_BACK_NEW) return 0;                  /* C3: the backdrop `new` */
+        for (uint32_t s = 0; s < tr->segs; s++) {
+            const uint8_t *g = damage_motion_segp(ctx, in, tr, s);
+            if (g[0] >= DMG_VERB_PIECES) return 0;                   /* C3: a PIECES, SHRINK or GLYPHS segment */
+            if ((g[0] == DMG_VERB_DRAW || g[0] == DMG_VERB_REVEAL) && g[3] == DMG_SRC_NEW) return 0;   /* C3: the source `new` */
+        }
     }
     return 1;
 }
@@ -1037,7 +1140,7 @@ static int damage_motion_shape(customCfwContext *ctx, const damage_instance *in)
  *   [26][3] COMMIT   slot u8 · S u16 · list u8 · cursor u16 · prog u16 · P0..P3 s16          (18 B)
  *   [26][4] DISCARD  slot u8 (0xFF all) · S u16 · list u8 (0xFF none) · cursor u16           (8 B)
  *   [26][5] SETTLE   slot u8 (0xFF all) · S u16 · list u8 (0xFF none) · cursor u16 · age u16 (10 B) */
-static int damage_motion_check_answer(customCfwContext *ctx, const uint8_t *src, damage_motion_msg *m) {
+static int damage_motion_check_answer(customCfwContext *ctx, const uint8_t *src, damage_motion_msg *m, uint32_t flags) {
     uint32_t commit = m->sub == DMG_MOTION_COMMIT;
     m->seq = rd16(src + 3); m->list = src[5]; m->cursor = rd16(src + 6);
     m->age = m->sub == DMG_MOTION_SETTLE ? rd16(src + 8) : 0u;
@@ -1049,10 +1152,10 @@ static int damage_motion_check_answer(customCfwContext *ctx, const uint8_t *src,
     bzero((uint8_t *)c, sizeof *c);
     c->prog4 = (uint16_t)rd16(src + 8);
     for (uint32_t i = 0; i < 4u; i++) c->param[i] = (int16_t)rd16(src + 10u + 2u * i);
-    if (!damage_motion_walk(ctx, c)) { damage_refuse(src, DMG_REF_RECORD); return -1; }
+    if (!damage_motion_walk_as(ctx, c, DMG_WALK_NAMES | ((flags & DMG_FLAG_EFFECTS) ? DMG_WALK_EFFECTS : 0u))) { damage_refuse(src, DMG_REF_RECORD); return -1; }
     if (damage_motion_has_self(ctx, c)) { damage_refuse(src, DMG_REF_RECORD); return -1; }
     if (!damage_motion_areas(c)) { damage_refuse(src, DMG_REF_BOUNDS); return -1; }
-    if (!damage_motion_backdrops(c)) { damage_refuse(src, DMG_REF_BOUNDS); return -1; }
+    if (!damage_motion_backdrops(ctx, c)) { damage_refuse(src, DMG_REF_BOUNDS); return -1; }
     if (!damage_motion_values(ctx, c)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     return 0;
 }
@@ -1070,15 +1173,16 @@ static int damage_motion_check(customCfwContext *ctx, const uint8_t *src, damage
     if (m->sub > DMG_MOTION_SETTLE) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (m->sub == DMG_MOTION_CLOSE && m->slot >= DMG_ENG_SLOTS && m->slot != DMG_MOTION_ALL) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (m->sub == DMG_MOTION_CLOSE) return 0;
-    if (m->sub >= DMG_MOTION_COMMIT) return damage_motion_check_answer(ctx, src, m);   /* C2: BIND is not checked (§6.5) */
+    if (m->sub >= DMG_MOTION_COMMIT) return damage_motion_check_answer(ctx, src, m, flags);   /* C2: BIND is not checked (§6.5) */
     if (m->slot >= DMG_ENG_SLOTS) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (m->sub == DMG_MOTION_PLAY && (src[3] < DMG_PERIOD_MIN || src[3] > DMG_PERIOD_MAX)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (m->sub == DMG_MOTION_RETARGET && ctx->eng_inst[m->slot].state == DMG_INST_EMPTY) { damage_refuse(src, DMG_REF_NO_INSTANCE); return -1; }
     if (m->sub == DMG_MOTION_RETARGET && !damage_motion_shape(ctx, &ctx->eng_inst[m->slot])) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     damage_motion_prepare(ctx, src, m);
-    if (!damage_motion_walk(ctx, &m->cand)) { damage_refuse(src, DMG_REF_RECORD); return -1; }
+    uint32_t use = DMG_WALK_NAMES | ((flags & DMG_FLAG_EFFECTS) ? DMG_WALK_EFFECTS : 0u) | (m->sub == DMG_MOTION_PLAY ? DMG_WALK_OWN_OK : 0u);
+    if (!damage_motion_walk_as(ctx, &m->cand, use)) { damage_refuse(src, DMG_REF_RECORD); return -1; }
     if (!damage_motion_areas(&m->cand)) { damage_refuse(src, DMG_REF_BOUNDS); return -1; }
-    if (!damage_motion_backdrops(&m->cand)) { damage_refuse(src, DMG_REF_BOUNDS); return -1; }
+    if (!damage_motion_backdrops(ctx, &m->cand)) { damage_refuse(src, DMG_REF_BOUNDS); return -1; }
     if (!damage_motion_values(ctx, &m->cand)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (m->sub == DMG_MOTION_PLAY && !damage_motion_captures(ctx, &m->cand)) { damage_refuse(src, DMG_REF_RECORD); return -1; }
     if (m->sub == DMG_MOTION_RETARGET && damage_ranges_meet(m->cand.first_lo, m->cand.first_hi, m->cand.cap_lo, m->cand.cap_hi)) { damage_refuse(src, DMG_REF_RECORD); return -1; }

@@ -92,12 +92,15 @@ static int damage_bind_slot_taken(const customCfwContext *ctx, uint32_t entry, u
 }
 
 /* SET's own check of the program (5): §5.4's structure — header, tracks, segments, enumerations, reserved
- * bytes — and no `self`, on a record inside the cache. What the parameters decide is a fire's (§6.2 step 10). */
-static int damage_bind_prog_ok(customCfwContext *ctx, uint32_t prog4) {
+ * bytes — and no `self`, on a record inside the cache. What the parameters decide is a fire's (§6.2 step 10).
+ * C3 (§7.2): and what a version-2 record's own bytes decide — a version-2 record only with EFFECTS armed (`effects`, the
+ * flags mode 27 read once), no OWN, no `new` (and, with F3, no PIECES kind 0 or SHRINK): the walk without
+ * DMG_WALK_OWN_OK. */
+static int damage_bind_prog_ok(customCfwContext *ctx, uint32_t prog4, uint32_t effects) {
     damage_instance probe;
     bzero((uint8_t *)&probe, sizeof probe);
     probe.prog4 = (uint16_t)prog4;
-    if (!damage_motion_walk_as(ctx, &probe, 0u)) return 0;
+    if (!damage_motion_walk_as(ctx, &probe, effects ? DMG_WALK_EFFECTS : 0u)) return 0;
     return !damage_motion_has_self(ctx, &probe);
 }
 
@@ -132,7 +135,7 @@ static int damage_bind_check(customCfwContext *ctx, const uint8_t *src) {
     if (!tap && !damage_bind_is_scroll(dev, id, step)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (damage_bind_slot_taken(ctx, entry, list, slot)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     /* a scroll entry naming 0xFFFF walks too, and no program fits there (5); a tap entry naming it is report-only */
-    if (!(tap && prog4 == DMG_BIND_NONE) && !damage_bind_prog_ok(ctx, prog4)) { damage_refuse(src, DMG_REF_RECORD); return -1; }
+    if (!(tap && prog4 == DMG_BIND_NONE) && !damage_bind_prog_ok(ctx, prog4, flags & DMG_FLAG_EFFECTS)) { damage_refuse(src, DMG_REF_RECORD); return -1; }
     return 0;
 }
 
@@ -337,10 +340,10 @@ static uint32_t damage_input_decide(customCfwContext *ctx, const damage_bind_ent
     bzero((uint8_t *)c, sizeof *c);
     c->period = en->period; c->prog4 = en->prog4; c->cap4 = DMG_NO_CAPTURE;
     for (uint32_t i = 0; i < 4u; i++) c->param[i] = a->P[i];
-    if (!damage_motion_walk(ctx, c)) return DMG_REF_RECORD;
+    if (!damage_motion_walk_as(ctx, c, DMG_WALK_NAMES | ((flags & DMG_FLAG_EFFECTS) ? DMG_WALK_EFFECTS : 0u))) return DMG_REF_RECORD;   /* C3: no OWN, version 2 with EFFECTS (§7.2) */
     if (damage_motion_has_self(ctx, c)) return DMG_REF_RECORD;
     if (!damage_motion_areas(c)) return DMG_REF_BOUNDS;
-    if (!damage_motion_backdrops(c)) return DMG_REF_BOUNDS;
+    if (!damage_motion_backdrops(ctx, c)) return DMG_REF_BOUNDS;
     if (!damage_motion_values(ctx, c)) return DMG_REF_VALUE;
     if (!damage_engine_start(ctx)) return DMG_REF_NO_MEMORY;
     a->params = 1;                                       /* computed: a drew or a 17 report carries 10-14 */
