@@ -5839,15 +5839,15 @@ def af2_burn_checks(check, kf):
     rnd = random.Random(16)
     c = dict(AF2_P, n=9, src=VNEW | 4 << 8)
     pr, area, extra, mv, T = _af2_prog(c)
-    full, _, _ = _af_play(kf, pr, area, _af_every(T), extra)
-    ok = True
+    full, _, r = _af_play(kf, pr, area, _af_every(T), extra)
+    ok = r == 0 and full[-1] != full[0]               # taken, and the area changed (a refused PLAY draws nothing, alike)
     for trial in range(5):
         sub = sorted(rnd.sample(_af_every(T), rnd.randint(1, T - 2)))
         if _af_every(T)[-1] not in sub: sub.append(_af_every(T)[-1])
-        part, _, _ = _af_play(kf, pr, area, sub, extra)
-        ok &= part[-1] == full[-1] and all(part[i + 2] == full[1 + (tk - 1000) // 34] for i, tk in enumerate(sub))
+        part, _, r = _af_play(kf, pr, area, sub, extra)
+        ok &= r == 0 and part[-1] == full[-1] and all(part[i + 2] == full[1 + (tk - 1000) // 34] for i, tk in enumerate(sub))
     check("5 random schedules (steps passed over) of a 9-step BURN with the 0x10 ramp draw the every-step picture at each step"
-          " they draw", ok, True)
+          " they draw (each PLAY taken, the area changed)", ok, True)
 
     print("-- AF2: the ragged edge is in the read range (§12.3, §5.6)")
     setup = _af_arm(kf) + [m19(PROF4, prof(*AF2_P["P"])), m19(1200, prof(5))]
