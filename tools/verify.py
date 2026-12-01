@@ -244,8 +244,8 @@ def main(argv):
     else:
         base = pc.mram_addr(old_ps)
         blob = bytes.fromhex(append_ops[0]["new"])
-        with tempfile.TemporaryDirectory() as td:
-            bp = pathlib.Path(td) / "blob.bin"
+        with tempfile.TemporaryDirectory() as ad:          # not `td`: that names the built object's directory (steps 4-8)
+            bp = pathlib.Path(ad) / "blob.bin"
             bp.write_bytes(blob)
             a = subprocess.run([sys.executable, str(audit_path), str(bp), "--base", hex(base)],
                                capture_output=True, text=True)
@@ -1872,15 +1872,15 @@ class Flow:
         return True
 
 # C4 FXa (decisions D18, D33; FR1-b.md point 4): step 4's second reader. openCFW's audit sees only the adjacent movw/movt ->
-# bx|blx triple through one register, and clang splits most pairs: on C4's head 140 of the 166 constant branches, the
-# PULSE post among them (0x007ACC96 movw r1, #0x3ff7 · mov r0, r7 · movt r1, #0x47 · 0x007ACCA0 blx r1; Damage
+# bx|blx triple through one register, and clang splits most pairs or hoists one constant and reaches its neighbours by an
+# add or sub of an offset: on C4's head 140 of the 166 constant branches (104 split pairs, 36 offsets), the PULSE post among them (0x007ACC96 movw r1, #0x3ff7 · mov r0, r7 · movt r1, #0x47 · 0x007ACCA0 blx r1; Damage
 # FIRMWARE.md §8.6). This reader takes every bx/blx through a register (a return, `bx lr`, aside) and reads with Flow,
 # along every path, the constants the register may hold there: a movw/movt pair whatever lies between them (an
 # instruction between them that writes the register is read as that write — the pair is never taken past it), a
 # literal-pool word, a move or add of one. Each constant must ask for Thumb state (bit 0 set: this core has no ARM
 # state, so an even target is a UsageFault, taken as a HardFault on the stock vector table) and lie in the stock main
 # app's code: every constant the fork branches to is a stock entry (its own functions are reached by bl and b.w).
-THUMB_FORMS = ("adjacent movw/movt", "split movw/movt", "literal-pool word", "other constant")
+THUMB_FORMS = ("adjacent movw/movt", "split movw/movt", "literal-pool word", "constant plus offset")
 
 def thumb_targets(fns, word, base=0):
     """[(function, run address, mnemonic, register, the constants it may hold there, form)] for every bx/blx through a
@@ -1899,7 +1899,7 @@ def thumb_targets(fns, word, base=0):
             form = ("literal-pool word" if any(fl.core[p].startswith("ldr") and "[pc" in insns[p][2] for p in org) else
                     "adjacent movw/movt" if org == {i - 1} and fl.core[i - 1] == "movt" and fl.core[i - 2] == "movw"
                     and same(i - 1) and same(i - 2) and not fl.cond[i] and fl.origins(i - 1, reg) == {i - 2} else
-                    "split movw/movt" if any(fl.core[p] == "movt" for p in org) else "other constant")
+                    "split movw/movt" if any(fl.core[p] == "movt" for p in org) else "constant plus offset")
             out.append((f, base + a, mn, reg, ks, form))
     return out
 
@@ -2793,6 +2793,11 @@ THUMB_PLANTS = [
      [(0x0, "cmp", "r0, #0x0"), (0x2, "bne", "0xe <paths+0xe>"), (0x4, "movw", "r1, #0x3ff6"), (0x8, "b", "0x12 <paths+0x12>"),
       (0xa, "nop", ""), (0xc, "nop", ""), (0xe, "movw", "r1, #0x3ff7"), (0x12, "movt", "r1, #0x47"), (0x16, "blx", "r1")]), {},
      (True, [(0x00473FF6, "split movw/movt"), (0x00473FF7, "split movw/movt")])),
+    ("a hoisted constant plus an offset (seq_tick's form on C4's head: add.w r3, r12, #0x1c4 -> 0x00502c89)", _fn("hoist",
+     [(0x0, "movw", "r12, #0x2ac5"), (0x4, "movt", "r12, #0x50"), (0x8, "add.w", "r3, r12, #0x1c4"), (0xc, "blx", "r3")]), {},
+     (False, [(0x00502C89, "constant plus offset")])),
+    ("the same offset made even (#0x1c5)", _fn("hoist", [(0x0, "movw", "r12, #0x2ac5"), (0x4, "movt", "r12, #0x50"),
+     (0x8, "add.w", "r3, r12, #0x1c5"), (0xc, "blx", "r3")]), {}, (True, [(0x00502C8A, "constant plus offset")])),
     ("a constant target outside the stock code (0x20001001, bit 0 set)", _fn("ram", [(0x0, "movw", "r1, #0x1001"),
      (0x4, "movt", "r1, #0x2000"), (0x8, "blx", "r1")]), {}, (True, [(0x20001001, "adjacent movw/movt")])),
 ]
