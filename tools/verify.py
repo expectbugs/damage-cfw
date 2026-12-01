@@ -570,24 +570,38 @@ NAMED_BYTE_CHANGES = {}
 # call stands (one bl, r1 still read, every store still made), but r1 now holds the constants 0..7 or the loop's index
 # on every path, so the stack reading resolves it: register allocation, not inlining (C4-F3X-built.md §3 (a), this
 # file's Flow run on the C3 and C4 objects).
-UNREAD_ARGS = (96, "64919a51ad09acb85bc61632617241410a5088dfe348bee9a26a940fc2b44768", (
+# AFX-1 (the label moved to anim1's 7c856db8…, the set regenerated at code e7031f7, once every entry was read at instruction
+# level on the head's object or shown by tool to stand there; ANIM-AFX1-built.md, its table): 109 under 83 keys — C4's 96, six
+# out and nineteen in. Out: damage_engine_present's calls of cfw_draw_flags, damage_engine_decide, damage_engine_note_done and
+# damage_motion_paint [r0] (r0 now reads as the context base passed in, ('off', 0): the C4 code's stm through a copy of sp is
+# gone) and damage_effects_paint's calls of damage_pieces_old and damage_shrink [r3] (r3 = &in->track[t], computed from r1:
+# read as an index, not a stack value). In: AF1's twelve (damage_flow_old's mover_G [r1-r3] and vac_of [r0], damage_pieces_old's
+# vac_of [r0] and pieces_D [r2] x4, damage_shrink's vac_of [r0], damage_vac_run's b row_blit [r3], one walk_as name_profile
+# [r1]), AF2's two (the second walk_as name_profile [r1], damage_burn's vac_of [r0]), AF2b's two (damage_motion_paint's
+# damage_motion_decay [r0] ctx, [r1] buf) and AF1X's three nobody had read (damage_motion_paint's damage_effects_waits [r0]
+# ctx from [sp,#0x70], [r1] the instance (r1 at entry, or [sp,#0x50]), [r2] the track index r6). Of the 109, 51 stand by tool
+# on the object they were read on (the function's instructions equal, or differing only in movw/movt constants that a forward
+# taint shows never reach the register) and 58 were read again on the head's object: every one a caller's stacked argument
+# (the mover, b, k, lens, rl_, e), the context, an instance, track or eval pointer, a stack local written once, an
+# out-parameter a named callee writes with an integer, a zero-extended byte or halfword, or a leftover the callee never reads
+# as a pointer — never the busy word's address (formed only in the claim, the let-down and damage_engine_decide).
+UNREAD_ARGS = (109, "7c856db89c3416d76d9d32b154680b2948e28442db9720cbee7b1eb51e3501b5", (
     'cfw_builtin_draw_string bl cfw_builtin_glyph [r0]',
     'cfw_builtin_draw_string bl cfw_builtin_glyph [r1]',
     'cfw_builtin_draw_string bl cfw_builtin_glyph [r1]',
     'cfw_builtin_draw_string bl cfw_builtin_glyph [r2]',
     'cfw_builtin_draw_string bl cfw_builtin_glyph [r2]',
     'cfw_builtin_draw_string blx 0x004d5665 [r3]',
+    'damage_burn bl damage_vac_of [r0]',
     'damage_dispatch_v2 bl damage_cache_write_list [r3]',
     'damage_dispatch_v2 bl damage_refuse [r1]',
     'damage_dispatch_v2 bl present_shadow [r1]',
     'damage_effects_paint bl damage_mover_of [r2]',
-    'damage_effects_paint bl damage_pieces_old [r3]',
-    'damage_effects_paint bl damage_shrink [r3]',
-    'damage_engine_present bl cfw_draw_flags [r0]',
-    'damage_engine_present bl damage_engine_decide [r0]',
-    'damage_engine_present bl damage_engine_note_done [r0]',
-    'damage_engine_present bl damage_motion_paint [r0]',
     'damage_engine_thread blx 0x0044969d [r3]',
+    'damage_flow_old bl damage_mover_G [r1]',
+    'damage_flow_old bl damage_mover_G [r2]',
+    'damage_flow_old bl damage_mover_G [r3]',
+    'damage_flow_old bl damage_vac_of [r0]',
     'damage_glyphs_walk bl damage_glyphs_alpha_in [r3]',
     'damage_glyphs_walk bl damage_glyphs_alpha_in [r3]',
     'damage_glyphs_walk bl damage_glyphs_alpha_in [r3]',
@@ -605,6 +619,11 @@ UNREAD_ARGS = (96, "64919a51ad09acb85bc61632617241410a5088dfe348bee9a26a940fc2b4
     'damage_motion_paint bl damage_effects_paint [r1]',
     'damage_motion_paint bl damage_effects_paint [r2]',
     'damage_motion_paint bl damage_effects_paint [r3]',
+    'damage_motion_paint bl damage_effects_waits [r0]',
+    'damage_motion_paint bl damage_effects_waits [r1]',
+    'damage_motion_paint bl damage_effects_waits [r2]',
+    'damage_motion_paint bl damage_motion_decay [r0]',
+    'damage_motion_paint bl damage_motion_decay [r1]',
     'damage_motion_paint bl damage_motion_source [r0]',
     'damage_motion_paint bl damage_motion_source [r0]',
     'damage_motion_paint bl damage_motion_source [r1]',
@@ -628,6 +647,8 @@ UNREAD_ARGS = (96, "64919a51ad09acb85bc61632617241410a5088dfe348bee9a26a940fc2b4
     'damage_motion_source bl damage_row_blit [r2]',
     'damage_motion_value bl damage_motion_source_size [r2]',
     'damage_motion_value bl damage_motion_source_size [r3]',
+    'damage_motion_walk_as bl damage_motion_name_profile [r1]',
+    'damage_motion_walk_as bl damage_motion_name_profile [r1]',
     'damage_op_fill bl damage_read_lens_rect [r1]',
     'damage_op_lut bl damage_read_lens_rect [r1]',
     'damage_op_motion bl damage_budget_ok [r2]',
@@ -650,12 +671,19 @@ UNREAD_ARGS = (96, "64919a51ad09acb85bc61632617241410a5088dfe348bee9a26a940fc2b4
     'damage_pieces_old bl damage_pieces_D [r0]',
     'damage_pieces_old bl damage_pieces_D [r0]',
     'damage_pieces_old bl damage_pieces_D [r0]',
+    'damage_pieces_old bl damage_pieces_D [r2]',
+    'damage_pieces_old bl damage_pieces_D [r2]',
+    'damage_pieces_old bl damage_pieces_D [r2]',
+    'damage_pieces_old bl damage_pieces_D [r2]',
+    'damage_pieces_old bl damage_vac_of [r0]',
     'damage_refresh_hook blx 0x004ca565 [r2]',
     'damage_refresh_hook blx 0x004ca565 [r3]',
     'damage_rows_paint bl damage_rows_phase [r2]',
     'damage_shrink bl damage_mover_G [r1]',
     'damage_shrink bl damage_mover_G [r2]',
     'damage_shrink bl damage_mover_G [r3]',
+    'damage_shrink bl damage_vac_of [r0]',
+    'damage_vac_run b damage_row_blit [r3]',
     'damage_zwrite_inflate blx 0x005bea87 [r1]',
     'display_copy_hook bl cfw_draw_flags [r0]',
     'display_copy_hook bl damage_engine_present [r0]',
