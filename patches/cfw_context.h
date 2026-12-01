@@ -227,7 +227,8 @@ typedef struct {
  * field 16, 2 bytes from 16 on). A field added to damage_send_telemetry is added here; damage_ext.c
  * checks both buffers against it. */
 #define DMG_TELEMETRY_TAG1_FIELDS 14u    /* 1..12, 14, 15 */
-#define DMG_TELEMETRY_TAG2_FIELDS 26u    /* 16..41 (C3: 40, FIRMWARE.md §7.9; F5: 41, the display task's stack margin) */
+#define DMG_TELEMETRY_TAG2_FIELDS 28u    /* 16..43 (C3: 40, FIRMWARE.md §7.9; F5: 41, the display task's stack margin;
+                                          * C4 F3: 42, 43, Pulse's last level and posts, §8.7) */
 #define DMG_TELEMETRY_BODY_MAX (DMG_TELEMETRY_TAG1_FIELDS * (1u + 5u) + DMG_TELEMETRY_TAG2_FIELDS * (2u + 5u))
 #define DMG_PACKAGE_OVERHEAD   8u        /* 08 03 10 00, the field's tag (2 B for 110..127), its length (2 B to 16,383) */
 
@@ -525,6 +526,26 @@ typedef struct {
                                              * record's kept start; row 4 the candidate of the message or fire whose walk
                                              * keeps them, copied into its slot's row when the instance opens (3.75 KiB a
                                              * lens; written and read under the engine word) */
+    /* --- C4 F3: Pulse (Damage FIRMWARE.md §8.6; damage_motion.c). Appended at the tail. ---
+     * The schedule has two writers, serialized by the engine word: a PULSE's handling (the ui_task, holding it) and a
+     * release point's clear (damage_engine_decide's ending branch). Every write is: pulse_gen + 1 (odd), the fields, pulse_gen
+     * + 1 (even). Its one reader, the engine thread, never takes the word: it copies the fields between two reads of
+     * pulse_gen and uses the copy only when both reads are equal and even. */
+    uint32_t pulse_t0;                      /* T0: the handling's tick + t0 (u32, wrapping; compared by signed difference) */
+    uint32_t pulse_period;                  /* ticks x 256 a beat */
+    uint16_t pulse_count;                   /* 0: no schedule */
+    uint16_t pulse_decay;
+    int8_t   pulse_depth;                   /* -25..-1 a dip, 1..25 a swell (percent of b) */
+    uint8_t  pulse_attack;
+    volatile uint8_t pulse_gen;             /* the generation byte (seq_cst atomics, as eng_busy) */
+    /* the engine thread's alone: the swelled mark, the last posted level (telemetry 42; 0 none this boot), whether Pulse
+     * has a due time and the time itself (read by the plan), the posts since boot (telemetry 43, u32 wrapping) */
+    uint8_t  pulse_mark;
+    uint8_t  pulse_last;
+    uint8_t  pulse_has_due;
+    uint8_t  pulse_spare[2];
+    uint32_t pulse_due;
+    uint32_t pulse_posts;
 } customCfwContext;
 
 /* The busy handshake between a task that is USING a buffer and a task that wants it FREED.
@@ -537,12 +558,13 @@ typedef struct {
 #define CFW_CTX_SLOT  0x202a6270U    /* first word of the CFW-reserved TLSF tail */
 #define CFW_ALLOC_DIAG_SLOT 0x202a6274U /* second word: magic | sticky failure bit */
 #define CFW_ALLOC_DIAG_MAGIC 0xA110CA7EU
-#define CFW_CTX_MAGIC 0xC0FFEE6FU    /* bumped for the context layout change (Damage Phase 2 fields;
+#define CFW_CTX_MAGIC 0xC0FFEE70U    /* bumped for the context layout change (Damage Phase 2 fields;
                                       * again 2026-09-16: the two busy flags became one state word;
                                       * again for C1: the engine, the larger reply, the survival record;
                                       * again for C2: the binding table, S, the local instance;
                                       * again for C3: the instance's version-2 fields, the byte table, the job's
-                                      * owned rects, the RING flag) */
+                                      * owned rects, the RING flag;
+                                      * again for C4 F3: Pulse's schedule and the thread's Pulse state) */
 
 #define FW_MS_TICK  (*(volatile uint32_t *)0x20074a34U)  /* firmware OS tick (SysTick chain): 1.024 per
                                                           * wall-clock ms, measured (Damage CLAIMS.md) */

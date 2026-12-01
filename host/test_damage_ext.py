@@ -37,9 +37,10 @@ FC_RELEASE = bytes([0x08, 1, 0x10, 0]) + ldelim(101, b"FC" + bytes([1, 6, 1, 0])
 OP_TELEMETRY, OP_FLAGS_SET, OP_FLAGS_CLEAR, OP_CACHE_INFO, OP_CACHE_SIZE = 1, 2, 3, 4, 5
 FLAG_PRESENTED, FLAG_CACHE_KEEP, FLAG_DRAW2, FLAG_PROBE = 0x0001, 0x0002, 0x0004, 0x8000
 FLAG_ENGINE, FLAG_ZWRITE = 0x0008, 0x0020               # C1 (FIRMWARE.md §5.8)
-FEATURES = 0xDFF                                        # telemetry, flags, presented, cache-keep, self-test, v2 drawing, the link,
+FEATURES = 0x2DFF                                       # telemetry, flags, presented, cache-keep, self-test, v2 drawing, the link,
                                                         # C1's engine (bit 7) and riders (bit 8), C2's local input (bit 10),
-                                                        # C3's effects (bit 11); bit 9 (the link item) is not in C1, C2 or C3
+                                                        # C3's effects (bit 11), C4 F3's Pulse (bit 13); bit 9 (the link item) is
+                                                        # not in C1-C4; bit 12 (ROWS) is F1's branch (merged: 0x3DFF)
 FLAG_BIND = 0x0010                                      # C2 (FIRMWARE.md §6.8)
 FLAG_EFFECTS = 0x0040                                   # C3 (FIRMWARE.md §7.9)
 CONTRACT = 2
@@ -4156,8 +4157,8 @@ def main():
     print("-- §0 the capability field")
     caps = ldelim(110, b"\x0a\x03DMG" + field(2, CONTRACT) + field(3, FEATURES))
     out = sends(run(["lens R", "respond 08021005"]))
-    check("a settings READ response ends with field 110 DamageCaps (contract 2, eleven features: C1's bits 7 and 8, C2's 10,"
-          " C3's 11)",
+    check("a settings READ response ends with field 110 DamageCaps (contract 2, twelve features: C1's bits 7 and 8, C2's 10,"
+          " C3's 11, C4 F3's 13)",
           len(out) == 1 and out[0].split()[3].endswith(caps.hex()), True)
     check("the left lens appends the field too, but its response does not leave the glasses",
           sends(run(["lens L", "respond 08021005"])), [])
@@ -4562,11 +4563,12 @@ def main():
     lines = run(["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(),
                  "settings " + control(OP_FLAGS_SET, FLAG_ENGINE).hex(),
                  "settings " + control(OP_FLAGS_SET, FLAG_ZWRITE).hex(),
-                 "settings " + control(OP_FLAGS_SET, 0x0080).hex(),
+                 "settings " + control(OP_FLAGS_SET, 0x0100).hex(),
                  "settings " + FC_RELEASE.hex(), "settings " + control(OP_TELEMETRY, 6).hex()])
     # C2: bit 4 is BIND now (FIRMWARE.md §6.8), so the unimplemented bit this check named was bit 6; C3: bit 6 is EFFECTS
-    # (FIRMWARE.md §7.9), so it is bit 7 now (the build spec's F1: the sanctioned change)
-    check("FLAGS_SET ENGINE (bit 3) and ZWRITE (bit 5) arm with status 0; bit 7 is not implemented (status 2, the set"
+    # (FIRMWARE.md §7.9), so it is bit 7 now (the build spec's F1: the sanctioned change); C4 F3: bit 7 is PULSE (§8.7), so
+    # it is bit 8 now
+    check("FLAGS_SET ENGINE (bit 3) and ZWRITE (bit 5) arm with status 0; bit 8 is not implemented (status 2, the set"
           " stands); a release point clears them", sends(lines),
           [tel(0, 1000, FLAG_ENGINE, 0, 90000, 1), tel(0, 1000, FLAG_ZWRITE, 0, 90000, 1),
            tel(0, 1000, FLAG_ZWRITE, 2, 90000, 1), tel(6, 1000, 0, 2, 0, 1)])
