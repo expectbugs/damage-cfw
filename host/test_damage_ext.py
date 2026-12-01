@@ -37,10 +37,11 @@ FC_RELEASE = bytes([0x08, 1, 0x10, 0]) + ldelim(101, b"FC" + bytes([1, 6, 1, 0])
 OP_TELEMETRY, OP_FLAGS_SET, OP_FLAGS_CLEAR, OP_CACHE_INFO, OP_CACHE_SIZE = 1, 2, 3, 4, 5
 FLAG_PRESENTED, FLAG_CACHE_KEEP, FLAG_DRAW2, FLAG_PROBE = 0x0001, 0x0002, 0x0004, 0x8000
 FLAG_ENGINE, FLAG_ZWRITE = 0x0008, 0x0020               # C1 (FIRMWARE.md §5.8)
-FEATURES = 0x1FDFF                                      # telemetry, flags, presented, cache-keep, self-test, v2 drawing, the link,
+FEATURES = 0x11FDFF                                     # telemetry, flags, presented, cache-keep, self-test, v2 drawing, the link,
                                                         # C1's engine (bit 7) and riders (bit 8), C2's local input (bit 10),
                                                         # C3's effects (bit 11), C4's ROWS (bit 12) and Pulse (bit 13), AF1's
-                                                        # FLOW (bit 14) and squeeze (bit 15), AF2's BURN (bit 16); bit 9 (the
+                                                        # FLOW (bit 14) and squeeze (bit 15), AF2's BURN (bit 16), AF2b's decay
+                                                        # backdrop (bit 20); bit 9 (the
                                                         # link item) is not in C1 to C4
 FLAG_BIND = 0x0010                                      # C2 (FIRMWARE.md §6.8)
 FLAG_EFFECTS = 0x0040                                   # C3 (FIRMWARE.md §7.9)
@@ -5729,8 +5730,8 @@ def af1_budget_checks(check, kf):
 
 def af1_caps_checks(check, kf):
     print("-- AF1, AF2: the capability bits (§12.10)")
-    check("features answers 0x1fdff: bits 14 (FLOW), 15 (the squeeze) and 16 (BURN) beside C4's 0x3dff",
-          [l for l in run(["lens R", "features"]) if l.startswith("features ")], ["features %d" % 0x1FDFF])
+    check("features answers 0x11fdff: bits 14 (FLOW), 15 (the squeeze), 16 (BURN) and 20 (the decay backdrop, AF2b) beside"
+          " C4's 0x3dff", [l for l in run(["lens R", "features"]) if l.startswith("features ")], ["features %d" % 0x11FDFF])
 
 # ---- ANIM AF2 (Damage FIRMWARE.md §12.6, §12.9, §12.10, §12.12): BURN (verb 8, bit 16) — the screen burning away from the
 # bottom up, behind Fire — written from the contract text, never from the C ----
@@ -6024,6 +6025,204 @@ def af2_acts_checks(check, kf):
               " and the in half's 21 equal the text's function (the frame unseen under the out half, the new screen coming up"
               " below the scorch with its ramp, a frame under the in half at its next step); at T the area is the shadow (LAND)",
               (got, landed, n), ([0] * 28, True, 29))
+
+# ---- ANIM AF2b (Damage FIRMWARE.md §14.2, §14.3, §14.8, §14.9): the decay backdrop 0x22 (bit 20) behind Phosphor trails —
+# written from the contract text, never from the C. What a segment paints is read from its level-0 twin (the same program
+# with backdrop 0 and reserved byte 0, which the text makes absolute); the decay is the text's D on everything else ----
+DECAY = 0x22
+def decay_D(f, s): return [max(0, (v * f) // 16 - s) for v in range(16)]          # §14.2: D(v) = max(0, ⌊v·f / 16⌋ − s)
+DK_AREA = (41, 31, 36, 23)              # left edge odd (a low nibble first), right edge 77 odd (a high nibble alone last)
+DK_AREA_R = (100, 31, 36, 23)           # the right lens's rect of a per-lens track (the same top and size, even edges)
+DK_REC4, DK_REC4B = 1800, 1850          # off4 of two records (bytes 7,200 and 7,400)
+DK_PIX = [((r * 7 + c * 3) % 15 + 1) if (r + 2 * c) % 5 else 0 for r in range(7) for c in range(10)]   # 10 x 7, zeros inside
+DK_PIXB = [1 + (r + c) % 15 for r in range(4) for c in range(6)]                                       # 6 x 4, no zero
+DK_RECS = [m19(DK_REC4, struct.pack("<HH", 10, 7) + rle1(DK_PIX)), m19(DK_REC4B, struct.pack("<HH", 6, 4) + rle1(DK_PIXB))]
+DK_BIND = control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS | FLAG_BIND)
+def _dk_draw(n, x=33, dx=36, y=29, dy=14, xR=None, dxR=None, opt=0x10, src=DK_REC4, **kw):
+    """a DRAW strip pan of a record; opt bit 4: its 0s are not drawn, so its ground is left to the trail (§14.9)"""
+    return seg2(DRAW, n, kind=0, src=src, xL=x, xR=x if xR is None else xR, y=y, dxL=dx, dxR=dx if dxR is None else dxR, dy=dy,
+                lvl0=15, lvl1=15, opt=opt, **kw)
+def _dk_prog(back, z, segs=None, area=DK_AREA, areaR=None, flags=0, before=(), after=(), version=2):
+    tr = track(segs or [_dk_draw(8)], back, area, areaR=areaR, z=z)
+    return prog2(*before, tr, *after, flags=flags) if version == 2 else prog(*before, tr, *after)
+def _dk_play(kf, pr, events, area, lens="R", bound=()):
+    """PLAY of `pr` at tick 1000 (its own present draws step 1), then each event in order: ("wake", tick) the engine's refresh
+    (the preserve path) · ("msg" | "commit" | "discard", tick, cmd) a phone message through its own present (the direct path) ·
+    ("lost", tick, cmd) a phone message whose present loses the claim (its display job held, the word taken while the job
+    runs) · ("retarget", tick) · ("fire", tick) a bound fire (`bound`: the SET and the list; no PLAY then). This lens's area
+    of the framebuffer and of the shadow after the PLAY (before the fire) and after each event; the PLAY's refusal reason (0:
+    taken); whether the panel outside the area showed the shadow at every read"""
+    l, t, w, h = area
+    R = (max(0, l - 3), max(0, t - 3), min(640, l + w + 3) - max(0, l - 3), min(480, t + h + 3) - max(0, t - 3))
+    rd = ["fpx %d %d %d %d" % area, "px %d %d %d %d" % area, "fpx %d %d %d %d" % R, "px %d %d %d %d" % R]
+    arm = _af_arm(kf)
+    if bound: arm[3] = "settings " + DK_BIND.hex()
+    if lens != "R": arm[0] = "lens " + lens
+    cmds = arm + DK_RECS + [m19(16, pr)] + list(bound) + ["tick 1000"]
+    if not bound: cmds += [play(0), "dmg"]
+    at = sum(1 for c in cmds if c.startswith("msg ")) - 1
+    cmds += rd
+    for e in events:
+        cmds.append(f"tick {e[1]}")
+        if e[0] == "wake": cmds.append("wake")
+        elif e[0] in ("msg", "commit", "discard"): cmds.append(e[2])
+        elif e[0] == "lost": cmds += ["hold 1", e[2], "eng claim", "hold 0", "eng letdown"]
+        elif e[0] == "retarget": cmds.append(retarget(0))
+        elif e[0] == "fire": cmds.append("input 4 4 0")
+        cmds += rd
+    lines = run(cmds)
+    reason = 0 if bound else dmg([x for x in lines if x.startswith("dmg ")][:1])["refReason"] if rcs(lines)[at] else 0
+    fpx, px = [x.split()[1] for x in lines if x.startswith("fpx ")], [x.split()[1] for x in lines if x.startswith("px ")]
+    ring = all(fr[i] == pr_[i] for fr, pr_ in zip(fpx[1::2], px[1::2]) for i in range(len(fr))
+               if not (l <= R[0] + i % R[2] < l + w and t <= R[1] + i // R[2] < t + h))
+    return fpx[0::2], px[0::2], reason, ring
+def _dk_want(fb, sh, tw, events, T, D, under=None):
+    """§14.2-§14.3's area after the PLAY (or before the fire) and after each event. A step drawn on the engine's refresh at
+    k < T shows each pixel its segment paints as over a level backdrop (the twin's read where not 0) and every other pixel
+    D(what the framebuffer held there when the track painted: `under`'s level where an earlier track paints it each step, else
+    the last picture); a step drawn on a phone message's present (the shadow copied first) and step T show the twin's read (a
+    level-0 fill under the segment); a phone message's present that draws no step leaves the shadow's area. The steps as §5.3
+    gives them: k = min(T, 1 + (now - t0) / 34); a refresh draws only k > d; a message's present draws k, or d again; a fire's
+    instance is local and holds at T (§6.4)"""
+    G = lambda s: [_HEXV[c] for c in s]
+    fire = bool(events) and events[0][0] == "fire"
+    pic, t0, d, done, local = G(fb[0] if fire else tw[0]), 1000, 0 if fire else 1, False, fire
+    want = ["".join("%x" % v for v in pic)]
+    for i, e in enumerate(events):
+        tw_i, sh_i, k = G(tw[i + 1]), G(sh[i + 1]), min(T, 1 + (e[1] - t0) // 34)
+        if e[0] == "fire": t0, d = e[1], 0
+        elif e[0] == "retarget": t0, d, pic = e[1], 1, tw_i
+        elif e[0] == "lost": pic = sh_i
+        elif e[0] == "discard": pic, done = sh_i, True
+        elif e[0] in ("msg", "commit"):
+            local = local and e[0] != "commit"
+            if done: pic = sh_i
+            else: d = max(k, d); pic = tw_i; done = d == T and not local
+        elif e[0] == "wake" and not done and k > d:
+            base = [under.get(q, v) for q, v in enumerate(pic)] if under else pic
+            pic = tw_i if k == T else [a if a else D[b] for a, b in zip(tw_i, base)]
+            d = k; done = k == T and not local
+        want.append("".join("%x" % v for v in pic))
+    return want
+def _dk_case(kf, z, events, T, lens="R", area=DK_AREA, bound=(), under=None, **kw):
+    """the decay program (reserved byte z) and its level-0 twin on the same events: (both taken, pixels differing from the
+    text's function at each read, the ring, the shadow equal to the twin's at every read), and the pixels the text says
+    differ from the twin (the trail the case shows)"""
+    fb, sh, r, ring = _dk_play(kf, _dk_prog(DECAY, z, **kw), events, area, lens, bound)
+    tf, ts, r2, _ = _dk_play(kf, _dk_prog(0, 0, **kw), events, area, lens, bound)
+    want = _dk_want(fb, sh, tf, events, T, decay_D(z >> 4, z & 15), under)
+    trail = sum(a != b for x, y in zip(want, tf) for a, b in zip(x, y))
+    return (r, r2, [sum(a != b for a, b in zip(x, y)) for x, y in zip(fb, want)], ring, sh == ts), trail
+
+def af2b_decay_checks(check, kf):
+    print("-- AF2b: the decay backdrop's paint (§14.2, §14.3) against the text's function at every read; outside the area the"
+          " shadow; the shadow (END, a level-0 fill at T) as the level-0 twin's")
+    every = [("wake", tk) for tk in _af_every(8)]
+    sub = (50, 35, 13, 9)                                              # an earlier track's level-9 area inside DK_AREA
+    under = {(y - DK_AREA[1]) * DK_AREA[2] + (x - DK_AREA[0]): 9
+             for y in range(sub[1], sub[1] + sub[3]) for x in range(sub[0], sub[0] + sub[2])}
+    inner = track([_dk_draw(8, x=50, dx=4, y=40, dy=2, opt=0, src=DK_REC4B)], NONE, (48, 38, 20, 12))
+    w = lambda *ts: [("wake", x) for x in ts]
+    cases = [
+        ("(f, s) = (10, 1): a transparent strip pan over odd area edges, every step on the engine's refresh", 0xA1, every, {}),
+        ("(15, 0)", 0xF0, every, {}),
+        ("(1, 15): D is 0 everywhere, the pass a level-0 fill", 0x1F, every, {}),
+        ("a per-lens track on the left lens (its own rect)", 0xA1, every, dict(areaR=DK_AREA_R, lens="L", xR=92)),
+        ("a per-lens track on the right lens (its own rect, even edges)", 0xA1, every, dict(areaR=DK_AREA_R, area_r=1, xR=92)),
+        ("a none-backdrop track inside it (0x22 paints its whole area)", 0xA1, every, dict(after=[inner])),
+        ("an earlier track's level-9 area inside it: each refresh decays what that track drew at this present (D(9))", 0xA1,
+         every, dict(before=[track([seg2(WAIT, 8)], 9, sub)], under=under)),
+        ("a phone frame mid-notch (its step a level-0 fill; the next refresh's trail from it) and a step drawn again on the"
+         " direct path", 0xA1, w(1034, 1068) + [("msg", 1102, AF_FRAME)] + w(1136, 1170) + [("msg", 1170, AF_FRAME2)]
+         + w(1204, 1238), {}),
+        ("a phone frame whose present lost the claim: no step; the next refresh decays the shadow's picture", 0xA1,
+         w(1034, 1068) + [("lost", 1102, AF_FRAME)] + w(1136, 1170, 1204, 1238), {}),
+        ("a RETARGET mid-motion: its step 1, drawn by its own present, has no trail", 0xA1,
+         w(1034, 1068) + [("retarget", 1102)] + w(*[1102 + 34 * j for j in range(1, 8)]), {}),
+    ]
+    for what, z, events, kw in cases:
+        kw = dict(kw); lens = kw.pop("lens", "R"); under_ = kw.pop("under", None); xR = kw.pop("xR", None)
+        area = DK_AREA_R if (lens == "R" and kw.pop("area_r", 0)) else DK_AREA
+        if xR is not None: kw["segs"] = [_dk_draw(8, xR=xR)]
+        got, trail = _dk_case(kf, z, events, 8, lens=lens, area=area, under=under_, **kw)
+        check(f"decay, {what}: both taken; each read equals the text's function; the ring the shadow; the shadow the twin's"
+              f" (the text's trail: {trail} pixel(s) off the twin)", got, (0, 0, [0] * (len(events) + 1), True, True))
+        if z != 0x1F: check(f"decay, {what}: the case shows a trail (pixels the text puts off the level-0 twin)", trail > 0, True)
+
+    print("-- AF2b: a bound fire (§14.3: its first step, on the engine's refresh, decays the panel as the fire found it), its"
+          " COMMIT mid-motion (the direct path: no trail) and a DISCARD (the shadow's area)")
+    bound = [M(bset(0, ANY, UP, 0, 1, 0)), M(blst(0, count=8, shift=0, mark=1))]
+    for what, events in (("COMMIT", [("fire", 2000)] + w(2000, 2034, 2068) + [("commit", 2068, M(commit_msg(0, 1, 0, 1)))]
+                          + w(2102, 2136, 2170, 2204, 2238)),
+                         ("DISCARD", [("fire", 2000)] + w(2000, 2034) + [("discard", 2068, M(discard_msg(0, 1, 0, 1)))]
+                          + w(2102))):
+        got, trail = _dk_case(kf, 0xA1, events, 8, bound=bound)
+        check(f"decay, a bound fire and its {what}: each read equals the text's function; the ring the shadow; the shadow the"
+              f" twin's", got, (0, 0, [0] * (len(events) + 1), True, True))
+        check(f"decay, a bound fire and its {what}: the case shows a trail ({trail} pixel(s) off the twin)", trail > 0, True)
+
+    print("-- AF2b: folds (§14.3: a step passed over is one dimming fewer; step T the same on every schedule)")
+    import random
+    rnd = random.Random(20)
+    ok, full = True, None
+    for trial in range(4):
+        ticks = _af_every(8) if trial == 0 else sorted(rnd.sample(_af_every(8)[:-1], rnd.randint(1, 5))) + [_af_every(8)[-1]]
+        got, trail = _dk_case(kf, 0xA1, [("wake", x) for x in ticks], 8)
+        fb, _, r, _ = _dk_play(kf, _dk_prog(DECAY, 0xA1), [("wake", x) for x in ticks], DK_AREA)
+        full = full or fb[-1]
+        ok &= got == (0, 0, [0] * (len(ticks) + 1), True, True) and trail > 0 and fb[-1] == full and fb[1] != fb[0]
+    check("4 schedules of the strip pan (every step, then steps passed over): each schedule's every read equals the text's"
+          " function (each PLAY taken, a trail shown), and step T is the same picture on all", ok, True)
+
+def af2b_refusal_checks(check, kf):
+    print("-- AF2b: 0x22's refusals in §14.8's order (each 5 at the walk) and where it may stand (§14.2)")
+    A = DK_AREA
+    setup = _af_arm(kf) + DK_RECS
+    def plays(progs, extra=()):
+        cmds, at = list(setup), []
+        for pr in progs:
+            cmds += [close(0xFF), m19(16, pr), play(0)] + list(extra) + ["dmg"]
+            at.append(sum(1 for c in cmds if c.startswith("msg ")) - 1 - len(extra))
+        lines = run(cmds)
+        r, d = rcs(lines), [dmg([x]) for x in lines if x.startswith("dmg ")]
+        return [0 if r[i] == 0 else x["refReason"] for i, x in zip(at, d)]
+    v1 = lambda z: prog(track([seg(DRAW, 8, kind=0, src=DK_REC4, xL=33, xR=33, y=29, dxL=36, dxR=36, dy=14, lvl0=15, lvl1=15,
+                                   opt=0x10)], DECAY, A, z=z))
+    inplace = lambda fl: prog2(track([seg2(SHRINK, 4)], DECAY, A, z=0xA1), flags=fl)
+    inner = track([_dk_draw(8, x=50, dx=4, y=40, dy=2, opt=0, src=DK_REC4B)], NONE, (48, 38, 20, 12))
+    check("5: 0x22 in a version-1 record (reserved byte 0xA1, and 0); in an OWN program; with f = 0 (reserved byte 0 — the"
+          " committed input's form — and 0x0F); the reserved byte not 0 with a level and with none; on a track in place (SHRINK),"
+          " in a plain program and in an OWN one",
+          plays([v1(0xA1), v1(0), _dk_prog(DECAY, 0xA1, flags=OWN), _dk_prog(DECAY, 0), _dk_prog(DECAY, 0x0F),
+                 _dk_prog(2, 0x01), _dk_prog(NONE, 0x10), inplace(0), inplace(OWN)]), [5] * 9)
+    check("taken: 0x22 with (f, s) = (1, 0), (15, 15) and (10, 1); a none-backdrop track inside a 0x22 track (it paints its"
+          " whole area); the same none track with no track around it: 2",
+          plays([_dk_prog(DECAY, 0x10), _dk_prog(DECAY, 0xFF), _dk_prog(DECAY, 0xA1), _dk_prog(DECAY, 0xA1, after=[inner]),
+                 prog2(inner)]), [0, 0, 0, 0, 2])
+    lines = run(setup + [m19(16, _dk_prog(DECAY, 0xA1)), "tick 1000", play(0), "tick 1068", retarget(0), "dmg", "inst 0"])
+    check("a RETARGET of a DRAW-only program with 0x22 is taken (§14.8), its instance drawing", (rcs(lines)[-1],
+          [int(x.split()[2]) for x in lines if x.startswith("inst ")]), (0, [1]))
+    barm = setup[:3] + ["settings " + DK_BIND.hex()] + setup[4:]
+    lines = run(barm + [m19(16, _dk_prog(DECAY, 0xA1)), M(bset(0, ANY, UP, 0, 1, 0)), "dmg",
+                        m19(16, _dk_prog(DECAY, 0)), M(bset(0, ANY, UP, 0, 1, 0)), "dmg"])
+    d = [dmg([x]) for x in lines if x.startswith("dmg ")]
+    check("a SET of a program with 0x22 is taken; with f = 0 it is refused 5", (rcs(lines)[-3], rcs(lines)[-1], d[-1]["refReason"]),
+          (0, -1, 5))
+
+def af2b_budget_checks(check, kf):
+    print("-- AF2b: 0x22's budget term 3·A (§14.8) at the cap")
+    full = (0, 0, 640, 480)
+    def big(a7):
+        # 6 × (1,024 + 3·307,200 + FILL's A) + (1,024 + a level's A + FILL's A) + (1,024 + a level's A7 + WAIT 0)
+        return prog2(*[track([seg2(FILL, 2, kind=3)], DECAY, full, z=0xA1)] * 6, track([seg2(FILL, 2, kind=4)], 2, full),
+                     track([seg2(WAIT, 2)], 3, a7))
+    setup = _af_arm(kf) + DK_RECS
+    out = []
+    for a7 in ((0, 0, 64, 72), (0, 0, 11, 419)):
+        lines = run(setup + [close(0xFF), m19(16, big(a7)), "tick 1000", play(0), "dmg"])
+        out.append(0 if rcs(lines)[-1] == 0 else dmg(lines)["refReason"])
+    check("six whole-panel 0x22 tracks with a FILL, a level track with a FILL and one of area 4,608: exactly 8,000,000, taken;"
+          " the last area 4,609 (one unit over): 12", out, [0, 12])
 
 def main():
     run_vectors.build()
@@ -6624,6 +6823,9 @@ def main():
     af2_refusal_checks(check, kf)
     af2_budget_checks(check, kf)
     af2_acts_checks(check, kf)
+    af2b_decay_checks(check, kf)            # ANIM AF2b (FIRMWARE.md §14.2, §14.3, §14.8, §14.9)
+    af2b_refusal_checks(check, kf)
+    af2b_budget_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
