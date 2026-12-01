@@ -37,11 +37,11 @@ FC_RELEASE = bytes([0x08, 1, 0x10, 0]) + ldelim(101, b"FC" + bytes([1, 6, 1, 0])
 OP_TELEMETRY, OP_FLAGS_SET, OP_FLAGS_CLEAR, OP_CACHE_INFO, OP_CACHE_SIZE = 1, 2, 3, 4, 5
 FLAG_PRESENTED, FLAG_CACHE_KEEP, FLAG_DRAW2, FLAG_PROBE = 0x0001, 0x0002, 0x0004, 0x8000
 FLAG_ENGINE, FLAG_ZWRITE = 0x0008, 0x0020               # C1 (FIRMWARE.md §5.8)
-FEATURES = 0xFDFF                                       # telemetry, flags, presented, cache-keep, self-test, v2 drawing, the link,
+FEATURES = 0x1FDFF                                      # telemetry, flags, presented, cache-keep, self-test, v2 drawing, the link,
                                                         # C1's engine (bit 7) and riders (bit 8), C2's local input (bit 10),
                                                         # C3's effects (bit 11), C4's ROWS (bit 12) and Pulse (bit 13), AF1's
-                                                        # FLOW (bit 14) and squeeze (bit 15); bit 9 (the link item) is not in
-                                                        # C1 to C4
+                                                        # FLOW (bit 14) and squeeze (bit 15), AF2's BURN (bit 16); bit 9 (the
+                                                        # link item) is not in C1 to C4
 FLAG_BIND = 0x0010                                      # C2 (FIRMWARE.md §6.8)
 FLAG_EFFECTS = 0x0040                                   # C3 (FIRMWARE.md §7.9)
 CONTRACT = 2
@@ -5610,7 +5610,7 @@ def af1_refusal_checks(check, kf):
         return prog2(track([seg2(PIECES, 4, **base)], NONE, A), flags=OWN)
     cases = [
         ("FLOW old and new taken (the base programs)", [FL(), FL(kind=SRC_NEW, src=0, back=3)], [0, 0]),
-        ("verb 8 (BURN, bit 16 not in this build) 5", [prog2(track([seg2(8, 4)], NONE, A), flags=OWN)], [5]),
+        ("verb 9 (above 8, BURN's, on this bit-16 build) 5", [prog2(track([seg2(9, 4)], NONE, A), flags=OWN)], [5]),
         ("FLOW kind 1, 2, 3 each 5", [FL(kind=1), FL(kind=2), FL(kind=3)], [5, 5, 5]),
         ("each field FLOW does not use (xL, y, dxL, dy, h0, aux1, anchor) 5", [FL(xL=2, xR=2), FL(y=1), FL(dxL=1, dxR=1), FL(dy=1),
                                                                              FL(h0=1), FL(aux1=1), FL(anchor=1)], [5] * 7),
@@ -5727,9 +5727,291 @@ def af1_budget_checks(check, kf):
               " over 12", (ex, ov[0]), ((0, 8000000), 12))
 
 def af1_caps_checks(check, kf):
-    print("-- AF1: the capability bits (§12.10)")
-    check("features answers 0xfdff: bits 14 (FLOW) and 15 (the squeeze) beside C4's 0x3dff",
-          [l for l in run(["lens R", "features"]) if l.startswith("features ")], ["features %d" % 0xFDFF])
+    print("-- AF1, AF2: the capability bits (§12.10)")
+    check("features answers 0x1fdff: bits 14 (FLOW), 15 (the squeeze) and 16 (BURN) beside C4's 0x3dff",
+          [l for l in run(["lens R", "features"]) if l.startswith("features ")], ["features %d" % 0x1FDFF])
+
+# ---- ANIM AF2 (Damage FIRMWARE.md §12.6, §12.9, §12.10, §12.12): BURN (verb 8, bit 16) — the screen burning away from the
+# bottom up, behind Fire — written from the contract text, never from the C ----
+BURN = 8
+def _burn(n, src=5, y=0, dy=20, h0=0, h1=PROF4, hot=15, tip=5, sc=3, em=11, dens=24, ch=0, Tmax=6, kwd=2, S=3, fl=2, w1z=0, **kw):
+    """a BURN segment (§12.6): w0 the hot, tip, scorch and ember levels (bits 0-3, 4-7, 8-11, 12-15); w1 the ember density
+    (bits 0-7) and the char level (8-11; w1z puts bits 12-15); aux0 Tmax and kw; aux1 S and fl"""
+    return seg2(BURN, n, src=src, y=y, dy=dy, h0=h0, h1=h1, w0=hot | tip << 4 | sc << 8 | em << 12, w1=dens | ch << 8 | w1z << 12,
+                aux0=Tmax | kwd << 8, aux1=S | fl << 8, **kw)
+def _burn_of(p, n, **kw):
+    """the segment of the parameters `p` (the model's names)"""
+    return _burn(n, src=p["src"], y=p["y"], dy=p["dy"], h0=p.get("h0", 0), hot=p["hot"], tip=p["tip"], sc=p["sc"], em=p["em"],
+                 dens=p["dens"], ch=p["ch"], Tmax=p["Tmax"], kwd=p["kw"], S=p["S"], fl=p["fl"], opt=p.get("opt", 0), **kw)
+_HEXV = {c: int(c, 16) for c in "0123456789abcdef"}
+def _rows_of(hexs, area): return [[_HEXV[c] for c in hexs[q * area[2]:(q + 1) * area[2]]] for q in range(area[3])]
+def _ndiff(rows, hexs):
+    """how many pixels of a read differ from the model's rows"""
+    return sum(a != b for a, b in zip("".join("%x" % v for row in rows for v in row), hexs))
+
+def burn_paint(rows, shadow, area, j, e, p, sigma):
+    """§12.6's paint at the segment's local step j (ease value e) over `rows` (the area as the panel holds it, a list of rows of
+    levels, changed in place) with the shadow's rows at that step. Lines are column pairs, λ = (x - l) >> 1, NL = (Wa + 1) >> 1;
+    rows count up from the area's bottom row, d = t + Ha - 1 - Y; φ = ⌊j / fl⌋; h_λ = y + ((dy·e + 2048) >> 12) + R(λ);
+    T_κ = H3(σ, κ, φ) mod (Tmax + 1), T_λ = (T_κ·(kw - ν) + T_(κ+1)·ν) / kw (0 when Tmax = 0); below d < h - S (§12.2's source),
+    scorch h - S <= d < h (the ember level when H3(σ, 0x01000000 + ((Y - t) << 12) + λ, φ) & 0xFF < the density), flame
+    h <= d < h + T ((hot·(T - u) + tip·u) / T), char h + T <= d < h + Tmax, above d >= h + Tmax not painted"""
+    l, t, Wa, Ha = area
+    NL = (Wa + 1) >> 1
+    H, phi, Tmax, kw, S = p["y"] + ((p["dy"] * e + 2048) >> 12), j // p["fl"], p["Tmax"], p["kw"], p["S"]
+    knot = {}
+    def Tk(k):
+        if k not in knot: knot[k] = H3(sigma, k, phi) % (Tmax + 1)
+        return knot[k]
+    for lam in range(NL):
+        h = H + prof_P(p["P"], lam, NL)
+        if Tmax == 0: T = 0
+        else: k, nu = divmod(lam, kw); T = (Tk(k) * (kw - nu) + Tk(k + 1) * nu) // kw
+        cs = [c for c in (2 * lam, 2 * lam + 1) if c < Wa]
+        for d in range(min(h + Tmax, Ha)):
+            q = Ha - 1 - d                                                    # Y - t
+            row = rows[q]
+            if d < h - S:
+                for c in cs: row[c] = vac_pix(p["src"], j, shadow[q][c])
+                continue
+            if d < h: lv = p["em"] if (H3(sigma, 0x01000000 + (q << 12) + lam, phi) & 0xFF) < p["dens"] else p["sc"]
+            elif d < h + T: u = d - h; lv = (p["hot"] * (T - u) + p["tip"] * u) // T
+            else: lv = p["ch"]
+            for c in cs: row[c] = lv
+    return rows
+
+def _burn_want(fb, sh, area, mv, p, sigma, T, back=NONE):
+    """each step 1..T: the model chained from the area before the PLAY (the panel keeps what the instance found there; a level
+    backdrop is painted first at every step), the shadow as read after that step"""
+    rows, out = _rows_of(fb[0], area), []
+    for k in range(1, T + 1):
+        if back != NONE: rows = [[back] * area[2] for _ in range(area[3])]
+        out.append(_ndiff(burn_paint(rows, _rows_of(sh[k], area), area, mv.j(k), mv.e(k), p, sigma), fb[k]))
+    return out
+
+AF2_P = dict(src=6, y=2, dy=30, P=[0, 5, 2, 8], hot=15, tip=5, sc=3, em=11, dens=60, ch=1, Tmax=9, kw=3, S=4, fl=2, h0=0x0F0F,
+             opt=0x80, n=6)
+def _af2_prog(c, A=(40, 30, 34, 40)):
+    """the program, its area on the right lens, its extra setup and its Mover for an AF2 paint case"""
+    n, tab, pre, post = c["n"], c.get("tab"), c.get("pre", 0), c.get("post", 0)
+    sg = _burn_of(c, n, ease=c.get("ease", 0), table=TAB4 if tab else 0)
+    segs = ([seg2(WAIT, pre)] if pre else []) + [sg] + ([seg2(WAIT, post)] if post else [])
+    area = c.get("area", A)
+    pr = prog2(track(segs, c.get("back", NONE), area, areaR=c.get("areaR")), flags=OWN)
+    extra = [m19(PROF4, prof(*c["P"]))] + ([m19(TAB4, table(*tab))] if tab else [])
+    return pr, c.get("areaR", area), extra, Mover(pre, n, c.get("ease", 0), tab), pre + n + post
+
+def af2_burn_checks(check, kf):
+    print("-- AF2: BURN's paint (§12.6) against the text's function, every step; outside the area the shadow")
+    cases = [
+        ("the five bands over a ragged edge (n 4 over 17 lines), fl 2 across φ's boundaries, the seed mixed with the tag (opt"
+         " bit 7), the level 6 below", {}),
+        ("embers at density 255, fl 1, the seed alone (h0 0xBEEF, opt 0)", dict(dens=255, fl=1, h0=0xBEEF, opt=0)),
+        ("embers at density 0 (the scorch level only), S 7", dict(dens=0, S=7)),
+        ("S 0 (no scorch band); Tmax 0 with kw 0 (no tongues, no char band)", dict(S=0, Tmax=0, kw=0)),
+        ("kw 1 (a knot every line)", dict(kw=1)),
+        ("kw 40, past NL 17 (one knot pair across the area)", dict(kw=40)),
+        ("the below source 0x10 with a ramp of 3 over 6 steps, ease-out, a phone frame under it after step 2",
+         dict(src=VNEW | 3 << 8, ease=1, between={1: [AF_FRAME]})),
+        ("0x10 at rest between WAITs [WAIT 2, BURN 4, WAIT 2]: j 0 before (h = y + R, the bands painted), n after",
+         dict(src=VNEW, n=4, pre=2, post=2)),
+        ("a table with a hold (300, 300, 2000, 4096): the ease never falls", dict(n=4, ease=2, tab=[300, 300, 2000, 4096])),
+        ("per lens: the right lens's area (100, 30, 34, 40) drawn", dict(areaR=(100, 30, 34, 40))),
+        ("odd Wa (33): the last line a nibble, the pixel past the area not written", dict(area=(40, 30, 33, 40))),
+        ("y = dy = 32,767 with R 4,095: h 69,629 at the end, past the area (as a saturated 2-byte entry) — the whole area"
+         " below, 0x10", dict(src=VNEW, y=32767, dy=32767, P=[4095], n=3)),
+        ("y = dy = 32,767 with a ragged edge 0..40: h 65,534 .. 65,574 at the end, past the area (a 16-bit h would bring the"
+         " front back into it)", dict(src=VNEW, y=32767, dy=32767, P=[0, 40], n=3)),
+        ("a level backdrop (2): above the bands the backdrop", dict(back=2)),
+    ]
+    for what, over in cases:
+        c = dict(AF2_P); c.update(over)
+        pr, area, extra, mv, T = _af2_prog(c)
+        fb, sh, r = _af_play(kf, pr, area, _af_every(T), extra, c.get("between"))
+        if r != 0: check(f"BURN, {what}: the PLAY is taken", r, 0); continue
+        sigma = c["h0"] ^ (0x1234 if c["opt"] & 0x80 else 0)
+        check(f"BURN, {what}: steps 1..{T} equal the text's function (pixels differing a step); outside the area the shadow",
+              (_burn_want(fb, sh, area, mv, c, sigma, T, c.get("back", NONE)), _af_ring()), ([0] * T, True))
+
+    print("-- AF2: BURN folds (§12.6: h never falls, every painted pixel a function of j)")
+    import random
+    rnd = random.Random(16)
+    c = dict(AF2_P, n=9, src=VNEW | 4 << 8)
+    pr, area, extra, mv, T = _af2_prog(c)
+    full, _, _ = _af_play(kf, pr, area, _af_every(T), extra)
+    ok = True
+    for trial in range(5):
+        sub = sorted(rnd.sample(_af_every(T), rnd.randint(1, T - 2)))
+        if _af_every(T)[-1] not in sub: sub.append(_af_every(T)[-1])
+        part, _, _ = _af_play(kf, pr, area, sub, extra)
+        ok &= part[-1] == full[-1] and all(part[i + 2] == full[1 + (tk - 1000) // 34] for i, tk in enumerate(sub))
+    check("5 random schedules (steps passed over) of a 9-step BURN with the 0x10 ramp draw the every-step picture at each step"
+          " they draw", ok, True)
+
+    print("-- AF2: the ragged edge is in the read range (§12.3, §5.6)")
+    setup = _af_arm(kf) + [m19(PROF4, prof(*AF2_P["P"])), m19(1200, prof(5))]
+    def inst_after(h1, write):
+        pr = prog2(track([_burn_of(AF2_P, 20, h1=h1)], NONE, (40, 30, 34, 40)), flags=OWN)
+        lines = run(setup + [m19(16, pr), "tick 1000", play(0), "tick 1034", write, "inst 0"])
+        return [int(l.split()[2]) for l in lines if l.startswith("inst ")][-1]
+    check("a cache write over the ragged edge closes the instance (empty); a write just past a one-entry edge (its 4-B record's"
+          " end) leaves it drawing", (inst_after(PROF4, m19(PROF4, prof(*AF2_P["P"]))), inst_after(1200, m19(1201, bytes(4)))), (0, 1))
+
+def af2_refusal_checks(check, kf):
+    print("-- AF2: BURN's refusals in §12.9's order (the walk's 5s, the none-backdrop rule's 2, the values' 12s), each case"
+          " reaching its own check alone")
+    A = (40, 30, 34, 24)
+    setup = _af_arm(kf) + [m19(PROF4, prof(0, 3, 1)), m19(1050, prof(*range(129))), m19(TAB4, table(3000, 2000, 1000, 4096)),
+                           m19(TAB4 + 8, table(100, 100, 300, 4096))]
+    def plays(progs, P=(0, 0, 0, 0)):
+        cmds = list(setup)
+        for pr in progs: cmds += [close(0xFF), m19(16, pr), play(0, P=P), "dmg"]
+        lines = run(cmds)
+        d = [dmg([l]) for l in lines if l.startswith("dmg ")]
+        r = rcs(lines)[-3 * len(progs) + 2::3]
+        return [x["refReason"] if rc else 0 for rc, x in zip(r, d)]
+    def B(n=4, back=NONE, area=A, flags=OWN, areaR=None, perlens=None, pre=0, post=0, **kw):
+        segs = ([seg2(WAIT, pre)] if pre else []) + [_burn(n, **kw)] + ([seg2(WAIT, post)] if post else [])
+        return prog2(track(segs, back, area, areaR=areaR, perlens=perlens), flags=flags)
+    RV = seg2(REVEAL, 4, kind=3, src=5, dxL=10, dxR=10, dy=10)                 # a REVEAL of a level (§5.4), ease linear
+    cases = [
+        ("BURN taken: the base program, over a level backdrop, between WAITs, opt bit 7, LAND, y = dy = 32,767",
+         [B(), B(back=3), B(pre=2, post=1), B(opt=0x80), B(flags=OWN | LAND), B(y=32767, dy=32767)], [0] * 6),
+        ("verb 9 (above 8) 5; BURN in a version-1 record 5",
+         [prog2(track([seg2(9, 4)], NONE, A), flags=OWN), prog(track([seg(BURN, 4)], NONE, A))], [5, 5]),
+        ("BURN kind 1, 2, 4 each 5", [B(kind=1), B(kind=2), B(kind=4)], [5, 5, 5]),
+        ("each field BURN does not use (xL, dxL, lvl0, lvl1, anchor) 5; xR and dxR on a per-lens track 5",
+         [B(xL=2, xR=2), B(dxL=1, dxR=1), B(lvl0=1), B(lvl1=1), B(anchor=1), B(areaR=A, xR=2), B(areaR=A, dxR=2)], [5] * 7),
+        ("an opt bit other than 7 (bits 0, 6) 5; w1 bits 12-15 (each of 12 and 15) 5",
+         [B(opt=1), B(opt=0x40), B(w1z=1), B(w1z=8)], [5, 5, 5, 5]),
+        ("BURN without OWN 5", [B(flags=0)], [5]),
+        ("a falling ease 5 — under a none backdrop and under a level one; a table with a hold, ease 0 and 1 taken",
+         [B(ease=2, table=TAB4), B(back=3, ease=2, table=TAB4), B(ease=2, table=TAB4 + 8), B(ease=1)], [5, 5, 0, 0]),
+        ("the ragged edge: n 129 5, the record past the cache 5", [B(h1=1050), B(h1=0x3FFF)], [5, 5]),
+        ("the none-backdrop rule: two BURN segments in a track 2, a BURN and a REVEAL 2; two BURNs over a level backdrop taken",
+         [prog2(track([_burn(3), seg2(WAIT, 1), _burn(3)], NONE, A), flags=OWN),
+          prog2(track([_burn(3), RV], NONE, A), flags=OWN),
+          prog2(track([_burn(3), _burn(3)], 3, A), flags=OWN)], [2, 2, 0]),
+        ("the below source: 0x11 12, a level with a ramp byte 12, 0x10 with r past n 12, v 0x12 12; 0x10 with r = n taken",
+         [B(src=VATT), B(src=5 | 1 << 8), B(src=VNEW | 5 << 8), B(src=0x12), B(src=VNEW | 4 << 8)], [12, 12, 12, 12, 0]),
+        ("fl 0 12; kw 0 with Tmax 1 12; kw 0 with Tmax 0 taken", [B(fl=0), B(kwd=0, Tmax=1), B(kwd=0, Tmax=0)], [12, 12, 0]),
+        ("an odd left edge 12 (both lenses, the right lens only on a per-lens track)",
+         [B(area=(41, 30, 34, 24)), B(areaR=(43, 30, 34, 24))], [12, 12]),
+        ("y < 0 12, dy < 0 12 (as s16): -1 and -32,768", [B(y=-1), B(dy=-1), B(y=-32768), B(dy=-32768)], [12, 12, 12, 12]),
+        ("the order: kind 1 with fl 0 5 (the walk first); two BURNs in a none-backdrop track, one with fl 0, 2 (the rule before"
+         " the values); a falling ease with fl 0 5",
+         [B(kind=1, fl=0), prog2(track([_burn(3, fl=0), _burn(3)], NONE, A), flags=OWN), B(ease=2, table=TAB4, fl=0)], [5, 2, 5]),
+    ]
+    for what, progs, want in cases: check(f"BURN: {what}", plays(progs), want)
+    lines = run(setup + [m19(16, B()), play(0), retarget(0), "dmg"])
+    check("BURN: a RETARGET of a playing BURN instance 12 (an OWN program's shape)", (rcs(lines)[-1], dmg(lines)["refReason"]), (-1, 12))
+    print("-- AF2: BURN only in an OWN program: a SET 5, a fire 5, a COMMIT 5 (§12.9)")
+    barm = _af_arm(kf)[:3] + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS | FLAG_BIND).hex(),
+                              "msg " + kf, m19(PROF4, prof(0, 3, 1))]
+    NOWN = B(flags=0)
+    lines = run(barm + [m19(16, NOWN), M(bset(0, ANY, UP, 0, 1, 0)), "dmg"])
+    set_r = (rcs(lines)[-1], dmg(lines)["refReason"])
+    lines = run(barm + [m19(16, prog2(track([seg2(FILL, 2, kind=3)], 2, A))), M(bset(0, ANY, UP, 0, 1, 0)),
+                        M(blst(0, count=8, shift=0, mark=1)), m19(16, NOWN), "tick 2000", "input 4 4 0"])
+    fire_r = [l.split()[3] for l in asends(lines) if l.split()[3][8:12] == "9a07"]
+    lines = run(barm + [M(blst(0, count=8, shift=0, mark=1)), m19(64, NOWN), M(commit_msg(0, 1, 0, 0, prog4=64)), "dmg"])
+    commit_r = (rcs(lines)[-1], dmg(lines)["refReason"])
+    check("BURN without OWN: a SET 5, a fire 5 (outcome 2), a COMMIT 5",
+          (set_r, fire_r, commit_r), ((-1, 5), [applied(1, RING, UP, 2000, reason=5, outcome=2).split()[3]], (-1, 5)))
+
+def af2_budget_checks(check, kf):
+    print("-- AF2: BURN's step budget term (§12.9): 3·A + 10·Wa·min(S + Tmax, Ha) + 64·(NL + ⌈NL / kw⌉ + 1), kw read as 1"
+          " when Tmax is 0")
+    def one(pr):
+        lines = run(_af_arm(kf) + [m19(PROF4, prof(0, 3, 1)), m19(16, pr), play(0), "dmg", "cost 0"])
+        r = rcs(lines)[-1]
+        return (dmg(lines)["refReason"] if r else 0), [int(l.split()[2]) for l in lines if l.startswith("cost ")][-1]
+    def C(Wa, Ha, S, Tmax, kw, back=0):
+        NL = (Wa + 1) >> 1
+        k = 1 if Tmax == 0 else kw
+        return 1024 + back + 3 * Wa * Ha + 10 * Wa * min(S + Tmax, Ha) + 64 * (NL + -(-NL // k) + 1)
+    A, A3 = (40, 30, 34, 40), (40, 30, 33, 40)
+    got = [one(prog2(track([_burn(4, S=4, Tmax=9, kwd=3)], NONE, A), flags=OWN)),
+           one(prog2(track([_burn(4, S=30, Tmax=20, kwd=3)], NONE, A), flags=OWN)),
+           one(prog2(track([_burn(4, S=4, Tmax=0, kwd=0)], NONE, A), flags=OWN)),
+           one(prog2(track([_burn(4, S=4, Tmax=0, kwd=5)], NONE, A), flags=OWN)),
+           one(prog2(track([_burn(4, S=2, Tmax=7, kwd=40)], NONE, A3), flags=OWN)),
+           one(prog2(track([_burn(4, S=4, Tmax=9, kwd=3)], 3, A), flags=OWN))]
+    check("kept C: S 4 Tmax 9 kw 3; the bands past Ha (S 30 + Tmax 20, min Ha 40); Tmax 0 with kw 0 and with kw 5 (both read"
+          " as 1); kw 40 past NL over an odd Wa 33; a level backdrop (+ A)",
+          got, [(0, C(34, 40, 4, 9, 3)), (0, C(34, 40, 30, 20, 3)), (0, C(34, 40, 4, 0, 0)), (0, C(34, 40, 4, 0, 5)),
+                (0, C(33, 40, 2, 7, 40)), (0, C(34, 40, 4, 9, 3, back=34 * 40))])
+    # one instance at the cap exactly and one unit over: the BURN track at the left (x < 64), six full FLOW new tracks (axis H,
+    # 576 x 480) and one sized to the remainder beside it — eight tracks
+    FLN = lambda ax: seg2(FLOW, 4, kind=SRC_NEW, lvl0=15, lvl1=15, h1=PROF4, w1=20, aux0=ax)
+    def C_new(w, h, ax): return 1024 + 4 * w * h + 64 * ((w + 1) >> 1 if ax == 0 else h)
+    FULL, rest = C_new(576, 480, 1), {}
+    for h in range(1, 481):
+        for w in range(1, 577):
+            for ax in (0, 1): rest.setdefault(C_new(w, h, ax), (w, h, ax))
+    def program(over):
+        for h1 in range(480, 0, -1):
+            for w1 in range(64, 5, -1):
+                need = 8000000 + over - C(w1, h1, 8, 40, 8) - 6 * FULL
+                if need in rest:
+                    w, h, ax = rest[need]
+                    return prog2(track([_burn(4, S=8, Tmax=40, kwd=8)], NONE, (0, 0, w1, h1)),
+                                 *[track([FLN(1)], 3, (64, 0, 576, 480))] * 6, track([FLN(ax)], 3, (64, 0, w, h)), flags=OWN)
+    ex, ov = one(program(0)), one(program(1))
+    check("BURN beside seven FLOW new tracks: a sum of exactly 8,000,000 taken (its kept cost 8,000,000), one unit over 12",
+          (ex, ov[0]), ((0, 8000000), 12))
+    check("the largest accepted BURN: the whole panel with its bands the whole height (S + Tmax 480, kw 1) kept at 1,024 +"
+          " 4,034,624 (§12.9: 4.04 M)", one(prog2(track([_burn(4, S=240, Tmax=240, kwd=1)], NONE, (0, 0, 640, 480)), flags=OWN)),
+          (0, 1024 + 4034624))
+
+def _fire_act(kf, Ha, late):
+    """Fire (§12.12) at height Ha: the out half (OWN, BURN y 0, dy 24, ease-in, the level 0 below) PLAYed at 1000 in slot 0,
+    the arriving frame in three batches under it, the in half (OWN + LAND, BURN y 24 — the carry —, dy Ha - 16, 0x10 with r 4)
+    a PLAY-AFTER in slot 1, on time (before the out half's T) or late (after it), a frame under the in half after its step 5;
+    returns the pixels differing at each read (the out half's 7 steps, the in half's 21) and the shadow equal at the end"""
+    A = (0, 0, 640, Ha)
+    R32 = [(i * 11) % 17 for i in range(32)]                                  # a ragged edge, n 32, 0..16 rows
+    tab = [(4096 * j * j) // 49 for j in range(1, 8)]                       # ease-in over 7 steps
+    po = dict(src=0, y=0, dy=24, P=R32, hot=15, tip=5, sc=3, em=11, dens=24, ch=0, Tmax=40, kw=8, S=8, fl=2, h0=0x5EED)
+    pi = dict(po, src=VNEW | 4 << 8, y=24, dy=Ha - 24 + 8)
+    OUT = prog2(track([_burn_of(po, 7, ease=2, table=TAB4)], NONE, A), flags=OWN)
+    IN = prog2(track([_burn_of(pi, 21)], NONE, A), flags=OWN | LAND)
+    third = Ha // 3
+    frames = [_af_frame(((0, 0, 640, third), 9), ((30, 10, 200, 12), 15), ((400, 40, 90, 30), 2)),
+              _af_frame(((0, third, 640, third), 12), ((50, third + 5, 300, 8), 1)),
+              _af_frame(((0, 2 * third, 640, Ha - 2 * third), 4), ((100, Ha - 40, 400, 20), 14))]
+    under = _af_frame(((200, Ha // 2, 100, 30), 7))
+    rd, sd = "fpx %d %d %d %d" % A, "px %d %d %d %d" % A
+    cmds = _af_arm(kf) + [m19(PROF4, prof(*R32)), m19(TAB4, table(*tab)), m19(16, OUT), m19(64, IN), rd, sd, "tick 1000",
+                          play(0, tag=0x4242), rd, sd]
+    for k in range(2, 8):
+        if k in (3, 4, 5): cmds.append(frames[k - 3])
+        if k == 6 and not late: cmds += ["tick 1150", play_after(1, 0, prog4=64, tag=0x4243)]
+        cmds += [f"tick {1000 + 34 * (k - 1)}", "wake", rd, sd]
+    t0 = 1300 if late else 1238
+    if late: cmds += [f"tick {t0}", play_after(1, 0, prog4=64, tag=0x4243), rd, sd]
+    else: cmds += [f"tick {t0}", "wake", rd, sd]
+    for k in range(2, 22):
+        if k == 6: cmds.append(under)
+        cmds += [f"tick {t0 + 34 * (k - 1)}", "wake", rd, sd]
+    lines = run(cmds)
+    fb, sh = [l.split()[1] for l in lines if l.startswith("fpx ")], [l.split()[1] for l in lines if l.startswith("px ")]
+    rows, got = _rows_of(fb[0], A), []
+    for k in range(1, 8):
+        got.append(_ndiff(burn_paint(rows, _rows_of(sh[k], A), A, k, tab[k - 1], po, po["h0"]), fb[k]))
+    for k in range(1, 22):
+        got.append(_ndiff(burn_paint(rows, _rows_of(sh[7 + k], A), A, k, _E(0, 21, k), pi, pi["h0"]), fb[7 + k]))
+    return got, fb[-1] == sh[-1], len(fb)
+
+def af2_acts_checks(check, kf):
+    print("-- AF2: Fire's two halves (§12.12) at 352 and 480, every step, the frame in three batches, PLAY-AFTER on time and"
+          " late, LAND")
+    for Ha, late in ((352, False), (352, True), (480, False), (480, True)):
+        got, landed, n = _fire_act(kf, Ha, late)
+        check(f"Fire at {Ha}, the in half {'late (after the out half reached T)' if late else 'on time'}: the out half's 7 steps"
+              " and the in half's 21 equal the text's function (the frame unseen under the out half, the new screen coming up"
+              " below the scorch with its ramp, a frame under the in half at its next step); at T the area is the shadow (LAND)",
+              (got, landed, n), ([0] * 28, True, 29))
 
 def main():
     run_vectors.build()
@@ -6326,6 +6608,10 @@ def main():
     af1_after_checks(check, kf)
     af1_refusal_checks(check, kf)
     af1_budget_checks(check, kf)
+    af2_burn_checks(check, kf)              # ANIM AF2 (FIRMWARE.md §12.6, §12.9, §12.10, §12.12)
+    af2_refusal_checks(check, kf)
+    af2_budget_checks(check, kf)
+    af2_acts_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
