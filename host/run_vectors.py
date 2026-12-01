@@ -51,7 +51,8 @@ Every vector with the key also fails the run (an error, not an expectation) if t
 ran while the engine's busy word was held, or the dispatcher was handed another record or length.
 
 C4 (Damage FIRMWARE.md §8.10). New op {"brightness": n}: both lenses' stock byte (0x20072DA8 + 1; 50 at start, the
-stock gate held) set to n (even, 2..100, as 0x0046C1C8 stores it); it posts nothing. A vector all of whose feature
+stock gate held) set to n, any byte 0..255 (0x0046C1C8 stores 2..100, even; the byte is stock's, so 0 and 1 reach the
+dip's floor at 2, F3X); it posts nothing. A vector all of whose feature
 sets carry bit 13 gains per step
     "B": {"L": [..], "R": [..]}            the levels each lens posted through the stock brightness entry during the
                                            step, in order (telemetry 43 counts them, 42 holds the last)
@@ -203,8 +204,8 @@ def run_lens(vec, lens):
             elif "brightness" in op:
                 # C4 (§8.10): both lenses' stock byte (0x20072DA8 + 1) set to n, as 0x0046C1C8 stores it; nothing posted
                 n = op["brightness"]
-                if len(op) != 1 or not isinstance(n, int) or isinstance(n, bool) or not 2 <= n <= 100 or n % 2:
-                    sys.exit(f"{vec['name']}: a brightness op is {{\"brightness\": n}}, n even in 2..100, got {op}")
+                if len(op) != 1 or not isinstance(n, int) or isinstance(n, bool) or not 0 <= n <= 255:
+                    sys.exit(f"{vec['name']}: a brightness op is {{\"brightness\": n}}, n a byte (0..255), got {op}")
                 lines.append(f"brightness {n}")
             elif "page" in op:
                 if op["page"] not in (True, False) or len(op) != 1:

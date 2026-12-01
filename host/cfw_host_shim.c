@@ -76,7 +76,7 @@
  *                    calls into the engine's three RTOS entry points and the last thread attribute block
  *   C4 F3 (Damage FIRMWARE.md §8.6, §8.10): the stock brightness entry's stand-in (0x00473FF7) answers "bright N" for
  *                    each level this lens posts, at the post; `brightness N` sets the stock byte (0x20072DA8 + 1, 50 at
- *                    start) and posts nothing; `stockgate N` sets the stock display thread's byte (0x20074F2C, 1 at start);
+ *                    start; any byte 0..255, F3X) and posts nothing; `stockgate N` sets the stock display thread's byte (0x20074F2C, 1 at start);
  *                    `pulsegen N` plants Pulse's generation byte (an odd one: a writer in the middle of a write);
  *                    `pulsetear` makes the next wake's two generation reads differ (a whole write lands between them);
  *                    `pulseposts N` plants telemetry 43's count (its u32 wrap);
@@ -785,8 +785,10 @@ int main(void) {
             os_null = (unsigned)strtoul(line + 8, 0, 10);
         } else if (!strncmp(line, "brightness ", 11)) {
             unsigned v = (unsigned)strtoul(line + 11, 0, 10);
-            if (v < 2u || v > 100u || (v & 1u)) { printf("error brightness %u: 2..100, even\n", v); continue; }
-            *(volatile uint8_t *)(uintptr_t)STOCK_BRIGHT_BYTE = (uint8_t)v;   /* C4 F3: as 0x0046C1C8 stores it; no post */
+            if (v > 255u) { printf("error brightness %u: a byte, 0..255\n", v); continue; }
+            /* C4 F3X (D18): any byte — the byte is stock's (0x0046C1C8 stores 2..100, even); 0 and 1 reach the dip's
+             * floor at 2 (FIRMWARE.md §8.6). No post. */
+            *(volatile uint8_t *)(uintptr_t)STOCK_BRIGHT_BYTE = (uint8_t)v;
         } else if (!strncmp(line, "stockgate ", 10)) {
             *(volatile uint8_t *)(uintptr_t)STOCK_GATE_BYTE = (uint8_t)strtoul(line + 10, 0, 10);
         } else if (!strncmp(line, "pulsegen ", 9)) {

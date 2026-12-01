@@ -928,6 +928,11 @@ def pulse_checks(check, kf):
                        "brightness 100", P(t0=0, depth=20, count=1), "tick 1332", "wake", "tick 1364", "wake"])
     check("a dip at 2 posts nothing (2 - 2/4·env stays 2), and a swell at 100 posts nothing (capped at 100)",
           per_wake(lines), [[], [], [], [], []])
+    for b in (0, 1):
+        lines = run(arm + [f"brightness {b}", P(depth=-20, count=1), "tick 1132", "wake", "tick 1164", "wake", "tick 1196",
+                           "wake", "tick 1300", "wake", "wake"])
+        check(f"F3X (V20): a dip with the stock byte at {b} (outside 2..100; the byte is stock's) is floored at 2: it posts 2"
+              f" once, holds it, then the restore posts {b} once at the end", per_wake(lines), [[2], [], [], [b], []])
     lines = run(arm + [P(), "wake", "tick 1050", "plan", "engslot 0 1 1040 34 10 1", "plan", "engslot 0 1 1050 100 10 1", "plan",
                        "engslot 0 0 0 0 0 0", "tick 1150", "plan"])
     check("W with a schedule (Pulse due at T0 1100): its part is the due time less the step's clock (50 at 1050); with a"
