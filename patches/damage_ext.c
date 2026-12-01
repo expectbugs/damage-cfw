@@ -156,6 +156,9 @@
  * ---- ANIM AF1 (Damage FIRMWARE.md §12.10) ------------------------------------------------------------------
  * Bit 14 FLOW (verb 7, the line profile, the vacate's `new` and its ramp, the later track that waits out the move) and
  * bit 15 the squeeze (SHRINK's carry, row profile and quiver), both gated by flag bit 6 EFFECTS: features 0xfdff.
+ *
+ * ---- ANIM AF2 (Damage FIRMWARE.md §12.6, §12.10) ------------------------------------------------------------------
+ * Bit 16 BURN (verb 8, the effect behind Fire), gated by flag bit 6 EFFECTS: features 0x1fdff.
  */
 
 #define DMG_CAPS_FIELD        110u
@@ -177,10 +180,11 @@
 #define DMG_FEATURE_PULSE     (1u << 13)     /* C4 F3: mode 26 sub 9, flag bit 7, telemetry 42-43 (FIRMWARE.md §8.6, §8.7) */
 #define DMG_FEATURE_FLOW      (1u << 14)     /* ANIM AF1: FLOW, the profile, the vacate, the waiting track (FIRMWARE.md §12.10) */
 #define DMG_FEATURE_SQUEEZE   (1u << 15)     /* ANIM AF1: SHRINK's carry, row profile and quiver (FIRMWARE.md §12.10) */
+#define DMG_FEATURE_BURN      (1u << 16)     /* ANIM AF2: BURN, verb 8 (FIRMWARE.md §12.6, §12.10) */
 #define DMG_FEATURES (DMG_FEATURE_TELEMETRY | DMG_FEATURE_FLAGS | DMG_FEATURE_PRESENTED | \
                       DMG_FEATURE_CACHEKEEP | DMG_FEATURE_SELFTEST | DMG_FEATURE_DRAW2 | DMG_FEATURE_LINK | \
                       DMG_FEATURE_ENGINE | DMG_FEATURE_RIDERS | DMG_FEATURE_BIND | DMG_FEATURE_EFFECTS | DMG_FEATURE_ROWS | \
-                      DMG_FEATURE_PULSE | DMG_FEATURE_FLOW | DMG_FEATURE_SQUEEZE)
+                      DMG_FEATURE_PULSE | DMG_FEATURE_FLOW | DMG_FEATURE_SQUEEZE | DMG_FEATURE_BURN)
 #define DMG_FLAG_PRESENTED    (1u << 0)
 #define DMG_FLAG_CACHE_KEEP   (1u << 1)
 #define DMG_FLAG_DRAW2        (1u << 2)      /* the v2 drawing ops answer */

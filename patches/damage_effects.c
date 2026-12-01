@@ -20,6 +20,11 @@
  * layer old; the line profile; FLOW (verb 7, kinds 0 and 4); SHRINK's carry, row profile and quiver and its column map;
  * the later track that waits out the move. The vacate reads only the shadow, so each verb's result at k stays a function
  * of (base, b, k) and the shadow at k: a fold needs no rule of its own.
+ *
+ * ANIM AF2 (FIRMWARE.md §12.6): BURN (verb 8) — the area burning away from its bottom up: below the fire §12.2's source,
+ * then the scorch band with its embers, the flame's tongues and the char band; above them nothing is painted (the panel
+ * keeps what the instance found there). Not in place: every pixel it paints is a function of the program, its
+ * parameters, the seed, the shadow and j, and its painted part only grows, so a fold needs no rule of its own.
  */
 
 struct damage_eval_s;
@@ -522,7 +527,59 @@ static __attribute__((noinline)) void damage_flow_new(customCfwContext *ctx, uin
     }
 }
 
-/* ---- the paint's entry for verbs 4, 5 and 7 (damage_motion_paint) --------------------------------------------------- */
+/* ---- BURN (§12.6) ---------------------------------------------------------------------------------------------------- */
+/* one pair of line λ: the whole byte, or its high nibble (the left pixel) on the last line of an odd Wa */
+static void damage_pair_put(uint8_t *d, uint8_t s, uint32_t nib) { *d = nib ? (uint8_t)((*d & 0x0Fu) | (s & 0xF0u)) : s; }
+
+/* Lines are column pairs (the left edge even: the values' 12), λ = (x - l) >> 1, NL = (Wa + 1) >> 1; rows count up from
+ * the area's bottom row, d = t + Ha - 1 - Y. At local step j, φ = ⌊j / fl⌋: line λ's burnt height h = y + ((dy·e + 2048)
+ * >> 12) + R(λ) (the ragged edge's P(λ); y, dy >= 0 and e 0..4096, so nothing wraps in 32 bits), its tongue T = the knots'
+ * T_κ = H3(σ, κ, φ) mod (Tmax + 1) at κ = λ / kw and κ + 1 interpolated (0 when Tmax is 0). From the bottom: below d < h - S
+ * §12.2's source (a level, or the shadow's pair in place through the ramp's table while j < r); scorch up to h, the
+ * ember level where H3(σ, 0x01000000 + ((Y - t) << 12) + λ, φ) & 0xFF falls under the density; flame up to h + T,
+ * (hot·(T - u) + tip·u) / T at u = d - h; char up to h + Tmax; above it nothing. Each line's h and T are worked out as the
+ * line is reached (no scratch), a knot's T once a knot. Divisions: by kw only when Tmax >= 1 (kw >= 1: the values' 12),
+ * by T only inside the flame band (T >= 1 there), by fl >= 1 (12). */
+static __attribute__((noinline)) void damage_burn(customCfwContext *ctx, uint8_t *fb, const uint8_t *shadow, const damage_track *tr,
+                                                  uint32_t lens, const struct damage_eval_s *e, uint32_t tag) {
+    const damage_seg *g = &e->g;
+    const uint16_t *a = tr->area[lens];
+    uint32_t l = a[0], t = a[1], Wa = a[2], Ha = a[3], j = e->j, NL = (Wa + 1u) >> 1;
+    uint32_t sigma = (uint32_t)g->h0 ^ ((g->opt & 0x80u) ? tag : 0u);                 /* §7.2's seed: h0, the tag by opt bit 7 */
+    uint32_t Tmax = g->aux0 & 0xFFu, kw = (uint32_t)g->aux0 >> 8, S = g->aux1 & 0xFFu, phi = j / ((uint32_t)g->aux1 >> 8);
+    uint32_t hot = g->w0 & 15u, tip = (g->w0 >> 4) & 15u, dens = g->w1 & 0xFFu;
+    uint8_t scorch = (uint8_t)(((g->w0 >> 8) & 15u) * 0x11u), ember = (uint8_t)((g->w0 >> 12) * 0x11u), chr = (uint8_t)(((g->w1 >> 8) & 15u) * 0x11u);
+    uint32_t H = (uint32_t)g->y + (uint32_t)damage_mul12(g->dy, damage_motion_E(ctx->texture_cache, g, j));
+    damage_vac V;
+    damage_vac_of(g, shadow, a, j, ctx->eng_rowbuf, &V);       /* the below source; its ramp's table in the row buffer */
+    uint8_t lv = (uint8_t)(V.v * 0x11u);
+    uint32_t kap = 0, T0 = 0, T1 = 0;                          /* the knots κ and κ + 1 the walk across the lines has reached */
+    if (Tmax != 0u) { T0 = damage_H3(sigma, 0u, phi) % (Tmax + 1u); T1 = damage_H3(sigma, 1u, phi) % (Tmax + 1u); }
+    for (uint32_t lam = 0; lam < NL; lam++) {
+        uint32_t h = H + damage_profile_P(ctx, g->h1, lam, NL), T = 0;
+        if (Tmax != 0u) {
+            uint32_t k = lam / kw, nu = lam - k * kw;
+            if (k != kap) { kap = k; T0 = T1; T1 = damage_H3(sigma, k + 1u, phi) % (Tmax + 1u); }   /* k rises by one at a time */
+            T = (T0 * (kw - nu) + T1 * nu) / kw;
+        }
+        uint32_t c3 = h + Tmax < Ha ? h + Tmax : Ha, c2 = h + T < c3 ? h + T : c3, c1 = h < c3 ? h : c3;   /* the bands' tops */
+        uint32_t c0 = h - (S < h ? S : h), nib = 2u * lam + 1u >= Wa, d = 0;
+        uint32_t o = (t + Ha - 1u) * DMG_STRIDE + (l >> 1) + lam;                     /* row d = 0, the area's bottom row */
+        if (c0 > c3) c0 = c3;
+        for (; d < c0; d++, o -= DMG_STRIDE) {                   /* below: the source (§12.2), never through G */
+            uint8_t s = lv;
+            if (V.v > 15u) { s = shadow ? shadow[o] : 0u; if (V.bt) s = V.bt[s]; }
+            damage_pair_put(fb + o, s, nib);
+        }
+        for (; d < c1; d++, o -= DMG_STRIDE)                     /* scorch, an ember where the hash falls under the density */
+            damage_pair_put(fb + o, (damage_H3(sigma, 0x01000000u + ((Ha - 1u - d) << 12) + lam, phi) & 0xFFu) < dens ? ember : scorch, nib);
+        for (; d < c2; d++, o -= DMG_STRIDE)                     /* flame: hot at its foot, tip at its top */
+            damage_pair_put(fb + o, (uint8_t)(((hot * (T - (d - h)) + tip * (d - h)) / T) * 0x11u), nib);
+        for (; d < c3; d++, o -= DMG_STRIDE) damage_pair_put(fb + o, chr, nib);   /* char */
+    }
+}
+
+/* ---- the paint's entry for verbs 4, 5, 7 and 8 (damage_motion_paint) ------------------------------------------------ */
 /* Track t of instance `in` at step k (b = in->d, the step its owned rect holds, §7.2). The in-place verbs run only in OWN
  * programs and only in the copy hook (an OWN program writes no END); layer new reads the live shadow (0: not drawn). */
 static __attribute__((noinline)) void damage_effects_paint(customCfwContext *ctx, damage_instance *in, uint8_t *buf, const uint8_t *shadow, uint32_t t,
@@ -538,6 +595,7 @@ static __attribute__((noinline)) void damage_effects_paint(customCfwContext *ctx
         if (shadow) damage_flow_new(ctx, buf, shadow, tr, lens, e);
         return;
     }
+    if (e->g.verb == DMG_VERB_BURN) { damage_burn(ctx, buf, shadow, tr, lens, e, in->tag); return; }   /* AF2: not in place */
     damage_mover m;
     if (!damage_mover_of(ctx, in, t, &m)) return;
     uint32_t b = in->d;
@@ -582,10 +640,18 @@ static int damage_vacate_ok(uint32_t src, uint32_t n, uint32_t attached) {
     return (v == DMG_VAC_NEW || (attached && v == DMG_VAC_ATT)) && r <= n;
 }
 
-/* PIECES', SHRINK's and (AF1) FLOW's values after substitution (12, §7.4, §7.5, §12.4, §12.5, in §12.9's order) — one line each. */
+/* PIECES', SHRINK's, (AF1) FLOW's and (AF2) BURN's values after substitution (12, §7.4, §7.5, §12.4, §12.5, in §12.9's order) — one line each. */
 static int damage_effects_values(customCfwContext *ctx, const damage_instance *in, uint32_t t, const damage_seg *g) {
     const damage_track *tr = &in->track[t];
     uint32_t gw = g->aux0 & 0xFFu, gh = g->aux0 >> 8, model = g->aux1 & 3u, stagger = g->aux1 >> 8;
+    if (g->verb == DMG_VERB_BURN) {                                                  /* ANIM AF2 (§12.6, §12.9) */
+        if (g->y < 0 || g->dy < 0) return 0;                                         /* H0 and D >= 0 (as s16) */
+        if ((g->aux0 & 0xFFu) != 0u && (g->aux0 >> 8) == 0u) return 0;               /* kw >= 1 when Tmax >= 1 */
+        if ((g->aux1 >> 8) == 0u) return 0;                                          /* fl >= 1 */
+        if ((tr->area[0][0] | tr->area[1][0]) & 1u) return 0;                        /* every rect's left edge even */
+        if (!damage_vacate_ok(g->src, g->steps, 0u)) return 0;                       /* below: a level, or 0x10 with r <= n */
+        return 1;
+    }
     if (g->verb == DMG_VERB_FLOW) {
         uint32_t axisH = g->aux0 & 1u, old = g->kind == DMG_SRC_RECORD;
         if (axisH && old) return 0;                                                  /* kind 0: axis V only */

@@ -519,7 +519,8 @@ typedef struct {
     uint8_t  disp_stack_seen, disp_spare;
     uint8_t  eng_rowbuf[320];               /* the 320-B row buffer (a 640-px row): PIECES layer old and SHRINK (a source row before it is
                                              * overwritten), the fast DRAW path's scaled draw (a decoded source row); AF1: the
-                                             * vacate ramp's 256-B byte table SHRINK (after its rows) and FLOW old build in it */
+                                             * vacate ramp's 256-B byte table SHRINK (after its rows), FLOW old and (AF2) BURN
+                                             * build in it */
     damage_piece_cols eng_piece[DMG_PIECES_GW_MAX];   /* C3 X2: PIECES layer old's pieces of one band, worked out once a band
                                              * and read by every destination row of it (384 B a lens; written and read inside
                                              * one damage_pieces_old call, under the engine word; nothing outlives the call) */
