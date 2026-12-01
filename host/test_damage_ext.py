@@ -5874,6 +5874,15 @@ def af2_refusal_checks(check, kf):
         segs = ([seg2(WAIT, pre)] if pre else []) + [_burn(n, **kw)] + ([seg2(WAIT, post)] if post else [])
         return prog2(track(segs, back, area, areaR=areaR, perlens=perlens), flags=flags)
     RV = seg2(REVEAL, 4, kind=3, src=5, dxL=10, dxR=10, dy=10)                 # a REVEAL of a level (§5.4), ease linear
+    # first, and with nothing painted: the values' kw and fl, decided at a PLAY-AFTER behind a drawing out half (its own present
+    # draws nothing of it) — with either check removed the taken program's first paint divides by 0, so the comparison here
+    # fails before any paint of it ends the harness
+    def after_r(pr):
+        out = prog2(track([seg2(FILL, 3, kind=9)], 9, A), flags=OWN)
+        lines = run(setup + [m19(16, out), m19(64, pr), "tick 1000", play(0, prog4=16), "tick 1010", play_after(1, 0, prog4=64), "dmg"])
+        return dmg(lines)["refReason"] if rcs(lines)[-1] else 0
+    check("BURN: kw 0 with Tmax 1 12, fl 0 12 — decided at a PLAY-AFTER behind a drawing out half, nothing of it painted; kw 0"
+          " with Tmax 0 taken", [after_r(B(kwd=0, Tmax=1)), after_r(B(fl=0)), after_r(B(kwd=0, Tmax=0))], [12, 12, 0])
     cases = [
         ("BURN taken: the base program, over a level backdrop, between WAITs, opt bit 7, LAND, y = dy = 32,767",
          [B(), B(back=3), B(pre=2, post=1), B(opt=0x80), B(flags=OWN | LAND), B(y=32767, dy=32767)], [0] * 6),
@@ -5887,7 +5896,7 @@ def af2_refusal_checks(check, kf):
         ("BURN without OWN 5", [B(flags=0)], [5]),
         ("a falling ease 5 — under a none backdrop and under a level one; a table with a hold, ease 0 and 1 taken",
          [B(ease=2, table=TAB4), B(back=3, ease=2, table=TAB4), B(ease=2, table=TAB4 + 8), B(ease=1)], [5, 5, 0, 0]),
-        ("the ragged edge: n 129 5, the record past the cache 5", [B(h1=1050), B(h1=0x3FFF)], [5, 5]),
+        ("the ragged edge: n 129 5", [B(h1=1050)], [5]),
         ("the none-backdrop rule: two BURN segments in a track 2, a BURN and a REVEAL 2; two BURNs over a level backdrop taken",
          [prog2(track([_burn(3), seg2(WAIT, 1), _burn(3)], NONE, A), flags=OWN),
           prog2(track([_burn(3), RV], NONE, A), flags=OWN),
@@ -5918,6 +5927,8 @@ def af2_refusal_checks(check, kf):
     commit_r = (rcs(lines)[-1], dmg(lines)["refReason"])
     check("BURN without OWN: a SET 5, a fire 5 (outcome 2), a COMMIT 5",
           (set_r, fire_r, commit_r), ((-1, 5), [applied(1, RING, UP, 2000, reason=5, outcome=2).split()[3]], (-1, 5)))
+    # last, in a run of its own: with the edge's checks removed the PLAY is taken and its paint reads past the cache
+    check("BURN: the ragged edge's record past the cache 5", plays([B(h1=0x3FFF)]), [5])
 
 def af2_budget_checks(check, kf):
     print("-- AF2: BURN's step budget term (§12.9): 3·A + 10·Wa·min(S + Tmax, Ha) + 64·(NL + ⌈NL / kw⌉ + 1), kw read as 1"
