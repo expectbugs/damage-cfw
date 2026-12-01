@@ -4426,7 +4426,10 @@ def rows_model(base, area, X, Y, lvl, n, pitch, ring, entries, aux0, m, recs, pi
                role=0, N=0, seed=0, steps=1, step=0, alpha=(), box=False):
     """§8.4-§8.5's draw at one step on one lens: recs maps an entry's off4 to (top, h, items), pieces a PIECE's off4 to
     (w, h, pixels); the glyphs are GLYPHS_DEF's. C4 F2, the roles: role 1 or 2 with N noise steps of `steps`, the seed (h0,
-    the tag mixed in by the caller), local step `step`, the alphabet's codes and `box`. Returns (the picture, the rows past
+    the tag mixed in by the caller), local step `step`, the alphabet's codes and `box`. C4 F2X (§8.5 as C0R wrote it): the
+    key is the place, κ = (i << 16) | j with i the band's index in the segment (never the table row q), and one schedule
+    runs in two halves split at h = s + ⌈N/2⌉ — role 1 its code for t < s, the noise for s <= t < h, nothing after; role 2
+    nothing for t < h, the noise for h <= t < s + N, its code after; `box` for t < h. Returns (the picture, the rows past
     the cull)."""
     l, t, w, h = area
     out, painted = dict(base), 0
@@ -4461,14 +4464,16 @@ def rows_model(base, area, X, Y, lvl, n, pitch, ring, entries, aux0, m, recs, pi
             p = x
             for c, adv in gl:
                 show = c
-                if role and c not in (0, 32):                              # κ = (q << 16) | j, s = 1 + H2 mod (n - N)
-                    kap = (q << 16) | j
+                if role and c not in (0, 32):                              # κ = (i << 16) | j, the place; s = 1 + H2 mod (n - N)
+                    kap = (i << 16) | j
                     s = 1 + H2(seed, kap) % (steps - N)
-                    if box and step < s + N and adv > 0:                   # by phase: a noise 32 keeps its box
+                    sp = s + (N + 1) // 2                                  # h: role 1 takes ⌈N/2⌉ noise steps, role 2 ⌊N/2⌋
+                    if box and step < sp and adv > 0:                      # by phase: a noise 32 keeps its box
                         for yy in range(oy + top, oy + top + bh):
                             for xx in range(X + p, X + p + adv): put(xx, yy, 0)
-                    show = ((c if role == 1 else 0) if step < s else alpha[H3(seed, kap, step) % len(alpha)] if step < s + N
-                            else (0 if role == 1 else c))
+                    noise = lambda: alpha[H3(seed, kap, step) % len(alpha)]
+                    if role == 1: show = c if step < s else noise() if step < sp else 0
+                    else: show = 0 if step < sp else noise() if step < s + N else c
                 if show not in (0, 32):
                     gw, gh = GLYPHS_DEF[show]
                     for k, v in enumerate(glyph_pixels(show)):
@@ -4820,7 +4825,7 @@ def c4_rows_checks(check, kf):
 
 def c4_roles_checks(check, kf):
     import random
-    print("-- C4 F2: Scramble's roles on ROWS (§8.4, §8.5) — the schedule κ = (q << 16) | j, the phases, the noise, PIECE and"
+    print("-- C4 F2: Scramble's roles on ROWS (§8.4, §8.5) — the schedule κ = (i << 16) | j, the phases, the noise, PIECE and"
           " FILL per role, `box`; the alphabet's field rules, walk, read range and budget")
     ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS
     lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf]
@@ -4906,13 +4911,15 @@ def c4_roles_checks(check, kf):
         lines, pics = plays(cmds, pr, n, A)
         res.append((rcs(lines)[-1], pics == model(A, 46, 42, ents, -1, 5, 1, 12, [(role, 3, 0x77, ALA, False)], n)))
     one = {REC4[0]: recs[REC4[0]]}
-    def row_pics(q):
-        return [flat(rows_model({(40 + c, 40 + r): 3 for r in range(20) for c in range(200)}, (40, 40, 200, 20), 46, 42, 15, 3, 12,
-                                0, [REC4[0]] * 3, q, 1, one, pieces, role=1, N=3, seed=0x77, steps=n, step=k, alpha=ALA)[0],
-                     (40, 40, 200, 20)) for k in range(1, n + 1)]
-    check("a RING table naming one record at rows 0 and 1, rows from aux0 -1 (q 2, 0, 1, 2, 0; κ's q after the wrap), roles 1"
-          " and 2: every step equals the text's; and (the model) the record at q 0 and at q 1 shows different schedules",
-          (res, row_pics(0) != row_pics(1)), ([(0, True), (0, True)], True))
+    def row_pics(q, band):
+        ar = (40, 40, 200, 32)
+        pics = [rows_model({(40 + c, 40 + r): 3 for r in range(32) for c in range(200)}, ar, 46, 42, 15, 3, 12, 0, [REC4[0]] * 3, q,
+                           2, one, pieces, role=1, N=3, seed=0x77, steps=n, step=k, alpha=ALA)[0] for k in range(1, n + 1)]
+        return [[pic[(40 + c, 41 + 12 * band + r)] for r in range(11) for c in range(200)] for pic in pics]
+    check("a RING table naming one record at rows 0 and 1, rows from aux0 -1 (q 2, 0, 1, 2, 0: the key is the band's index,"
+          " never q), roles 1 and 2: every step equals the text's; and (the model) the record at bands 0 and 1 shows two"
+          " schedules, and at band 0 read from table row 0 and from row 1 one schedule",
+          (res, row_pics(0, 0) != row_pics(0, 1), row_pics(0, 0) == row_pics(1, 0)), ([(0, True), (0, True)], True, True))
 
     # `box`: the leaving rows (role 1, box) drawn over the arriving ones (role 2) at the same place, a per-lens track's
     # right lens, the level eased 15 -> 5 (the box is 0 at every level), the last row cut by the area, with and without box
@@ -5077,6 +5084,112 @@ def c4_roles_checks(check, kf):
           " Lg and g over the RUN's 70): at the cap taken with the text's C, one FILL pixel more 12",
           [(g[0], g[1], g[2]) for g in got], [(0, 8000000, 8000000), (12, 8000001, None), (0, 8000000, 8000000), (12, 8000001, None)])
 
+
+def c4_place_checks(check, kf):
+    """C4 F2X (§8.5 as C0R wrote it): one schedule a place. Two rows of different lengths and pens over one area — the
+    arriving track (role 2, backdrop 3) drawn first, the leaving track (role 1, backdrop none) over it — on a RING table,
+    the arriving segment's first row wrapping (aux0 -2: table rows 2, 3), so every band's table row differs from its index.
+    The pens keep each glyph's ink apart: the leaving rows' glyphs at 16·s, the arriving rows' at 16·s + 8, each at most 7
+    wide, so the column 16·s + 7 is inked by no glyph and shows a leaving glyph's box alone. A glyph is "drawn" at a step
+    when its 7 columns by the band hold a pixel other than 0 and 3 (alphabet A: no noise 32). Each play is also compared
+    with the model (rows_model) pixel for pixel."""
+    print("-- C4 F2X: one schedule a place (§8.5): κ = (i << 16) | j, the split at h = s + ⌈N/2⌉, a glyph with no partner,"
+          " a role with no partner segment, `box` for t < h")
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf]
+    writes, F4, AA, AB = glyphs_setup()
+    ALA = [65, 66, 67, 68, 69, 70]
+    RT4, R4 = 20480 // 4, [(21504 + 192 * q) // 4 for q in range(4)]
+    A, X, Y, PITCH = (40, 40, 240, 40), 40, 42, 12
+    # (slot, code) a row: the leaving rows (bands 0, 1) at table rows 0, 1, the arriving ones at 2, 3. Band 0: the leaving row
+    # longer, a 32 against a glyph; band 1: the arriving row longer, a 0 and a 32 against glyphs. Pens differ at most places.
+    ROWS = {0: [(0, 65), (1, 66), (2, 32), (4, 68), (5, 69), (7, 70), (8, 65)],
+            1: [(0, 67), (1, 0), (2, 69), (3, 66)],
+            2: [(0, 70), (2, 65), (3, 66), (4, 67)],
+            3: [(0, 68), (1, 65), (3, 70), (4, 32), (6, 67), (7, 69)]}
+    def items(q):
+        sl, off = ROWS[q], (0 if q < 2 else 8)
+        gl = [(c, 16 * ((sl[k + 1][0] if k + 1 < len(sl) else sl[k][0] + 1) - sl[k][0])) for k, (_, c) in enumerate(sl)]
+        return [("run", 15, F4, 16 * sl[0][0] + off, 1, gl)]
+    recs = {R4[q]: (-1, 11, items(q)) for q in range(4)}
+    cmds = lease + writes + [m19(r, _rrec(*recs[r])) for r in R4] + [m19(RT4, _rt(R4, PITCH, flags=1, a4=AA))]
+    def SEG(n, aux0, role, N, opt=0, h0=0x2C4F):
+        return seg2(GLYPHS, n, kind=2, src=RT4, lvl0=15, lvl1=15, aux0=aux0 & 0xFFFF, aux1=2 | (role << 8), h1=N, opt=opt, h0=h0,
+                    xL=X, y=Y)
+    def plays(pr, n, tag):
+        rd = "fpx %d %d %d %d" % A
+        lines = run(cmds + [m19(16, pr), "tick 1000", play(0, tag=tag), rd] +
+                    [x for j in range(1, n) for x in (f"tick {1000 + 34 * j}", "wake", rd)] + ["dmg"])
+        pics = [[int(ch, 16) for ch in l.split()[1]] for l in lines if l.startswith("fpx ")]
+        return rcs(lines)[-1], pics
+    def px(pic, x, y): return pic[(y - A[1]) * A[2] + (x - A[0])]
+    def drawn(pic, band, x0):
+        return any(px(pic, X + x0 + c, Y + PITCH * band + r) not in (0, 3) for r in range(-1, 10) for c in range(7))
+    def boxed(pic, band, slot): return px(pic, X + 16 * slot + 7, Y + PITCH * band + 3) == 0
+    def places(band, q_out, q_in):
+        o, a = ROWS[q_out] if q_out is not None else [], ROWS[q_in] if q_in is not None else []
+        return [(j, o[j] if j < len(o) else None, a[j] if j < len(a) else None) for j in range(max(len(o), len(a)))]
+    def glyph(e): return e is not None and e[1] not in (0, 32)
+    def model(n, N, seed, layers):
+        out = []
+        for t in range(1, n + 1):
+            pic = {(A[0] + c, A[1] + r): 3 for r in range(A[3]) for c in range(A[2])}
+            for role, aux0, bx in layers:
+                pic, _ = rows_model(pic, A, X, Y, 15, 4, PITCH, 1, R4, aux0, 2, recs, {}, role=role, N=N, seed=seed, steps=n,
+                                    step=t, alpha=ALA, box=bx)
+            out.append([pic[(A[0] + c, A[1] + r)] for r in range(A[3]) for c in range(A[2])])
+        return out
+    def h_of(seed, n, N, band, j): return 1 + H2(seed, (band << 16) | j) % (n - N) + (N + 1) // 2
+    # each case: (n, N, opt, tag). N 3 (odd: the split), N 4 (even), N 1 (role 1 alone draws the noise), opt bit 7 with a tag
+    CASES = [(12, 3, 0, 0x1234), (12, 4, 0, 0x1234), (12, 1, 0, 0x1234), (11, 5, 0x80, 0x6D2B)]
+    pair_bad, lone_bad, alone_bad, box_bad, mres, pairs, lones = [], [], [], [], [], 0, 0
+    for n, N, opt, tag in CASES:
+        seed = 0x2C4F ^ (tag if opt & 0x80 else 0)
+        for bx in (False, True):
+            pr = prog2(track([SEG(n, -2, 2, N, opt)], 3, A), track([SEG(n, 0, 1, N, opt | (8 if bx else 0))], 0xFF, A))
+            rc, pics = plays(pr, n, tag)
+            mres.append((rc, pics == model(n, N, seed, [(2, -2, False), (1, 0, bx)])))
+            for t in range(1, n + 1):
+                pic = pics[t - 1] if len(pics) == n else [3] * (A[2] * A[3])
+                for band in (0, 1):
+                    for j, o, a in places(band, band, band + 2):
+                        h = h_of(seed, n, N, band, j)
+                        go = drawn(pic, band, 16 * o[0]) if glyph(o) else False
+                        if glyph(o) and bx and boxed(pic, band, o[0]) != (t < h): box_bad.append((n, N, t, band, j))
+                        if bx: continue
+                        ga = drawn(pic, band, 16 * a[0] + 8) if glyph(a) else False
+                        if glyph(o) and glyph(a):
+                            pairs += 1
+                            if go + ga != 1 or go != (t < h): pair_bad.append((n, N, t, band, j, go, ga))
+                        elif glyph(o) or glyph(a):
+                            lones += 1
+                            if go != (glyph(o) and t < h) or ga != (glyph(a) and t >= h): lone_bad.append((n, N, t, band, j, go, ga))
+        # each role alone over the area (its own track, backdrop 3): every glyph runs its own half
+        for role, aux0, bx in ((1, 0, False), (1, 0, True), (2, -2, False)):
+            pr = prog2(track([SEG(n, aux0, role, N, opt | (8 if bx else 0))], 3, A))
+            rc, pics = plays(pr, n, tag)
+            mres.append((rc, pics == model(n, N, seed, [(role, aux0, bx)])))
+            for t in range(1, n + 1):
+                pic = pics[t - 1] if len(pics) == n else [3] * (A[2] * A[3])
+                for band in (0, 1):
+                    for j, e in enumerate(ROWS[band if role == 1 else band + 2]):
+                        if not glyph(e): continue
+                        h = h_of(seed, n, N, band, j)
+                        g = drawn(pic, band, 16 * e[0] + (0 if role == 1 else 8))
+                        if g != ((t < h) if role == 1 else (t >= h)): alone_bad.append((role, n, N, t, band, j, g))
+                        if bx and boxed(pic, band, e[0]) != (t < h): box_bad.append(("alone", n, N, t, band, j))
+    check("one schedule a place: two rows of different lengths and pens over one area (the arriving track first, the leaving"
+          " track over it; RING, first rows 0 and -2), N 3, 4, 1 and 5 with opt bit 7 and a tag: at every step and place where"
+          " both have a glyph exactly one is drawn, the leaving one for t < h = s + ⌈N/2⌉ with κ = (band << 16) | j"
+          " (%d step-places)" % pairs, pair_bad[:6], [])
+    check("a glyph with no partner (the other row shorter, or a 0 or 32 at its place): the leaving one drawn for t < h alone,"
+          " the arriving one from h alone (%d step-places)" % lones, lone_bad[:6], [])
+    check("a role with no partner segment (role 1 alone, with and without box; role 2 alone; each over a level-3 backdrop): each"
+          " glyph runs its own half — role 1 drawn for t < h, role 2 from h", alone_bad[:6], [])
+    check("`box` with the place's phases: the leaving glyph's box (its pen's column 7, inked by no glyph) is filled for t < h"
+          " and not from h — over the arriving track and alone", box_bad[:6], [])
+    check("every play of this group (%d) taken and equal to the text's draw (rows_model) at every step" % len(mres), mres,
+          [(0, True)] * len(mres))
 
 def main():
     run_vectors.build()
@@ -5664,6 +5777,7 @@ def main():
     c4_walk_checks(check, kf)
     c4_rows_checks(check, kf)
     c4_roles_checks(check, kf)
+    c4_place_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
