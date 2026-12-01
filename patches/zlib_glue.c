@@ -392,8 +392,11 @@ static int image_worker(void *state_, uint8_t *src, uint32_t srclen) {
          * shadow — a batch refused part-way, a queue call that failed — is not on the panel.
          * The next hinted present (mode 24) would send only its own rows and leave those
          * changes off the panel, so the panel counts as stale until a full refresh sends the
-         * whole frame again (2026-09-15, second review). */
-        ctx->dmg_panel_stale = 1;
+         * whole frame again (2026-09-15, second review). Damage C4 F3X: an accepted top-level
+         * PULSE changed nothing in the shadow and asks for no present (§8.6), so the mark stays
+         * as it was and the next present's hint stands; a refused one is marked as every
+         * refused gated message is. */
+        if (!rl.draws_nothing) ctx->dmg_panel_stale = 1;
         FW_DISPLAY_SIGNAL();
     }
     if (ctx) ctx->last_worker_us = us;

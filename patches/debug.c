@@ -115,6 +115,7 @@ static void rl_init(cfw_rectlist *rl) {
     rl->direct_submitted = 0;
     rl->clip_on = 0;
     rl->hint_on = 0;
+    rl->draws_nothing = 0;
     rl->clip_l = rl->clip_t = rl->clip_r = rl->clip_b = 0;
     rl->hint_y0 = rl->hint_y1 = 0;
 }

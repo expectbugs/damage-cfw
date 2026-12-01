@@ -1046,6 +1046,20 @@ def pulse_checks(check, kf):
     check("a disarm mid-schedule (bit 7 cleared) ends nothing: it plays on to its end",
           (per_wake(lines), ps(lines)[-1][0]), ([[55], [60], [50]], 2))
 
+    print("-- C4 F3X: an accepted top-level PULSE draws nothing, so it leaves the panel-stale mark as it was (D18)")
+    hinted = "msg " + batch_hex(bytes([21]) + rect(0, 0, 8, 2) + bytes([3]), bytes([24, 0, 0, 1, 0]))
+    def paths(lines): return [dmg([l])["lastPath"] for l in lines if l.startswith("dmg ")]
+    lines = run(arm + [hinted, "dmg", hinted, "dmg", P(), hinted, "dmg", P(count=0), hinted, "dmg"])
+    check("a PULSE (count 2, then count 0) between hinted batches: each next hinted present keeps its hint (rows, 1)",
+          (rcs(lines)[-6:], paths(lines)[1:]), ([0, 0, 0, 0, 0, 0], [1, 1, 1]))
+    lines = run(arm + [hinted, "dmg", hinted, "dmg", "msg " + batch_hex(pulse(), bytes([24, 0, 0, 1, 0])), "dmg", hinted, "dmg"])
+    check("inside a batch the PULSE rides the batch's own present, which keeps the batch's hint, and the next hinted present"
+          " keeps its own (the batch path presents; nothing marks)", (rcs(lines)[-3:], paths(lines)[1:]), ([0, 0, 0], [1, 1, 1]))
+    lines = run(arm + [hinted, "dmg", hinted, "dmg", P(depth=0), hinted, "dmg", hinted, "dmg"])
+    check("a refused PULSE (12) is a gated message that ended without presenting: the panel is marked stale as for every"
+          " other refused mode-26 message, so the next hinted present goes whole (0) and the one after keeps its hint",
+          (rcs(lines)[-3:], paths(lines)[1:]), ([-1, 0, 0], [1, 0, 1]))
+
 def inst_checks(check, kf):
     REC = bytes([8, 0, 4, 0, 0xFF, 0xFF, 0x2F])                       # an 8x4 v2 record of level 15 at off4 4
     P1 = prog(track([seg(FILL, 4, kind=5)], 2, (10, 10, 20, 8)),

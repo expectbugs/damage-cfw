@@ -1832,7 +1832,11 @@ static int damage_op_motion(uint8_t *state, const uint8_t *src, uint32_t srclen,
     if (m.sub == DMG_MOTION_COMMIT) damage_motion_commit(ctx, shadow, &m, rl);
     else if (m.sub == DMG_MOTION_DISCARD) damage_motion_discard(ctx, &m);
     else if (m.sub == DMG_MOTION_SETTLE) show = damage_motion_settle(ctx, &m);
-    else if (m.sub == DMG_MOTION_PULSE) { damage_pulse_take(ctx, src); show = 0; }   /* C4 F3: no present (§8.6) */
+    else if (m.sub == DMG_MOTION_PULSE) {                   /* C4 F3: no present (§8.6); F3X: at the top level, no stale mark */
+        damage_pulse_take(ctx, src);
+        show = 0;
+        if (present) rl->draws_nothing = 1;
+    }
     else damage_motion_apply(ctx, shadow, &m, rl);
     damage_engine_letdown(ctx);
     /* a PLAY or RETARGET opened an instance: the thread replans whether or not this message's own present
