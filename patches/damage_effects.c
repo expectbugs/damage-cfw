@@ -373,6 +373,8 @@ static void damage_shrink_row(uint8_t *d, const uint8_t *src, const uint16_t *po
 #ifdef CFW_HOST
 volatile uint32_t host_shrink_old;      /* AF1: the twice-run's door — 1: C3's pixel-at-a-time writer for the kept columns
                                          * (a width-scaling SHRINK without a row profile); the map otherwise */
+static uint8_t host_col_marks[2][80];   /* AF1X: the door's kept-column marks at k and b (640 bits each), the host's own
+                                         * storage: the glasses' context holds no column marks */
 /* C3's writer, kept for the twice-run and the differential: kept-column marks at Wk and Wb, a pixel at a time */
 static void damage_shrink_row_px(uint8_t *fb, int32_t Y, const uint8_t *src, const uint8_t *ck, const uint8_t *cb, int32_t l,
                                  int32_t Wa, int32_t k0, int32_t b0, const uint8_t *G16) {
@@ -412,7 +414,7 @@ static __attribute__((noinline)) void damage_shrink(customCfwContext *ctx, uint8
     for (uint32_t v = 0; v < 16u; v++) G16[v] = (uint8_t)(bt[v] & 0x0Fu);
 #ifdef CFW_HOST
     uint32_t old = host_shrink_old && wide && !(g->opt & DMG_SHRINK_PROFILE);
-    if (old) { damage_drop_mark((uint32_t)Wa, (uint32_t)Wk, ctx->eng_marks[2]); damage_drop_mark((uint32_t)Wa, (uint32_t)Wb, ctx->eng_marks[3]); }
+    if (old) { damage_drop_mark((uint32_t)Wa, (uint32_t)Wk, host_col_marks[0]); damage_drop_mark((uint32_t)Wa, (uint32_t)Wb, host_col_marks[1]); }
 #endif
     for (uint32_t pass = 0; pass < 2u; pass++) {
         int32_t nk = 0, nb = 0;                                /* ranks among the kept rows, counted from the pass's end */
@@ -429,7 +431,7 @@ static __attribute__((noinline)) void damage_shrink(customCfwContext *ctx, uint8
             int32_t Wkr = damage_shrink_wr(ctx, g, Wk, D, Wa, Ha), Wbr = damage_shrink_wr(ctx, g, Wb, D, Wa, Ha);   /* D = S here */
             int32_t k0 = damage_shrink_at(ah, Wa, Wkr), b0 = damage_shrink_at(ah, Wa, Wbr);
 #ifdef CFW_HOST
-            if (old) { damage_shrink_row_px(fb, t + D, rowbuf, ctx->eng_marks[2], ctx->eng_marks[3], l, Wa, k0, b0, G16); continue; }
+            if (old) { damage_shrink_row_px(fb, t + D, rowbuf, host_col_marks[0], host_col_marks[1], l, Wa, k0, b0, G16); continue; }
 #endif
             damage_shrink_row(d, rowbuf, ctx->eng_scratch16, l, Wa, Wkr, Wbr, k0, b0, G16);
         }

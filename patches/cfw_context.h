@@ -509,8 +509,8 @@ typedef struct {
      * the display task's 2 KiB stack (tools/verify.py step 7). Used only by the holder of the engine word — the copy hook's
      * steps, or a PLAY's or RETARGET's END paint on the ui_task — and by one draw at a time inside it (the tracks of one
      * present are drawn in turn), so no two users meet. */
-    uint8_t  eng_marks[4][80];              /* SHRINK's kept-index marks (rows at k and b, columns at k and b; 640 bits each);
-                                             * PIECES layer old's done-row mark (eng_marks[0]) */
+    uint8_t  eng_marks[2][80];              /* SHRINK's kept-row marks at k and b (640 bits each); PIECES layer old's done-row
+                                             * mark (eng_marks[0]) */
     damage_glyph_font eng_glyph[DMG_GLYPH_FONTS];   /* GLYPHS' walk (F4, F5): the fonts met in this walk, the codes walked
                                              * and each one's RLE length (the budget's Lg) — each (font, code) once a walk */
     damage_eval eng_eval;                   /* the paint's track state (100 B), one track at a time (C3 F5) */
@@ -518,7 +518,8 @@ typedef struct {
                                              * the display task itself at each refresh while EFFECTS is armed (telemetry 41) */
     uint8_t  disp_stack_seen, disp_spare;
     uint8_t  eng_rowbuf[320];               /* the 320-B row buffer (a 640-px row): PIECES layer old and SHRINK (a source row before it is
-                                             * overwritten), the fast DRAW path's scaled draw (a decoded source row) */
+                                             * overwritten), the fast DRAW path's scaled draw (a decoded source row); AF1: the
+                                             * vacate ramp's 256-B byte table SHRINK (after its rows) and FLOW old build in it */
     damage_piece_cols eng_piece[DMG_PIECES_GW_MAX];   /* C3 X2: PIECES layer old's pieces of one band, worked out once a band
                                              * and read by every destination row of it (384 B a lens; written and read inside
                                              * one damage_pieces_old call, under the engine word; nothing outlives the call) */
