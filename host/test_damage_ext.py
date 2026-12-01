@@ -37,9 +37,10 @@ FC_RELEASE = bytes([0x08, 1, 0x10, 0]) + ldelim(101, b"FC" + bytes([1, 6, 1, 0])
 OP_TELEMETRY, OP_FLAGS_SET, OP_FLAGS_CLEAR, OP_CACHE_INFO, OP_CACHE_SIZE = 1, 2, 3, 4, 5
 FLAG_PRESENTED, FLAG_CACHE_KEEP, FLAG_DRAW2, FLAG_PROBE = 0x0001, 0x0002, 0x0004, 0x8000
 FLAG_ENGINE, FLAG_ZWRITE = 0x0008, 0x0020               # C1 (FIRMWARE.md §5.8)
-FEATURES = 0xDFF                                        # telemetry, flags, presented, cache-keep, self-test, v2 drawing, the link,
+FEATURES = 0x1DFF                                       # telemetry, flags, presented, cache-keep, self-test, v2 drawing, the link,
                                                         # C1's engine (bit 7) and riders (bit 8), C2's local input (bit 10),
-                                                        # C3's effects (bit 11); bit 9 (the link item) is not in C1, C2 or C3
+                                                        # C3's effects (bit 11), C4's ROWS (bit 12); bit 9 (the link item) is
+                                                        # not in C1 to C4
 FLAG_BIND = 0x0010                                      # C2 (FIRMWARE.md §6.8)
 FLAG_EFFECTS = 0x0040                                   # C3 (FIRMWARE.md §7.9)
 CONTRACT = 2
@@ -4418,15 +4419,17 @@ def c4_rows_checks(check, kf):
         pr = ROWS(30, 0, 1, src=at["table"] // 4, area=(40, 40, 200, 60), xL=46, y=42)
         end = at[top] + ends[top]
         st = []
-        for w in (m19((end - 1) // 4, b"\x00\x00\x00\x00"), m19((end + 3) // 4, b"\x00\x00\x00\x00")):
+        ws_ = [m19((end - 1) // 4, b"\x00\x00\x00\x00"), m19((end + 3) // 4, b"\x00\x00\x00\x00")]
+        if top == "other": ws_.insert(0, m19(at[top] // 4, b"\x00\x00\x00\x00"))   # its first word: its header
+        for w in ws_:
             lines = run(lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf] + ws +
                         [m19(16, pr), "tick 1000", play(0), "tick 1034", "wake", w, "inst 0"])
             st.append((rcs(lines)[-2], int(val(lines, "inst")[-1][1])))
         res.append(st)
     check("the table (8 + 2n B, its padding not), the named row's record (len B), its RUN's glyph record (2 + RLE), the font"
           " (448 B), its PIECE's record (4 + RLE), each at the top: the word holding its last byte closes it (EMPTY), the next"
-          " word does not; the record of the row it does not name (m 1 of a table of 2) at the top: neither closes it",
-          res, [[(0, 0), (0, 1)]] * 5 + [[(0, 1), (0, 1)]])
+          " word does not; the record of the row it does not name (m 1 of a table of 2) at the top: no word of it closes it",
+          res, [[(0, 0), (0, 1)]] * 5 + [[(0, 1), (0, 1), (0, 1)]])
 
     print("-- C4 F1: the walk's refusals (5) one a case, the field rules (5), the values and the budget (12)")
     def ref(extra, pr=None, ents=None, flags_=ALL):
@@ -4444,7 +4447,8 @@ def c4_rows_checks(check, kf):
            ref([T(REC4[:6], 12, n=0)]), ref([T(REC4[:6] + [REC4[0]] * 1019, 12, n=1025)]), ref([T(REC4[:6], 12, flags=2)]),
            ref([T(REC4[:6], 12, flags=0x80)]), ref([T(REC4[:6], 12, z=1)]),
            ref([m19(16382, struct.pack("<HhHBB", 6, 12, 0xFFFF, 0, 0))], pr=ROWS(4, 0, 3, src=16382, xL=46, y=42)),
-           ref([], ents=[REC4[0], 0xFFFF] + REC4[2:6]), ref([], ents=[REC4[0], 0x3FFF] + REC4[2:6]),
+           ref(["cachetail 4 " + _rrec(-1, 11, [("fill", 15, 0, 1, 4, 4)]).hex()], ents=[REC4[0], 16385] + REC4[2:6]),
+           ref([], ents=[REC4[0], 0x3FFF] + REC4[2:6]),
            ref([rec_at([run0], ln=3)], ents=[BAD] + REC4[1:6]),
            ref([rec_at([run0], ln=4 + 14 - 2)], ents=[BAD] + REC4[1:6]),
            ref([rec_at([run0], extra=b"\x00\x00")], ents=[BAD] + REC4[1:6]),
@@ -4469,13 +4473,29 @@ def c4_rows_checks(check, kf):
            ref([rec_at([("fill", 15, 0, 8, 4, 3)], top=-1, h=11)], ents=[BAD] + REC4[1:6]),
            ref([rec_at([("run", 15, 0x3FF0, 0, 1, [(65, 6)])])], ents=[BAD] + REC4[1:6]),
            ref([rec_at([("run", 15, 30464 // 4, 0, 1, [(65, 6)])]), m19(30464 // 4, _font({65: 30976 // 4})),
-                m19(30976 // 4, bytes([0, 3, 0x1F]))], ents=[BAD] + REC4[1:6])]
+                m19(30976 // 4, bytes([0, 3, 0x1F]))], ents=[BAD] + REC4[1:6]),
+           # the cases below put something usable where a walk without the guard would read (a pin must)
+           ref([rec_at([("fill", 15, 0, 1, 4, 4)], ln=4 + 8)], ents=[BAD] + REC4[1:6]),           # a FILL cut by len
+           ref([rec_at([("piece", 15, P4, 0, 1)], ln=4 + 6)], ents=[BAD] + REC4[1:6]),            # a PIECE cut by len
+           ref([rec_at([run0], ln=4 + 8)], ents=[BAD] + REC4[1:6]),                               # a RUN's head cut by len
+           ref([rec_at([], extra=b"\x04" + _ritem(run0)[1:])], ents=[BAD] + REC4[1:6]),           # a type 4 shaped as a RUN
+           ref([rec_at([], extra=b"\x00" + _ritem(run0)[1:])], ents=[BAD] + REC4[1:6]),           # a type 0 shaped as a RUN
+           ref([m19(45056 // 4, _rt(REC4[:6] + [REC4[0]] * 1019, 12, n=1025))],
+               pr=ROWS(4, 0, 3, src=45056 // 4, xL=46, y=42)),                                    # n 1025, the records intact
+           ref([m19(16382, struct.pack("<HhHBB", 6, 12, 0xFFFF, 0, 0)), "cachetail 0 " + struct.pack("<6H", *REC4[:6]).hex()],
+               pr=ROWS(4, 0, 3, src=16382, xL=46, y=42)),                                         # entries past the end, usable
+           ref([m19(16383, struct.pack("<Hh", 6, 12)), "cachetail 0 " + (struct.pack("<HBB", 0xFFFF, 0, 0) + struct.pack("<6H", *REC4[:6])).hex()],
+               pr=ROWS(4, 0, 3, src=16383, xL=46, y=42)),                                         # the header past the end
+           ref([m19(16383, struct.pack("<HbB", 14, -1, 11)), "cachetail 0 " + _ritem(("fill", 15, 0, 1, 4, 4)).hex()],
+               ents=[0x3FFF] + REC4[1:6])]                                                       # a record's len past the end
     check("ROWS taken; the walk's 5s: table n 0, n 1025, flags bit 1, flags bit 7, the reserved byte, the entries past the"
-          " cache's end, a named entry outside the cache (0xFFFF, 0x3FFF), len 3, len cutting a RUN, two bytes left over"
+          " cache's end, a named entry outside the cache (the second word past its end, a usable record planted there; 0x3FFF), len 3, len cutting a RUN, two bytes left over"
           " (type 0), an item type 4, RUN n 0, its reserved byte, a code 31, a code 1, RUN opt bit 5, bit 7, PIECE opt bit"
           " 6, FILL opt bit 4, FILL w 0, h 0, its reserved byte, a PIECE record that does not decode (a token past w·h), one"
           " outside the cache, ink below the band (RUN, PIECE, FILL) and above it (RUN), a font outside the cache, a glyph"
-          " record of w 0", got, [0] + [5] * 31)
+          " record of w 0; a FILL, a PIECE and a RUN's head cut by len, an item type 4 and one of type 0 each shaped as a RUN,"
+          " table n 1025 with its records intact, entries and a header running past the cache's end and a record's len past it"
+          " (the bytes past the end planted usable)", got, [0] + [5] * 40)
     got = [ref([], ents=[REC4[0]] + REC4[1:3] + [0xFFFF, 0x3FFF, 7]),
            ref([rec_at([("run", 15, 0x3FFF, 0, 30, [(32, 6), (0, 6), (32, 4)])], top=-1, h=11)], ents=[BAD] + REC4[1:6]),
            ref([rec_at([("run", 15, 0x3FFF, 0, 30, [(32, 6)]), ("fill", 3, 0, 0, 2, 2)], top=-1, h=11)], ents=[BAD] + REC4[1:6]),
@@ -4537,12 +4557,14 @@ def c4_rows_checks(check, kf):
     st = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(),
           "settings " + control(OP_FLAGS_SET, ALL | FLAG_BIND).hex(), "msg " + kf]
     got = []
-    for kw in (dict(aux1=3), dict(aux1=0, pref0=pref(17, 0)), dict(aux1=3, pref0=pref(16, 0)), dict(aux1=0x103)):
-        pr = prog2(track([seg2(GLYPHS, 4, kind=2, src=RT4, lvl0=15, lvl1=15, xL=46, y=42, **kw)], 3, (40, 40, 200, 60)))
+    for kw in (dict(aux1=3), dict(aux1=0, pref0=pref(17, 0)), dict(aux1=3, pref0=pref(16, 0)), dict(aux1=0x103),
+               dict(kind=3, aux1=0)):
+        kw.setdefault("kind", 2)
+        pr = prog2(track([seg2(GLYPHS, 4, src=RT4, lvl0=15, lvl1=15, xL=46, y=42, **kw)], 3, (40, 40, 200, 60)))
         lines = run(st + [m19(16, pr), M(bset(0, ANY, 4, 0, 1, 0)), "dmg"])
         got.append(dmg(lines)["refReason"] if rcs(lines)[-1] else 0)
-    check("a SET of a ROWS program: m 3 taken; aux1 from pref 17 (m 0 at the SET) 5; aux0 from pref 16 taken; role 1 5 (F1)",
-          got, [0, 5, 0, 5])
+    check("a SET of a ROWS program: m 3 taken; aux1 from pref 17 (m 0 at the SET) 5; aux0 from pref 16 taken; role 1 5 (F1);"
+          " a GLYPHS kind 3 (decided at the SET, nothing painted) 5", got, [0, 5, 0, 5, 5])
 
 
 def main():
@@ -4564,8 +4586,8 @@ def main():
     print("-- §0 the capability field")
     caps = ldelim(110, b"\x0a\x03DMG" + field(2, CONTRACT) + field(3, FEATURES))
     out = sends(run(["lens R", "respond 08021005"]))
-    check("a settings READ response ends with field 110 DamageCaps (contract 2, eleven features: C1's bits 7 and 8, C2's 10,"
-          " C3's 11)",
+    check("a settings READ response ends with field 110 DamageCaps (contract 2, twelve features: C1's bits 7 and 8, C2's 10,"
+          " C3's 11, C4's 12)",
           len(out) == 1 and out[0].split()[3].endswith(caps.hex()), True)
     check("the left lens appends the field too, but its response does not leave the glasses",
           sends(run(["lens L", "respond 08021005"])), [])

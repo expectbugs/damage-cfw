@@ -7,6 +7,7 @@ format in Damage's FIRMWARE.md §9); Damage's Kotlin simulator runs the same fil
     python3 host/run_vectors.py                        # check every vector against its expectations
     python3 host/run_vectors.py --write                # fill the expectations from this C
     python3 host/run_vectors.py --dir PATH v1-cache    # one vector from another directory
+    python3 host/run_vectors.py --glyphdiff            # C4 F1: every glyph draw drawn by C3's walk and the new one, compared
 
 A vector carrying "panel": true also has the panel's CRC — what the lens shows, which a
 partial refresh (mode 24) updates only in its own rows — as "P" in every expectation.
