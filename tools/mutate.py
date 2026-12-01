@@ -736,7 +736,9 @@ EXTRA = [
       "T 'FLOW new, axis V, an oscillating table (signed), f0 -10 ->', \"FLOW new, axis V per lens (the right lens's area), linear:\""),
     X("flow-reads-dropped", "damage_motion.c", [("|| g.verb == DMG_VERB_PIECES || g.verb == DMG_VERB_FLOW) &&\n                g.kind == DMG_SRC_NEW) reads = 1;", "|| g.verb == DMG_VERB_PIECES) &&\n                g.kind == DMG_SRC_NEW) reads = 1;")],
       "FLOW kind 4 marks the instance READS (the hook's no-pointer guard; no input reaches it)",
-      "none: no input reaches the READS guard (damage_motion.c: an owner reading the shadow with no pointer)"),
+      "none: an equivalent mutant (AFR1 a, note 2) — READS' one reader is the present's no-shadow guard; no owner draws "
+      "with no shadow published (mode 11 and an armed destroy end every owner first) and FLOW kind 4's paint checks for a "
+      "missing shadow itself; the line stays for its class (every `new` reader carries the mark)"),
     X("waits-box-only", "damage_effects.c", [("    return w >= se ? se : 0u;", "    return se;")],
       "a track waits only when its leading WAITs reach s_e = acc + n (§12.8)",
       "T 'waiting s_e - 1 steps: 12; s_e reached by a substituted', 'over SHRINK (s_e 1 + 5) and PIECES layer old (s_e 4):'"),
@@ -746,6 +748,11 @@ EXTRA = [
     X("waits-holds", "damage_motion.c", [(" && !damage_effects_waits(ctx, in, e) &&", " &&")],
       "a waiting track does not hold another's none backdrop (§7.2's holder, §12.8)",
       "T 'a none-backdrop track lying inside a waiting track (and in', 'the order: aux0 bit 1 with an odd left edge 5 (the walk'"),
+    X("waits-t0-dropped", "damage_effects.c", [("    if (t == 0u || !damage_motion_track_in_place(ctx, in, &in->track[0])) return 0;",
+                                                "    if (!damage_motion_track_in_place(ctx, in, &in->track[0])) return 0;")],
+      "track 0 is no later track: §12.8's rule never makes it wait over itself (the none-backdrop rule asks it of track 0 "
+      "before the values refuse a segment of 0 steps; AFR1 a, note 1)",
+      "T 'the order: track 0 [WAIT 1, FLOW of 0 steps] (literal, and by'"),
     X("quiver-even", "damage_effects.c", [("    return (c & 1u) ? m->g.dx[0] : 0;", "    return (c & 1u) ? 0 : m->g.dx[0];")],
       "the quiver J = dxL on an odd count c of equal E (§12.5)",
       "T 'SHRINK, the quiver dxL 5 at flat runs of 1, 2 and 3 (two'"),
@@ -784,10 +791,16 @@ EXTRA = [
       "T \"SHRINK's quiver: dxL 64 12, dxL -1 12, dxL 3 without 0x11\""),
     X("profile-n-128", "damage_motion.c", [("if (n < 1u || n > DMG_PROFILE_N_MAX ||", "if (n < 1u || n >= DMG_PROFILE_N_MAX ||")],
       "a profile's n is 1..128, 128 taken (§12.3)",
-      "T 'the profile: n 0, n 129, the reserved byte, an entry 4,096,'"),
+      "T 'the profile: n 129, the reserved byte, an entry 4,096, the'"),
     X("profile-p-4095", "damage_motion.c", [("if (rd16(p + 2u + 2u * i) > DMG_PROFILE_P_MAX) return 0;", "if (rd16(p + 2u + 2u * i) >= DMG_PROFILE_P_MAX) return 0;")],
       "a profile entry is <= 4095, 4095 taken (§12.3)",
       "T 'FLOW old and new taken (the base', 'FLOW old over a level backdrop 5; its falling table 5 (kind'"),
+    X("profile-end-at", "damage_motion.c", [("if (at > size || size - at < 2u) return 0;", "if (at > size) return 0;")],
+      "a profile record starting at the cache's end is refused (5; `cachetail` plants a well-formed one there)",
+      "T 'a profile whose record starts at the cache's end or past it'"),
+    X("profile-end-past", "damage_motion.c", [("if (at > size || size - at < 2u) return 0;", "if (size - at < 2u) return 0;")],
+      "a profile record starting past the cache's end is refused (5; `size - at` wraps there; a planted one)",
+      "T 'a profile whose record starts at the cache's end or past it'"),
 ]
 
 

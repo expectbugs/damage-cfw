@@ -5566,12 +5566,19 @@ def af1_after_checks(check, kf):
                track([seg2(FILL, 2, kind=1)], NONE, (100, 60, 10, 8)), flags=OWN)
     check("a none-backdrop track lying inside a waiting track (and in no other that paints its whole area) is refused 2",
           _af_play(kf, pr, A, [], ext)[2], 2)
-    pr = prog2(track(fl, NONE, A), track([seg2(WAIT, 7), seg2(FILL, 2, kind=2)], 2, (60, 40, 60, 30)),
-               track([seg2(FILL, 2, kind=1)], NONE, (100, 60, 10, 8)), track([seg2(FILL, 1, kind=4)], 3, (200, 200, 10, 10)), flags=OWN)
+    # AF1X (the sweep's damage_effects.c 635 with the call kept): over a STILL in-place track no later track waits. The
+    # none-backdrop track lies inside the level track alone (inside the in-place one too, that one held it by itself and
+    # the rule's answer for the level track went unread), and the level track paints its backdrop from step 1.
+    still = [seg2(WAIT, 2), _af_flow(4, src=6, w0=9, w1=9)]
     check("a track over a still in-place track is not a waiting track (paints its whole area): FLOW with f1 = f0 under a"
-          " level track holding a none-backdrop one, taken", _af_play(kf, prog2(track([seg2(WAIT, 2), _af_flow(4, src=6, w0=9, w1=9)], NONE, A),
+          " level track holding a none-backdrop one, taken", _af_play(kf, prog2(track(still, NONE, A),
                                                                          track([seg2(WAIT, 7), seg2(FILL, 2, kind=2)], 2, (60, 40, 60, 30)),
-                                                                         track([seg2(FILL, 2, kind=1)], NONE, (62, 42, 10, 8)), flags=OWN), A, [], ext)[2], 0)
+                                                                         track([seg2(FILL, 2, kind=1)], NONE, (100, 60, 10, 8)), flags=OWN), A, [], ext)[2], 0)
+    fb, _, r = _af_play(kf, prog2(track(still, NONE, A), later(6), flags=OWN), A, _af_every(3), ext)
+    check("over FLOW old with f1 = f0 a FILL track with 6 leading WAIT steps (s_e 6) is drawn at steps 1..3: its whole area"
+          " the FILL's state at j = 0 (level 12, §5.4: before its first non-WAIT segment)",
+          (r, [{_af_grid(fb[k], A)[(x, y)] for x in range(L[0], L[0] + L[2]) for y in range(L[1], L[1] + L[3])}
+               for k in (1, 2, 3)] if r == 0 else None), (0, [{12}] * 3))
 
 def af1_refusal_checks(check, kf):
     print("-- AF1: the walk's 5s, the values' 12s, in §12.9's order, each case reaching its own check alone")
@@ -5580,7 +5587,8 @@ def af1_refusal_checks(check, kf):
     setup = _af_arm(kf) + [m19(PROF4, prof(4095, 1000, 2000)), m19(1040, bytes([0, 0, 1, 0])), m19(0x3FFF, bytes([3, 0, 1, 0])),
                            m19(1050, prof(*range(129))), m19(1120, prof(5, 6, z=1)), m19(1130, prof(5, 4096)),
                            m19(1140, prof(4095, 0)), m19(1150, prof(*range(0, 4096, 32))), m19(TAB4, table(3000, 2000, 1000, 4096)),
-                           m19(TAB4 + 8, table(100, 200, 300, 4096))]
+                           m19(TAB4 + 8, table(100, 200, 300, 4096)),
+                           "cachetail 0 " + prof(4095, 1000).hex(), "cachetail 8 " + prof(4095, 1000).hex()]
     def plays(progs, P=(0, 0, 0, 0)):
         cmds = list(setup)
         for pr in progs: cmds += [close(0xFF), m19(16, pr), play(0, P=P), "dmg"]
@@ -5610,8 +5618,16 @@ def af1_refusal_checks(check, kf):
         ("FLOW without OWN (kind 0 and kind 4) 5", [FL(flags=0), FL(kind=SRC_NEW, src=0, back=3, flags=0)], [5, 5]),
         ("FLOW old over a level backdrop 5; its falling table 5 (kind 4 with the same table taken)",
          [FL(back=3), FL(ease=2, table=TAB4), FL(kind=SRC_NEW, src=0, back=3, ease=2, table=TAB4)], [5, 5, 0]),
-        ("the profile: n 0, n 129, the reserved byte, an entry 4,096, the record past the cache 5; an entry 4,095 and n 128 taken",
-         [FL(h1=1040), FL(h1=1050), FL(h1=1120), FL(h1=1130), FL(h1=0x3FFF), FL(h1=1140), FL(h1=1150)], [5, 5, 5, 5, 5, 0, 0]),
+        ("the profile: n 129, the reserved byte, an entry 4,096, the record past the cache 5; an entry 4,095 and n 128 taken",
+         [FL(h1=1050), FL(h1=1120), FL(h1=1130), FL(h1=0x3FFF), FL(h1=1140), FL(h1=1150)], [5, 5, 5, 5, 0, 0]),
+        # AF1X: n 0 in a run of its own, after the cases above — with the profile's checks removed its PLAY is taken and
+        # the present's paint reads far outside the cache, which ends the harness; the comparison above fails first
+        ("the profile: n 0 5", [FL(h1=1040)], [5]),
+        # AF1X (the sweep's damage_motion.c 658): the profile's bound at the cache's end — `cachetail` (setup) plants a
+        # well-formed profile at byte 65,536, the 64-KiB cache's end (off4 16,384: only `size - at < 2` refuses there),
+        # and 8 bytes past it (off4 16,386: `size - at` wraps, only `at > size` refuses); FLOW's h1 and SHRINK's aux0
+        ("a profile whose record starts at the cache's end or past it 5, whatever lies there (FLOW, SHRINK)",
+         [FL(h1=16384), FL(h1=16386), SH(opt=2, aux0=16384), SH(opt=2, aux0=16386)], [5, 5, 5, 5]),
         ("FLOW old on axis H 12; an odd left edge on axis V 12 (kind 0, kind 4, the right lens only); axis H kind 4 at an odd edge taken",
          [FL(aux0=1), FL(area=(41, 30, 33, 24)), FL(kind=SRC_NEW, src=0, back=3, area=(41, 30, 33, 24)),
           FL(area=(40, 30, 33, 24), areaR=(43, 30, 33, 24)), FL(kind=SRC_NEW, src=0, back=3, aux0=1, area=(41, 30, 33, 24))],
@@ -5647,6 +5663,15 @@ def af1_refusal_checks(check, kf):
           prog2(track([seg2(WAIT, 2), seg2(FLOW, 4, kind=0, src=5, lvl0=15, lvl1=15, h1=PROF4, w0=30, w1=20)], NONE, A),
                 track([seg2(WAIT, 6), seg2(FILL, 2, kind=2)], 2, (60, 40, 60, 30)), track([seg2(FILL, 2, kind=1)], NONE, (100, 60, 10, 8)), flags=OWN)],
          [5, 2]),
+        # AF1X (AFR1 a, note 1): the none-backdrop rule (2) asks §12.8's rule of track 0 before the values refuse a segment of
+        # 0 steps (12); track 0 is no later track, so it holds a none-backdrop track inside it whatever its leading WAITs
+        ("the order: track 0 [WAIT 1, FLOW of 0 steps] (literal, and by pref 13 with P0 0) holding a none-backdrop track inside"
+         " it 12, not 2",
+         [prog2(track([seg2(WAIT, 1), seg2(FLOW, 0, kind=0, src=5, lvl0=15, lvl1=15, h1=PROF4, w0=0, w1=20)], NONE, A),
+                track([seg2(FILL, 2, kind=1)], NONE, (50, 34, 8, 8)), flags=OWN),
+          prog2(track([seg2(WAIT, 1), seg2(FLOW, 4, kind=0, src=5, lvl0=15, lvl1=15, h1=PROF4, w0=0, w1=20, pref0=pref(13, 0))], NONE, A),
+                track([seg2(FILL, 2, kind=1)], NONE, (50, 34, 8, 8)), flags=OWN)],
+         [12, 12]),
     ]
     for what, progs, want in cases: check(f"{what}", plays(progs), want)
     print("-- AF1: the profile is in the read range (§12.3, §5.6)")
