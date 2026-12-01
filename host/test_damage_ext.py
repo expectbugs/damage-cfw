@@ -5362,13 +5362,14 @@ def _af_play(kf, prog, area, wakes, extra=(), between=None, P=(0, 0, 0, 0), lens
     fpx, px = [l.split()[1] for l in lines if l.startswith("fpx ")], [l.split()[1] for l in lines if l.startswith("px ")]
     ring = [all(fr[i] == pr[i] for i in range(len(fr)) if not (l <= R[0] + i % R[2] < l + w and t <= R[1] + i // R[2] < t + h))
             for fr, pr in zip(fpx[1::2], px[1::2])]
-    _AF_RING.append(all(ring))                       # read by _af_ring(): outside the area the panel shows the shadow
+    _AF_RING[:] = [all(ring)]                        # read by _af_ring(): outside the area the panel shows the shadow; this
+                                                     # play's alone (AF2: a group's first read took earlier groups' plays)
     return fpx[0::2], px[0::2], reason if rcs(lines)[at] else 0
 _AF_RING = []
 def _af_ring():
-    """every play since the last call kept the panel outside the track's area equal to the shadow at every read (no pixel
-    written past the area — the odd Wa's last line a nibble, Ō clamped at Ha)"""
-    ok = all(_AF_RING); _AF_RING.clear(); return ok
+    """the last play kept the panel outside the track's area equal to the shadow at every read (no pixel written past the
+    area — the odd Wa's last line a nibble, Ō clamped at Ha); False where no play is unread"""
+    ok = bool(_AF_RING) and all(_AF_RING); _AF_RING.clear(); return ok
 def _af_want(fb, sh, area, n, model):
     """the model chained from the area before the PLAY: step k from step k - 1, the shadow as read after step k"""
     base, want = _af_grid(fb[0], area), []
