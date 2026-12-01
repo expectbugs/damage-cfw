@@ -1243,10 +1243,12 @@ static const uint8_t *damage_bytetab(customCfwContext *ctx, const uint8_t *lut) 
  * byte's high and low nibbles; two pixels a byte through the byte table built once from D (the call-scoped eng_bytetab,
  * built before the segment builds its own), a nibble at each odd edge: bt[b] holds D(b >> 4) high and D(b & 15) low. */
 static __attribute__((noinline)) void damage_motion_decay(customCfwContext *ctx, uint8_t *buf, const damage_clip *c, uint32_t fs) {
-    uint8_t D[16];
+    uint8_t *bt = ctx->eng_bytetab;
     uint32_t f = fs >> 4, s = fs & 15u;
-    for (uint32_t v = 0; v < 16u; v++) { uint32_t m = (v * f) >> 4; D[v] = (uint8_t)(m > s ? m - s : 0u); }
-    const uint8_t *bt = damage_bytetab(ctx, D);
+    for (uint32_t b = 0; b < 256u; b++) {
+        uint32_t hi = ((b >> 4) * f) >> 4, lo = ((b & 15u) * f) >> 4;
+        bt[b] = (uint8_t)(((hi > s ? hi - s : 0u) << 4) | (lo > s ? lo - s : 0u));
+    }
     for (int32_t y = c->t; y < c->b; y++) {
         uint8_t *row = buf + (uint32_t)y * DMG_STRIDE;
         int32_t x = c->l;
@@ -1351,11 +1353,10 @@ static void damage_motion_paint(customCfwContext *ctx, damage_instance *in, uint
         damage_clip c;
         c.l = a[0]; c.t = a[1]; c.r = (int32_t)a[0] + a[2]; c.b = (int32_t)a[1] + a[3];
         if (t != 0u && k <= damage_effects_waits(ctx, in, t)) continue;   /* AF1 (§12.8): a waiting track, no backdrop, no state */
-        if (tr->backdrop <= 15u) damage_motion_fill(buf, &c, c.l, c.t, c.r, c.b, tr->backdrop);
-        else if (tr->backdrop == DMG_BACK_DECAY && (record & DMG_PAINT_PRESERVE) && k < in->T)
+        if (tr->backdrop == DMG_BACK_DECAY && (record & DMG_PAINT_PRESERVE) && k < in->T)
             damage_motion_decay(ctx, buf, &c, tr->decay);                /* ANIM AF2b (§14.2): the trail, dimmed once */
-        else if (tr->backdrop == DMG_BACK_DECAY)                         /* at k = T and on a present that copied the shadow */
-            damage_motion_fill(buf, &c, c.l, c.t, c.r, c.b, 0u);
+        else if (tr->backdrop <= 15u || tr->backdrop == DMG_BACK_DECAY)  /* a level; AF2b: 0x22 at k = T and on the direct path, 0 */
+            damage_motion_fill(buf, &c, c.l, c.t, c.r, c.b, tr->backdrop <= 15u ? tr->backdrop : 0u);
         else if (tr->backdrop == DMG_BACK_SELF)
             damage_motion_blit(buf, &c, c.l, c.t, ctx->texture_cache + (uint32_t)tr->cap4 * 4u, a[2], a[3], 0, 0);
         else if (tr->backdrop == DMG_BACK_NEW && shadow)                 /* C3 (§7.3): the shadow's own area, a byte copy */
