@@ -534,6 +534,10 @@ static void damage_send_telemetry(customCfwContext *ctx, unsigned request_id, in
     /* C3 F5: 41, the display task's stack margin — the bytes at the bottom of its stack its 0xA5 fill still holds — once the
      * display task has read it (only while EFFECTS is armed: stage 5) */
     if (ctx->disp_stack_seen) n += damage_put_varint_field(body + n, 41, ctx->disp_stack_free);
+    /* C4 F3 (FIRMWARE.md §8.7): 42 the last level this lens posted (0: none this boot), 43 its posts since boot (u32,
+     * wrapping) — always sent; the engine thread writes both, read here without the word (a torn read: one stale value) */
+    n += damage_put_varint_field(body + n, 42, ctx->pulse_last);
+    n += damage_put_varint_field(body + n, 43, ctx->pulse_posts);
     damage_send_package(ctx->dmg_reply_buf, sizeof(ctx->dmg_reply_buf), DMG_TELEMETRY_FIELD, body, n);
 }
 

@@ -74,6 +74,13 @@
  *   engnull N        C1 (F2a): bit 0 makes osEventFlagsNew answer a null handle, bit 1 osThreadNew
  *   engos            answers "engos FLAGSNEW THREADNEW SETS STACK8 STACKBYTES PRIORITY CBBYTES ATTRBITS": the
  *                    calls into the engine's three RTOS entry points and the last thread attribute block
+ *   C4 F3 (Damage FIRMWARE.md §8.6, §8.10): the stock brightness entry's stand-in (0x00473FF7) answers "bright N" for
+ *                    each level this lens posts, at the post; `brightness N` sets the stock byte (0x20072DA8 + 1, 50 at
+ *                    start) and posts nothing; `stockgate N` sets the stock display thread's byte (0x20074F2C, 1 at start);
+ *                    `pulsegen N` plants Pulse's generation byte (an odd one: a writer in the middle of a write);
+ *                    `pulsetear` makes the next wake's two generation reads differ (a whole write lands between them);
+ *                    `pulseposts N` plants telemetry 43's count (its u32 wrap);
+ *                    `pulse` answers "pulse COUNT GEN MARK LAST HASDUE DUE POSTS T0 PERIOD DEPTH ATTACK DECAY"
  *   inst N           answers "inst N STATE T D ORDINAL T0 FIRSTLO FIRSTHI CAPLO CAPHI ENDCRC TAG PERIOD PROG4
  *                    TRACKS SEQ UIMASK CAP4[0..TRACKS-1]": engine slot N, read from the context
  *   px X Y W H       answers "px HEX": the shadow's pixels of that rect, one hex digit each, row by row
@@ -187,6 +194,10 @@ void host_bind_seq(uint32_t v);
 extern void (*volatile host_word_door)(void);   /* damage_input.c, host only: run while a holder holds the word */
 extern volatile uint32_t host_present_claim_fail;   /* zlib_glue.c, host only (C3): present_shadow's claim fails once */
 extern void (*volatile host_snap_door)(void);       /* zlib_glue.c, host only (C3): run between the rects' snapshot and the publication */
+extern volatile uint32_t host_pulse_tear;           /* damage_motion.c, host only (C4 F3): the next wake's generation reads differ */
+int host_pulse_state(uint32_t *out);                /* cfw_host_patches.c (C4 F3): Pulse's context fields */
+void host_pulse_gen(uint32_t v);
+void host_pulse_posts(uint32_t v);
 uint32_t host_own(uint32_t n, uint32_t *out);
 extern volatile uint32_t host_visits;               /* damage_draw.c, host only (C3): output pixels the renderers visited */
 extern volatile uint32_t host_walked, host_fast_force, host_keep_cut, host_fast_fallbacks;   /* damage_draw.c, host only (C3 F2) */
@@ -437,6 +448,13 @@ static uint32_t h_thread_new(void *fn, void *arg, const uint32_t *attr) {
     return (os_null & 2u) ? 0u : 0x0E000002u;
 }
 static uint32_t h_flags_set(uint32_t id, uint32_t f) { (void)id; os_flags_set++; return f; }
+/* C4 F3 (Damage FIRMWARE.md §8.6): the stock brightness entry 0x00473FF6 (Async_GraphicsDev_BrightCtrl; table word 0x00776A50
+ * = 0x00473FF7) posts a type-4 message with the level in r0 and returns nothing the caller uses. Here each post is
+ * answered at once as "bright N" (the vectors' `B`); nothing else is modeled. The stock byte (0x20072DA8 + 1, the level
+ * 0x0046C1C8 stores) and the stock display thread's byte (0x20074F2C: 1 an app started) are plain host memory. */
+#define STOCK_BRIGHT_BYTE 0x20072DA9u
+#define STOCK_GATE_BYTE   0x20074F2Cu
+static void h_bright_post(uint32_t level) { printf("bright %u\n", level); }
 /* C1 (F2b): the gate try FUN_00441C44 (xQueueSemaphoreTake: 1 taken, 0 not) and FUN_00474066's put failing.
  * A take is counted with the worker's takes, so a vector's gate stays balanced (the put's job gives it back,
  * a failed put's FUN_0047386A gives it too). */
@@ -558,6 +576,7 @@ static const struct jump jumps[] = {
     {0x0057ab79u, h_pcm_register}, {0x0057acd1u, h_pcm_unregister}, {0x00591bfdu, h_algo}, {0x00475d79u, h_audio_notify},
     {0x004490e3u, h_thread_new}, {0x00449591u, h_flags_new}, {0x004495e5u, h_flags_set}, {0x0044969du, h_flags_wait},
     {0x00441c45u, h_gate_try},
+    {0x00473ff7u, h_bright_post},                         /* C4 F3: the stock brightness entry (above) */
     {0x00442d87u, h_dispatch},
 };
 
@@ -586,6 +605,8 @@ static void install(void) {
     *(uint8_t *)(uintptr_t)0x2034dc30u = 4;                                    /* EVT_SRC: the ring */
     *(uint32_t *)(uintptr_t)GATE_LITERAL = GATE_WORD;                          /* the gate's literal (C1 F2b) */
     *(uint32_t *)(uintptr_t)GATE_WORD = GATE_HANDLE;                           /* and its handle, created */
+    *(uint8_t *)(uintptr_t)STOCK_BRIGHT_BYTE = 50;                             /* C4 F3: the stock byte, 50 at start */
+    *(uint8_t *)(uintptr_t)STOCK_GATE_BYTE = 1;                                /* and the stock gate held (§8.10) */
     /* the modeled image container (zlib_glue.c: state+0x8 A, +0xc B, +0x18 CompressMode,
      * +0x20 length, +0x40/+0x42 carrier size, +0x44 capacity) */
     uint32_t a = BUF_A, b = BUF_B, cap = CARRIER_BYTES;
@@ -762,6 +783,23 @@ int main(void) {
             os_null = line[11] != '0' ? (os_null | 2u) : (os_null & ~2u);
         } else if (!strncmp(line, "engnull ", 8)) {
             os_null = (unsigned)strtoul(line + 8, 0, 10);
+        } else if (!strncmp(line, "brightness ", 11)) {
+            unsigned v = (unsigned)strtoul(line + 11, 0, 10);
+            if (v < 2u || v > 100u || (v & 1u)) { printf("error brightness %u: 2..100, even\n", v); continue; }
+            *(volatile uint8_t *)(uintptr_t)STOCK_BRIGHT_BYTE = (uint8_t)v;   /* C4 F3: as 0x0046C1C8 stores it; no post */
+        } else if (!strncmp(line, "stockgate ", 10)) {
+            *(volatile uint8_t *)(uintptr_t)STOCK_GATE_BYTE = (uint8_t)strtoul(line + 10, 0, 10);
+        } else if (!strncmp(line, "pulsegen ", 9)) {
+            host_pulse_gen((uint32_t)strtoul(line + 9, 0, 10));
+        } else if (!strncmp(line, "pulseposts ", 11)) {
+            host_pulse_posts((uint32_t)strtoul(line + 11, 0, 10));
+        } else if (!strncmp(line, "pulsetear", 9)) {
+            host_pulse_tear = 1;
+        } else if (!strncmp(line, "pulse", 5)) {
+            uint32_t v[12] = {0};
+            if (!host_pulse_state(v)) { printf("error pulse no context\n"); continue; }
+            printf("pulse %u %u %u %u %u %u %u %u %u %d %u %u\n", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8],
+                   (int32_t)v[9], v[10], v[11]);
         } else if (!strncmp(line, "engos", 5)) {
             printf("engos %u %u %u %u %u %u %u %u\n", os_flags_new, os_thread_new, os_flags_set, (os_attr[4] & 7u) == 0u,
                    os_attr[5], os_attr[6], os_attr[3], os_attr[1]);

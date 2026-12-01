@@ -50,6 +50,13 @@ fire's µs) dropped. A vector all of whose feature sets carry bit 10 (written fo
 Every vector with the key also fails the run (an error, not an expectation) if the stock dispatcher or a send
 ran while the engine's busy word was held, or the dispatcher was handed another record or length.
 
+C4 (Damage FIRMWARE.md §8.10). New op {"brightness": n}: both lenses' stock byte (0x20072DA8 + 1; 50 at start, the
+stock gate held) set to n (even, 2..100, as 0x0046C1C8 stores it); it posts nothing. A vector all of whose feature
+sets carry bit 13 gains per step
+    "B": {"L": [..], "R": [..]}            the levels each lens posted through the stock brightness entry during the
+                                           step, in order (telemetry 43 counts them, 42 holds the last)
+A lens that posts in a vector without "B" fails the run (an error, not an expectation).
+
 The environment variable DAMAGE_VECTORS, when set, names the vector directory in place of
 DEFAULT_DIR — for this script and for run_self_test.py and test_damage_ext.py, which import it
 (a build that runs beside work in Damage's tree reads a frozen copy of the vectors; --dir still
@@ -135,6 +142,7 @@ APPLIED_MASKED = (15, 16)   # the uptime and the fire's µs: dropped, not zeroed
 MASKED = {NOTIFY_FIELD: NOTIFY_MASKED, APPLIED_FIELD: APPLIED_MASKED}
 DISPATCH_RV = 0x2A          # the host's stock-dispatcher stub answers this (cfw_host_shim.c h_dispatch)
 FEATURE_BIND = 1 << 10      # DamageCaps bit 10, C2 (FIRMWARE.md §6.8)
+FEATURE_PULSE = 1 << 13     # DamageCaps bit 13, C4 (FIRMWARE.md §8.7): a step's "B"
 
 def notify_body(package_hex):
     """The masked notify-114 or notify-115 body of one sent package, or None when it carries neither."""
@@ -157,6 +165,7 @@ def run_lens(vec, lens):
     c1 = "features" in vec
     sets = feature_sets(vec)
     c2 = bool(sets) and all(s & FEATURE_BIND for s in sets)      # written for a bit-10 build only: "K"
+    c4 = bool(sets) and all(s & FEATURE_PULSE for s in sets)     # C4: written for a bit-13 build only: "B"
     lines = [f"lens {lens}"] + ([f"fastforce {FAST_FORCE}"] if FAST_FORCE else [])
     per_step = []
     for st in vec["steps"]:
@@ -191,6 +200,12 @@ def run_lens(vec, lens):
                 if only is None or only == lens:
                     lines.append(f"input {rec[0]} {rec[1]} {rec[2]}")
                     inputs += 1
+            elif "brightness" in op:
+                # C4 (§8.10): both lenses' stock byte (0x20072DA8 + 1) set to n, as 0x0046C1C8 stores it; nothing posted
+                n = op["brightness"]
+                if len(op) != 1 or not isinstance(n, int) or isinstance(n, bool) or not 2 <= n <= 100 or n % 2:
+                    sys.exit(f"{vec['name']}: a brightness op is {{\"brightness\": n}}, n even in 2..100, got {op}")
+                lines.append(f"brightness {n}")
             elif "page" in op:
                 if op["page"] not in (True, False) or len(op) != 1:
                     sys.exit(f"{vec['name']}: a page op is {{\"page\": true|false}}, got {op}")
@@ -218,11 +233,12 @@ def run_lens(vec, lens):
         # everything a step's ops answer comes before its "crc" line: an "rc" per message, a "wake" per
         # wake, an "input" per input, and any "send" (a control op's reply, a presented notify, a notify 114 or
         # 115) in send order
-        step_rcs, sends, waits, hooks = [], [], [], []
+        step_rcs, sends, waits, hooks, posts = [], [], [], [], []
         while True:
             l = next(it)
             if l.startswith("crc "): break
             if l.startswith("rc "): step_rcs.append(int(l.split()[1]))
+            elif l.startswith("bright "): posts.append(int(l.split()[1]))   # C4: a level this lens posted (§8.10 "B")
             elif l.startswith("send "): sends.append(l.split()[3] if len(l.split()) > 3 else "")
             elif l.startswith("wake "): waits.append(int(l.split()[1]))
             elif l.startswith("input "): hooks.append(int(l.split()[1]))
@@ -259,9 +275,11 @@ def run_lens(vec, lens):
                 bodies = [b for b in (notify_body(h) for h in sends) if b is not None]
             except ValueError as e:
                 sys.exit(f"{vec['name']} lens {lens} step {i}: {e}")
-            extras.append((bodies, 0 if act else wait, int(d[3]), int(k[1]) if c2 else None))
+            extras.append((bodies, 0 if act else wait, int(d[3]), int(k[1]) if c2 else None, posts if c4 else None))
         else:
             extras.append(None)
+        if posts and not c4:
+            sys.exit(f"{vec['name']} lens {lens} step {i}: the lens posted brightness {posts} in a vector without bit 13's \"B\"")
     return crcs, rcs, refs, panels, notes, extras
 
 def main(argv):
@@ -311,6 +329,8 @@ def main(argv):
                 got["G"] = {"L": res["L"][5][i][2], "R": res["R"][5][i][2]}
                 if res["R"][5][i][3] is not None:
                     got["K"] = {"L": res["L"][5][i][3], "R": res["R"][5][i][3]}   # C2: the stock dispatcher's calls
+                if res["R"][5][i][4] is not None:
+                    got["B"] = {"L": res["L"][5][i][4], "R": res["R"][5][i][4]}   # C4: the levels each lens posted (§8.10)
             if write:
                 st["expect"] = got
             elif st.get("expect") != got:
