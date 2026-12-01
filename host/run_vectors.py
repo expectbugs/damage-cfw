@@ -58,6 +58,10 @@ sets carry bit 13 gains per step
     "B": {"L": [..], "R": [..]}            the levels each lens posted through the stock brightness entry during the
                                            step, in order (telemetry 43 counts them, 42 holds the last)
 A lens that posts in a vector without "B" fails the run (an error, not an expectation).
+A vector may carry "same": [[i, j], ...] (Damage FIRMWARE.md §8.10; C4 FXa), pairs of its steps (0 <= i < j < steps)
+whose answers must be equal: each lens's shadow CRC and, in a vector with "panel", each lens's panel CRC. It is
+checked against this C's answers in every mode, never against the stored expectations alone; a pair that differs
+fails the run, and with --write its file is not written. A malformed key is a harness error.
 
 The environment variable DAMAGE_VECTORS, when set, names the vector directory in place of
 DEFAULT_DIR — for this script and for run_self_test.py and test_damage_ext.py, which import it
@@ -77,6 +81,25 @@ FAST_FORCE = 0              # C3 F2 (Damage FIRMWARE.md §7.13): `--fast on|off`
                             # DRAW path (1) or C2's (2), the shim's `fastforce`; the twice-run of every engine vector
 GLYPH_DIFF = False          # C4 F1 (Damage FIRMWARE.md §8.8): `--glyphdiff` — C3's glyph walk and the new one run on every
 GLYPH_DRAWS = [0]           # glyph draw of every vector (the shim's `glyphdiff`); a byte that differs fails the vector
+
+def same_pairs(vec):
+    """C4 (Damage FIRMWARE.md §8.10): a vector's "same" key as [(i, j)], [] without it; a malformed key ends the run."""
+    if "same" not in vec: return []
+    s, n = vec["same"], len(vec["steps"])
+    if not isinstance(s, list) or not all(isinstance(q, list) and len(q) == 2 and all(type(x) is int for x in q)
+                                          and 0 <= q[0] < q[1] < n for q in s):
+        sys.exit(f"{vec['name']}: a \"same\" key is [[i, j], ...] with 0 <= i < j < {n} (its steps), got {s!r}")
+    return [tuple(q) for q in s]
+
+def same_problems(vec, gots):
+    """C4 (§8.10): each "same" pair whose answers differ — the shadow's CRC per lens, the panel's with "panel"."""
+    out = []
+    for i, j in same_pairs(vec):
+        for k in ("L", "R", "P"):
+            if k in gots[i] and gots[i][k] != gots[j][k]:
+                out.append(f"same [{i}, {j}]: {'the panel' if k == 'P' else 'the shadow of lens ' + k} differs: "
+                           f"step {i} {gots[i][k]}, step {j} {gots[j][k]}")
+    return out
 
 def damage_control(op, arg):
     """A sid-0x09 request carrying field 112 ['D','M',1,op,argLo,argHi] (Damage FIRMWARE.md §3)."""
@@ -321,7 +344,9 @@ def main(argv):
             not_run.append(vec["name"])
             print(f"  NOT RUN  {vec['name']}: written for features {sets}, this build reports {feats}")
             continue
+        same_pairs(vec)                                   # C4: a malformed "same" key stops the run before it runs
         res = {lens: run_lens(vec, lens) for lens in ("L", "R")}
+        gots = []
         for lens, r in res.items():
             for n in r[4]:
                 print(f"  FAIL  {vec['name']} {lens}: {n}"); bad += 1
@@ -343,19 +368,26 @@ def main(argv):
                     got["K"] = {"L": res["L"][5][i][3], "R": res["R"][5][i][3]}   # C2: the stock dispatcher's calls
                 if res["R"][5][i][4] is not None:
                     got["B"] = {"L": res["L"][5][i][4], "R": res["R"][5][i][4]}   # C4: the levels each lens posted (§8.10)
+            gots.append(got)
             if write:
                 st["expect"] = got
             elif st.get("expect") != got:
                 bad += 1
                 print(f"  FAIL  {vec['name']} step {i}: expected {st.get('expect')} got {got}")
-        if write:
+        same_bad = same_problems(vec, gots)               # C4 (§8.10): this C's answers at the "same" pairs
+        for m in same_bad:
+            print(f"  FAIL  {vec['name']} {m}"); bad += 1
+        if write and same_bad:
+            print(f"  NOT WRITTEN  {f.name}: {len(same_bad)} \"same\" pair answer(s) differ")
+        elif write:
             f.write_text(json.dumps(vec, indent=1) + "\n")
             print(f"  wrote {f.name}: {len(vec['steps'])} steps")
         elif bad == bad_before:
             # `bad` is cumulative: reading it bare meant one early mismatch silenced the PASS line
             # of every vector after it, so nothing said the rest had run (2026-09-15, the third
             # review; run_self_test.py already had this shape)
-            print(f"  PASS  {vec['name']}: {len(vec['steps'])} steps, both lenses")
+            print(f"  PASS  {vec['name']}: {len(vec['steps'])} steps, both lenses"
+                  + (f", {len(same_pairs(vec))} \"same\" pair(s) equal" if same_pairs(vec) else ""))
     if not_run:
         print(f"  {len(not_run)} vector(s) NOT RUN (written for other feature bits than this build's {feats}): "
               + ", ".join(not_run))

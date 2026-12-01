@@ -9,7 +9,11 @@ patch list turns it into the custom image. This script proves, on this machine:
   1. the stock image is the base the committed patch set pins
   2. the committed patch set reproduces its pinned output, and build_cfw.sh pins the same hash
   3. the local clang regenerates the committed patch set exactly (reproducibility; --no-regen skips)
-  4. the appended code block has no Thumb-bit defect (openCFW's thumb_branch_audit.py)
+  4. the appended code block has no Thumb-bit defect (openCFW's thumb_branch_audit.py, which reads only the adjacent
+     movw/movt -> bx|blx triple); and (C4 FXa) every bx/blx through a register in the built object whose register
+     holds a constant on some path — a movw/movt pair paired by register across whatever lies between them, a
+     literal-pool word, a move or add of one, read along every path — has bit 0 set and lands in the stock main
+     app's code (the PULSE post at 0x007ACCA0, a split pair, is one: Damage FIRMWARE.md §8.6)
   5. the main app fits below the OTA flag with its preamble length bumped to match
      (the flasher's own check_mainapp_fits_mram, not a reimplementation); and (the C2 flash
      review, reader A's A4 (a)) every checksum and size the header stores, recomputed by this
@@ -27,8 +31,8 @@ patch list turns it into the custom image. This script proves, on this machine:
      the list of changed sites, each with its run address and, when the decompile
      corpus is present, the function it sits in — the review aid for FORK.md's
      "no boot-path sites" rule — and each code site compared with the installed
-     build's (the patch set at --installed REF, default the branch `c2`, whose pin
-     is the image on the glasses since 2026-11-19): a code site the installed build does not have FAILS
+     build's (the patch set at --installed REF, default the branch `c3`, whose pin
+     is the image on the glasses since 2026-11-20): a code site the installed build does not have FAILS
      (FORK.md §3.1: a new site is reviewed by a person and the reference moved once it
      is installed); a site whose bytes changed is listed, not judged by its bytes — but every
      code site that is a BL or B.W prints the symbol its branch lands on in the built object
@@ -115,7 +119,8 @@ FLASHER = ROOT / "g2flash.py"
 DEFAULT_STOCK = ROOT / "g2_2.2.6.10.bin"
 DEFAULT_AUDIT = pathlib.Path.home() / "damagewm/reference/evenRealities-openCFW/g2/tools/thumb_branch_audit.py"
 DEFAULT_CORPUS = pathlib.Path.home() / "damagewm/reference/evenRealities-openCFW/g2/research/corpus/apollo-main/ghidra/decomp/functions.jsonl"
-DEFAULT_INSTALLED = "c2"                # the branch whose pin is the image installed on the glasses (DAMAGE.md: C2, 2026-11-19)
+DEFAULT_INSTALLED = "c3"                # the branch whose pin is the image installed on the glasses (C3, 58741c4a…, both
+                                        # lenses since 2026-11-20; C4 FXa, decisions D30); `--installed c2` compares with C2
 LLVM_OBJDUMP = ["llvm-objdump", "/usr/lib/llvm/22/bin/llvm-objdump"]
 LLVM_OBJCOPY = ["llvm-objcopy", "/usr/lib/llvm/22/bin/llvm-objcopy"]
 
@@ -217,7 +222,21 @@ def main(argv):
 
     print("== 4. Thumb-bit audit of the appended block ==")
     idx, comp_off, old_ps = pc.find_mainapp(stock)
+    app_start = comp_off + 128
+    code_lo, code_hi = app_start + pc.APP_PREAMBLE, app_start + old_ps     # the main app's code past its preamble
+    # Steps 4 and 6 to 8 read the build's own code: the sources compiled again with build.py's flags into a
+    # temporary directory (never the fork's obj/), with -fstack-usage, which writes a .su beside the object and
+    # changes no code — checked by comparing the blob with the committed block. Step 4's second reader (C4 FXa) reads
+    # its branches; step 6 names the function each branch site lands on from it (C1-R2 A-N3).
+    tdo = tempfile.TemporaryDirectory()
+    td = pathlib.Path(tdo.name)
+    built = None
+    try:
+        built = compile_for_checks(td, spec, r, pc, old_ps)
+    except Exception as exc:                  # report, never mask
+        r.check("the sources compiled for steps 4 and 6 to 8", False, f"{type(exc).__name__}: {exc}")
     append_ops = [p for p in spec["patches"] if p["old"] == ""]
+    openCFW = None
     if len(append_ops) != 1:
         r.check("exactly one append entry", False, f"found {len(append_ops)}")
     elif not audit_path.exists():
@@ -235,6 +254,28 @@ def main(argv):
         total = sum(1 for l in lines if l.rstrip().endswith("Thumb"))
         r.check(f"{len(blob):,}-byte block at 0x{base:08x}: {total} constant interworking branches, all Thumb",
                 a.returncode == 0 and not bad and total > 0, "\n          ".join(bad) or a.stderr.strip())
+        openCFW = total
+    # C4 FXa (decisions D18, D33): the second reader, on the built object — every form the first cannot see
+    lo, hi = code_lo + pc.DELTA, code_hi + pc.DELTA
+    if built is None:
+        r.check("every constant target of a bx/blx through a register is Thumb and in the stock code (C4 FXa)", False,
+                "the sources were not compiled: no object to read")
+    else:
+        word = lambda o, b=built["blob"]: int.from_bytes(b[o:o + 4], "little") if 0 <= o <= len(b) - 4 else None
+        rows = thumb_targets(parse_dis(built["dis"]), word, built["base"])
+        hits, bad = thumb_audit(rows, lo, hi)
+        n = {f: sum(1 for x in rows if x[4] and x[5] == f) for f in THUMB_FORMS}
+        tg = {}
+        for x in hits: tg[x[4]] = tg.get(x[4], 0) + 1
+        for k in range(0, len(tg), 6):
+            print("      " + "  ".join(f"0x{t:08x}×{c}" for t, c in sorted(tg.items())[k:k + 6]))
+        r.check(f"every bx/blx through a register whose register holds a constant on some path (read along every path; "
+                f"{sum(1 for x in rows if x[4])} of {len(rows)} such branches, {len(tg)} targets, listed above: "
+                + ", ".join(f"{n[f]} {f}" for f in THUMB_FORMS) +
+                f"; openCFW's reader counted {openCFW if openCFW is not None else 'none'} adjacent) has bit 0 set and lands in "
+                f"the stock main app's code 0x{lo:08x}..0x{hi:08x} ({sum(1 for x in rows if not x[4])} through a register "
+                f"with no constant on any path: function pointers, not this check's; C4 FXa)",
+                bool(hits) and not bad, "\n          ".join(bad) or "no constant branch target found: nothing was read")
 
     print("== 5. the main app fits below the OTA flag; the header's checksums and sizes, recomputed ==")
     try:
@@ -253,17 +294,7 @@ def main(argv):
         r.check(label, ok, detail)
 
     print("== 6. changed sites, against the installed build's ==")
-    # Steps 6 to 8 read the build's own code: the sources compiled again with build.py's flags into a
-    # temporary directory (never the fork's obj/), with -fstack-usage, which writes a .su beside the
-    # object and changes no code — checked by comparing the blob with the committed block. Step 6 names
-    # the function each branch site lands on from it (C1-R2 A-N3).
-    tdo = tempfile.TemporaryDirectory()
-    td = pathlib.Path(tdo.name)
-    built = None
-    try:
-        built = compile_for_checks(td, spec, r, pc, old_ps)
-    except Exception as exc:                  # report, never mask
-        r.check("the sources compiled for steps 6 to 8", False, f"{type(exc).__name__}: {exc}")
+    # the built object compiled at step 4 (the committed block's code): step 6 names the function each branch site lands on
     blob_syms = None if built is None else sorted((built["base"] + off, size, name) for name, off, size in built["funcs"])
     branch_sites, off_entry = 0, []
     funcs = []
@@ -277,7 +308,6 @@ def main(argv):
         for lo, hi, name in funcs:            # small list; linear is fine offline
             if lo <= addr <= hi: return name
         return "-"
-    app_start = comp_off + 128
     # The C2 flash review's gap A4 (b): every patch is classed by its file offset against the stock container and listed
     # in file order; its description decides nothing (it once did: "crc" or "preamble" in it, or any offset outside the
     # code, printed "metadata" and no check failed)
@@ -354,8 +384,8 @@ def main(argv):
                     elif desc_target(q["desc"]) != desc_target(p["desc"]):
                         kind_bad.append(f"0x{run:08x}: the installed build's description names "
                                         f"{desc_target(q['desc'])}, this one's {desc_target(p['desc'])}")
-    # C2 flash review A4 (b): a patch outside the main app's code is the append or a field named with its reason
-    code_lo, code_hi = app_start + pc.APP_PREAMBLE, app_start + old_ps
+    # C2 flash review A4 (b): a patch outside the main app's code (code_lo..code_hi, step 4) is the append or a field named
+    # with its reason
     count = {c: sum(1 for k, _ in classes if k == c) for c in ("code", "header", "append")}
     r.check(f"every patch outside the main app's code (file 0x{code_lo:07x}..0x{code_hi:07x}, run 0x{code_lo + pc.DELTA:08x}"
             f"..0x{code_hi + pc.DELTA:08x}) is the append at its payload's end or one of the header fields named with its "
@@ -371,10 +401,13 @@ def main(argv):
         gone = [f"0x{o + pc.DELTA:08x}" for o in inst_sites if o not in cand_sites]
         if gone: r.note(f"{len(gone)} installed site(s) not in this build: {', '.join(gone)}")
         # C2 F2 (C2-decisions B.8): a new site passes only when it is named, with its reason, in NAMED_NEW_SITES
-        unnamed, stale_new = new_site_problems([int(x.split()[0], 16) for x in new_sites], NAMED_NEW_SITES)
+        # C4 FXa: the record is the installed ref's (an unknown ref has none, so every new site FAILS)
+        named_new = NAMED_NEW_SITES.get(installed_ref, {})
+        unnamed, stale_new = new_site_problems([int(x.split()[0], 16) for x in new_sites], named_new)
         for x in new_sites:
-            if int(x.split()[0], 16) in NAMED_NEW_SITES: r.note(f"new site named in NAMED_NEW_SITES: {x} — {NAMED_NEW_SITES[int(x.split()[0], 16)]}")
-        r.check(f"no code site the installed build lacks other than those named with their reason in NAMED_NEW_SITES "
+            if int(x.split()[0], 16) in named_new: r.note(f"new site named in NAMED_NEW_SITES[{installed_ref!r}]: {x} — {named_new[int(x.split()[0], 16)]}")
+        r.check(f"no code site the installed build lacks other than those named with their reason in "
+                f"NAMED_NEW_SITES[{installed_ref!r}] "
                 f"({len(cand_sites)} sites: {len(cand_sites) - len(new_sites) - changed} same, {changed} with changed bytes, "
                 f"{len(new_sites)} new, {len(new_sites) - len(unnamed)} of them named; C2-decisions B.8)", not unnamed and not stale_new,
                 ("new and not named: " + "; ".join(x for x in new_sites if int(x.split()[0], 16) in unnamed) +
@@ -446,10 +479,10 @@ def compile_for_checks(td, spec, r, pcm, old_ps):
     blob_off = pcm.align_up(old_ps, pcm.BLOB_ALIGN)
     base = pcm.mram_addr(blob_off)
     committed = bytes.fromhex(append[0]["new"])[blob_off - old_ps:] if len(append) == 1 else b""
-    r.check(f"steps 6-8 read the committed block's code (the compile with -fstack-usage gives the same "
+    r.check(f"steps 4 and 6-8 read the committed block's code (the compile with -fstack-usage gives the same "
             f"{len(blob):,} B; run base 0x{base:08x})", committed == blob,
             "the sources and the committed patch set differ (run ./build_cfw.sh --update-patches), or "
-            "-fstack-usage changed the code: steps 6 to 8 describe the sources, not the image")
+            "-fstack-usage changed the code: steps 4 and 6 to 8 describe the sources, not the image")
     if not su.exists():
         r.check("-fstack-usage wrote its report", False, f"no {su.name}"); return None
     # C1-R6 A6-2 (b): with relocations (-r). A call to a global function is a relocation in the object, its field
@@ -457,7 +490,7 @@ def compile_for_checks(td, spec, r, pcm, old_ps):
     dis = subprocess.run([objdump_tool(), "-dr", "--no-show-raw-insn", str(obj)], capture_output=True, text=True)
     if dis.returncode != 0:
         r.check("llvm-objdump ran", False, dis.stderr.strip()[-300:]); return None
-    return {"obj": obj, "su": su.read_text(), "funcs": funcs, "base": base, "dis": dis.stdout,
+    return {"obj": obj, "su": su.read_text(), "funcs": funcs, "base": base, "dis": dis.stdout, "blob": blob,
             "busy": probe_field(td, build, BUSY_FIELD, r),
             "c2_fields": {k: probe_field(td, build, k, r) for k in C2_RELEASE_FIELDS}}
 
@@ -522,7 +555,15 @@ NAMED_BYTE_CHANGES = {}
 # from 0x200007B8), and its call of the stock data-cache clean FUN_0047510E [r3] is new: r3 holds the context base (ctx,
 # reloaded from its stack slot), never ctx + 0xF18, and the callee, handed a descriptor in r0, never reads r3 on that path
 # and stores only to the SCB's cache registers and its own stack (read at instruction level, C3-X3F-built.md).
-UNREAD_ARGS = (92, "58741c4a70719f167202281afe7b3470f32c57e1fb9403fed527904bb004030b", (
+# C4 FXa (the label moved to C4's 64919a51…, the head's set regenerated at code 5b5c8c0, once both changed entries were read):
+# still 92, one site swapped. In: damage_rows_paint's call of damage_rows_phase [r2] — r2 = r6 = [sp, #0xe4], the
+# paint's sixth argument `e`, handed down from damage_motion_paint through damage_effects_paint (whose passes of it are
+# in the record); damage_rows_phase holds no store (no str*/stm* in its body) and is a leaf (V on the object, read in
+# the first general review, FR1-b.md point 2). Out: damage_engine_present's call of damage_engine_note_done [r1] — the
+# call stands (one bl, r1 still read, every store still made), but r1 now holds the constants 0..7 or the loop's index
+# on every path, so the stack reading resolves it: register allocation, not inlining (C4-F3X-built.md §3 (a), this
+# file's Flow run on the C3 and C4 objects).
+UNREAD_ARGS = (92, "64919a51ad09acb85bc61632617241410a5088dfe348bee9a26a940fc2b44768", (
     'cfw_builtin_draw_string bl cfw_builtin_glyph [r0]',
     'cfw_builtin_draw_string bl cfw_builtin_glyph [r1]',
     'cfw_builtin_draw_string bl cfw_builtin_glyph [r1]',
@@ -538,7 +579,6 @@ UNREAD_ARGS = (92, "58741c4a70719f167202281afe7b3470f32c57e1fb9403fed527904bb004
     'damage_engine_present bl cfw_draw_flags [r0]',
     'damage_engine_present bl damage_engine_decide [r0]',
     'damage_engine_present bl damage_engine_note_done [r0]',
-    'damage_engine_present bl damage_engine_note_done [r1]',
     'damage_engine_present bl damage_motion_paint [r0]',
     'damage_engine_thread blx 0x0044969d [r3]',
     'damage_glyphs_walk bl damage_glyphs_alpha_in [r3]',
@@ -601,6 +641,7 @@ UNREAD_ARGS = (92, "58741c4a70719f167202281afe7b3470f32c57e1fb9403fed527904bb004
     'damage_pieces_old bl damage_pieces_D [r0]',
     'damage_refresh_hook blx 0x004ca565 [r2]',
     'damage_refresh_hook blx 0x004ca565 [r3]',
+    'damage_rows_paint bl damage_rows_phase [r2]',
     'damage_shrink bl damage_mover_G [r1]',
     'damage_shrink bl damage_mover_G [r2]',
     'damage_shrink bl damage_mover_G [r3]',
@@ -631,8 +672,12 @@ UNREAD_ARGS = (92, "58741c4a70719f167202281afe7b3470f32c57e1fb9403fed527904bb004
 # calls no longer receive the word's address: the let-down now holds it in r0, which is overwritten (0 or 1, then ctx)
 # before the gate's give and the send; reached from the let-down, r1 holds the word's VALUE (ldrexb) and r2 0, and no path
 # leaves the word's address in r1-r3 there (read at instruction level, C3-X3F-built.md; step 8's reading names no key).
-WORD_ARGS_READ = (1, "58741c4a70719f167202281afe7b3470f32c57e1fb9403fed527904bb004030b",
-                  ("damage_engine_present blx 0x0047510f [r3]",))
+# C4 FXa (the label moved to C4's 64919a51…): + 1 — present_shadow's call of the stock master-role test 0x0045A569 (blx r0
+# at 0x007A065E) with r2 holding the word's address. The callee at instruction level (research/fwread.py dis 0x45a568):
+# `ldr.w r0, [pc, #0xb88]; ldrb r0, [r0]; bx lr` — it reads one byte, never r2, and stores nothing (V: C4-F3-built.md
+# step 8, read again in the first general review, FR1-b.md point 1). damage_engine_present's flush call stands as C3 read it.
+WORD_ARGS_READ = (2, "64919a51ad09acb85bc61632617241410a5088dfe348bee9a26a940fc2b44768",
+                  ("damage_engine_present blx 0x0047510f [r3]", "present_shadow blx 0x0045a569 [r2]"))
 
 # C3 F5: the stores of the word's width (1 B) at offset 0 that step 8's reading cannot place (the register they go through
 # comes off a stack slot or a computed base), each read by hand at instruction level and found not to be the word —
@@ -640,6 +685,8 @@ WORD_ARGS_READ = (1, "58741c4a70719f167202281afe7b3470f32c57e1fb9403fed527904bb0
 # (r0 = r9 + slot·0x294, eng_inst[after] with after below 4 tested first: its state byte); damage_refresh_hook's
 # eng_owed_mask (r2 = ctx + 0x185C, spilled at 0x7C06 as r8 = r9 + 0x185C); damage_motion_seg's first store (r12 = its
 # stacked fifth argument, a damage_seg: a caller's local, an eval's on a stack, or ctx->eng_eval.g at ctx + 0x2754).
+# C4 FXa: C4's head (the set regenerated at 5b5c8c0) leaves the same three unplaced (this check passed there in F3X's and
+# the first general review's runs); they were not read again by hand at C4, so the label stays at C3's pin.
 STORES_READ = (3, "58741c4a70719f167202281afe7b3470f32c57e1fb9403fed527904bb004030b",
                ("damage_engine_present strbeq r2, [r0]",
                 "damage_motion_seg strb.w r6, [r12]",
@@ -651,11 +698,17 @@ STORES_READ = (3, "58741c4a70719f167202281afe7b3470f32c57e1fb9403fed527904bb0040
 # input dispatcher FUN_00442D86; accepted 2026-11-17) is on the installed build since C2 was flashed (2026-11-19), so it
 # is no longer new; C3 adds no site (Damage FIRMWARE.md §7: "No new patch site"). The next build that needs one names
 # it here, in view.
-NAMED_NEW_SITES = {0x00493DAC: "bl damage_container_destroy: evenhub_container_list_destroy FUN_00493D02's call of "
+# C4 FXa: keyed by the installed ref (`--installed`), so moving the default moves the record with it. "c3" (the default,
+# installed 2026-11-20): empty — C4's head has 27 code sites against C3's, 11 the same, 16 with changed bytes, 0 new, and
+# every direct call on C3 is one here to the same named function; no site on a boot-time path (FORK.md §3.1; reviewed
+# site by site in the first general review, FR1-b.md point 3 and "The sites"). "c2" keeps C3's record, so the comparison
+# with C2 stays reachable: there the destroy site is new and named.
+C3_DESTROY_SITE = {0x00493DAC: "bl damage_container_destroy: evenhub_container_list_destroy FUN_00493D02's call of "
                                "common_image_destroy FUN_004DCA3C, the only way to stock's one free of buffer A (Damage "
                                "FIRMWARE.md §7.1, §7.3; C3-F2-facts.md), C3's one new site -- it runs only when an EvenHub "
                                "page is rebuilt or left, not a boot-time path (FORK.md §3.1); accepted 2026-11-19 "
                                "(C3-decisions I)"}
+NAMED_NEW_SITES = {"c3": {}, "c2": C3_DESTROY_SITE}
 C2_INPUT_SITE = {0x00443FB0: "bl damage_input_hook (C2's site, the self-test's example)"}
 
 # C2 F2: the input hook (Damage FIRMWARE.md §6.2: it never consumes) and the ui_task it runs on (§5.2's table)
@@ -1464,7 +1517,11 @@ class Flow:
     IT block's instructions marked conditional (a conditional write may or may not happen; a conditional return
     falls through). Calls return. Read by `values` and `exclusive_shape` (C1-R5 A-S2)."""
     LIMIT = 200000                          # search steps per question; past it the answer is "unknown" (a FAIL)
-    def __init__(self, name, insns):
+    def __init__(self, name, insns, literal=None):
+        # C4 FXa: `literal(offset)`, the 32-bit word at an object offset (None outside the block), is given only by step 4's
+        # second reader: there a word load at pc plus an immediate gives the literal-pool word as a constant; steps 7 and 8
+        # build Flow without it and read such a load as "a literal", as before
+        self.literal = literal
         self.name, self.insns, n = name, insns, len(insns)
         self.pred, self.cond, self.core = [[] for _ in range(n)], [False] * n, []
         self.at = {a: i for i, (a, _, _) in enumerate(insns)}
@@ -1572,7 +1629,12 @@ class Flow:
             dests = o[:2] if acc.group(3) == "d" else o[:1]
             if loc not in dests: return None
             if acc.group(2): return ("root",)                 # ldrex: a value loaded
-            if base[0] == "pc": return ("other", "a literal")
+            if base[0] == "pc":
+                # C4 FXa: a word load at pc plus an immediate reads Align(pc, 4) + imm, pc being the load's address + 4
+                k = 0 if len(base) == 1 else int(base[1][1:], 0) if base[1].startswith("#") else None
+                if self.literal is None or acc.group(3) is not None or wb or k is None: return ("other", "a literal")
+                w = self.literal(((a + 4) & ~3) + k)
+                return ("const", w & 0xFFFFFFFF) if w is not None else ("other", "a literal outside the block")
             imm = 0 if len(base) == 1 else int(base[1][1:], 0) if base[1].startswith("#") else None
             if base[0] == "sp" and not wb and acc.group(3) in (None, "d") and imm is not None:
                 return ("copy", ("slot", imm + (4 if acc.group(3) == "d" and loc == o[1] else 0)), 0)
@@ -1808,6 +1870,48 @@ class Flow:
                 if c.startswith("push") or (c.startswith("stmdb") and ops.replace(" ", "").startswith("sp!")): return False
                 work.append(p)
         return True
+
+# C4 FXa (decisions D18, D33; FR1-b.md point 4): step 4's second reader. openCFW's audit sees only the adjacent movw/movt ->
+# bx|blx triple through one register, and clang splits most pairs: on C4's head 140 of the 166 constant branches, the
+# PULSE post among them (0x007ACC96 movw r1, #0x3ff7 · mov r0, r7 · movt r1, #0x47 · 0x007ACCA0 blx r1; Damage
+# FIRMWARE.md §8.6). This reader takes every bx/blx through a register (a return, `bx lr`, aside) and reads with Flow,
+# along every path, the constants the register may hold there: a movw/movt pair whatever lies between them (an
+# instruction between them that writes the register is read as that write — the pair is never taken past it), a
+# literal-pool word, a move or add of one. Each constant must ask for Thumb state (bit 0 set: this core has no ARM
+# state, so an even target is a UsageFault, taken as a HardFault on the stock vector table) and lie in the stock main
+# app's code: every constant the fork branches to is a stock entry (its own functions are reached by bl and b.w).
+THUMB_FORMS = ("adjacent movw/movt", "split movw/movt", "literal-pool word", "other constant")
+
+def thumb_targets(fns, word, base=0):
+    """[(function, run address, mnemonic, register, the constants it may hold there, form)] for every bx/blx through a
+    register in parse_dis's `fns` but `bx lr`; `word(offset)` gives the block's 32-bit word at an object offset (None
+    outside it), `base` the block's run address. The form is THUMB_FORMS' name of the writes the constant comes from."""
+    out = []
+    for f, insns in fns.items():
+        fl = Flow(f, insns, literal=word)
+        for i, (a, mn, ops) in enumerate(insns):
+            reg = ops.split(",")[0].strip()
+            if fl.core[i] not in ("bx", "blx") or not re.fullmatch(r"r\d+|lr", reg) or (fl.core[i] == "bx" and reg == "lr"):
+                continue
+            ks = sorted({v[1] for v in fl.values(i, reg) if v[0] == "const"})
+            org = {p for p in fl.origins(i, reg) if p != "entry"}
+            same = lambda j: j >= 0 and insns[j][2].split(",")[0].strip() == reg and not fl.cond[j]
+            form = ("literal-pool word" if any(fl.core[p].startswith("ldr") and "[pc" in insns[p][2] for p in org) else
+                    "adjacent movw/movt" if org == {i - 1} and fl.core[i - 1] == "movt" and fl.core[i - 2] == "movw"
+                    and same(i - 1) and same(i - 2) and not fl.cond[i] and fl.origins(i - 1, reg) == {i - 2} else
+                    "split movw/movt" if any(fl.core[p] == "movt" for p in org) else "other constant")
+            out.append((f, base + a, mn, reg, ks, form))
+    return out
+
+def thumb_audit(rows, lo, hi):
+    """(every (function, address, mnemonic, register, constant, form) a branch of thumb_targets' rows may go to, the
+    problems): a constant with bit 0 clear, or one whose address lies outside [lo, hi), the stock main app's code."""
+    hits = [(f, a, mn, reg, k, form) for f, a, mn, reg, ks, form in rows for k in ks]
+    bad = [f"0x{a:08x} {f}: {mn} {reg} -> 0x{k:08x} ({form}): " +
+           ("bit 0 clear, it asks for ARM state, which this core does not have (a fault at run time)" if not k & 1 else
+            f"outside the stock main app's code 0x{lo:08x}..0x{hi:08x}")
+           for f, a, mn, reg, k, form in hits if not k & 1 or not lo <= (k & ~1) < hi]
+    return hits, bad
 
 def arg_live(flows, f, reg, onpath=()):
     """C1-R6 A6-1: whether `reg` (r0-r3) is an argument of the object's function f — on some path from its entry an
@@ -2479,11 +2583,19 @@ def selftest():
     t("C2 F2: step 6: a second new site FAILS", new_site_problems([0x00443FB0, 0x00450000], C2_INPUT_SITE), ([0x00450000], []))
     t("C2 F2: step 6: a name the build lacks FAILS", new_site_problems([], C2_INPUT_SITE), ([], [0x00443FB0]))
     # C3 F0: against the installed C2 build, C2's site is not new; C3 F2 (C3-decisions I): the destroy site is the one named
-    t("C3 F2: step 6: the destroy site 0x00493DAC, named, passes", new_site_problems([0x00493DAC], NAMED_NEW_SITES), ([], []))
+    t("C3 F2: step 6: the destroy site 0x00493DAC, named, passes", new_site_problems([0x00493DAC], NAMED_NEW_SITES["c2"]), ([], []))
     t("C3 F0: step 6: C2's site seen as new again (the reference left at c1) FAILS",
-      new_site_problems([0x00493DAC, 0x00443FB0], NAMED_NEW_SITES), ([0x00443FB0], []))
-    t("C3 F2: step 6: a build without the destroy site FAILS (a name the build lacks)", new_site_problems([], NAMED_NEW_SITES),
+      new_site_problems([0x00493DAC, 0x00443FB0], NAMED_NEW_SITES["c2"]), ([0x00443FB0], []))
+    t("C3 F2: step 6: a build without the destroy site FAILS (a name the build lacks)", new_site_problems([], NAMED_NEW_SITES["c2"]),
       ([], [0x00493DAC]))
+    t("C4 FXa: step 6: the reference left at c2 with c3's (empty) record: C3's destroy site seen as new FAILS",
+      new_site_problems([0x00493DAC], NAMED_NEW_SITES["c3"]), ([0x00493DAC], []))
+    t("C4 FXa: step 6: a ref with no record (a hash, a typo) holds none: a new site FAILS",
+      new_site_problems([0x00493DAC], NAMED_NEW_SITES.get("58741c4", {})), ([0x00493DAC], []))
+    # C4 FXa: step 4's second reader on each plant of THUMB_PLANTS: (FAILS, the (target, form) pairs it read)
+    for name, text, words, want in THUMB_PLANTS:
+        hits, bad = thumb_audit(thumb_targets(parse_dis(text), words.get, 0x00794324), 0x00438000, 0x00794324)
+        t(f"C4 FXa: step 4: {name}: " + ("FAILS" if want[0] else "passes"), (bool(bad), sorted({(x[4], x[5]) for x in hits})), want)
     # C2 F2: the input hook's exits, on the hook as clang lays it out (the candidate's object, 2026-11-18) and on plants
     for name, rows, want in HOOK_PLANTS:
         got = input_hook_exits({INPUT_HOOK: rows})
@@ -2655,6 +2767,36 @@ def _shrink(edit):
         k = next(j for j, x in enumerate(rows) if x[0] == at)
         rows[k:k + 1] = new
     return rows
+# C4 FXa: hand-laid objects for step 4's second reader (llvm-objdump -dr --no-show-raw-insn's text; the first is C4's
+# head at the PULSE post, object offsets 0x18972..0x1897e, run 0x007ACC96..0x007ACCA2; the literal-pool forms as clang
+# lays them out — -Oz's `ldr r1, [pc, #0x0]; bx r1` with its word after the branch — with the load moved to an address
+# that is not a multiple of 4, so Align(pc, 4) decides which word is read). (name, text, {object offset: word}, (FAILS,
+# the sorted (target, form) pairs read)); the stock main app's code is 0x00438000..0x00794324 (C4's head, step 4).
+def _fn(name, rows): return step8_text([(name, rows)])
+_POST = [(0x18972, "movw", "r1, #0x3ff7"), (0x18976, "mov", "r0, r7"), (0x18978, "movt", "r1, #0x47"), (0x1897c, "blx", "r1"),
+         (0x1897e, "ldr", "r0, [sp, #0x28]")]
+_LIT = ("00000000 <lit>:\n       0:      \tpush\t{r4, lr}\n       2:      \tmov\tr4, r0\n       4:      \tnop\n"
+        "       6:      \tldr\tr1, [pc, #0x8]          @ 0x10 <lit+0x10>\n       8:      \tmov\tr0, r4\n"
+        "       a:      \tblx\tr1\n       c:      \tpop\t{r4, pc}\n       e:      \tnop\n      10: f6 3f 47 00  \t.word\t0x00473ff6\n")
+THUMB_PLANTS = [
+    ("the PULSE post as C4 lays it out (a split pair, mov r0, r7 between)", _fn("damage_engine_thread", _POST), {},
+     (False, [(0x00473FF7, "split movw/movt")])),
+    ("the post with bit 0 cleared (movw r1, #0x3ff6): openCFW's reader does not see it", _fn("damage_engine_thread",
+     [(0x18972, "movw", "r1, #0x3ff6")] + _POST[1:]), {}, (True, [(0x00473FF6, "split movw/movt")])),
+    ("the adjacent triple with bit 0 cleared (openCFW's own form)", _fn("adj", [(0x0, "movw", "r1, #0x3ff6"),
+     (0x4, "movt", "r1, #0x47"), (0x8, "bx", "r1")]), {}, (True, [(0x00473FF6, "adjacent movw/movt")])),
+    ("a literal-pool word, bit 0 set", _LIT, {0x10: 0x00473FF7}, (False, [(0x00473FF7, "literal-pool word")])),
+    ("a literal-pool word with bit 0 cleared", _LIT, {0x10: 0x00473FF6}, (True, [(0x00473FF6, "literal-pool word")])),
+    ("an unrelated write between the pair (mov r1, r5): not taken for a target", _fn("between", [(0x0, "movw", "r1, #0x3ff6"),
+     (0x4, "mov", "r1, r5"), (0x6, "movt", "r1, #0x47"), (0xa, "blx", "r1")]), {}, (False, [])),
+    ("two paths to one movt, the far one with bit 0 clear (openCFW's reader sees only the near triple)", _fn("paths",
+     [(0x0, "cmp", "r0, #0x0"), (0x2, "bne", "0xe <paths+0xe>"), (0x4, "movw", "r1, #0x3ff6"), (0x8, "b", "0x12 <paths+0x12>"),
+      (0xa, "nop", ""), (0xc, "nop", ""), (0xe, "movw", "r1, #0x3ff7"), (0x12, "movt", "r1, #0x47"), (0x16, "blx", "r1")]), {},
+     (True, [(0x00473FF6, "split movw/movt"), (0x00473FF7, "split movw/movt")])),
+    ("a constant target outside the stock code (0x20001001, bit 0 set)", _fn("ram", [(0x0, "movw", "r1, #0x1001"),
+     (0x4, "movt", "r1, #0x2000"), (0x8, "blx", "r1")]), {}, (True, [(0x20001001, "adjacent movw/movt")])),
+]
+
 HOOK_PLANTS = [
     ("the hook as built", HOOK_BASE, None),
     ("the hook shrink-wrapped (the fix round's form)", HOOK_SHRINK, None),

@@ -5191,6 +5191,56 @@ def c4_place_checks(check, kf):
     check("every play of this group (%d) taken and equal to the text's draw (rows_model) at every step" % len(mres), mres,
           [(0, True)] * len(mres))
 
+def same_key_checks(check, kf):
+    """C4 FXa (Damage FIRMWARE.md §8.10): run_vectors.py's "same" key on a small vector of this file's own, in a temporary
+    directory, filled by the runner (no committed vector is touched). Steps: keyframe A; a tick; keyframe B; A again; the
+    stock compositor's repaint with no lease (the shadow stays A, the panel becomes the stock fill). Equal pairs pass and
+    are written; a pair whose shadows differ, and one whose panels alone differ, fail the run, and with --write the file
+    is not written; a malformed key ends the run before it runs."""
+    import contextlib, io, tempfile
+    print("-- C4 FXa: run_vectors.py's \"same\" key (§8.10)")
+    k2 = json.loads((run_vectors.DEFAULT_DIR / "v1-keyframe.json").read_text())["steps"][1]["ops"][0]["msg"]
+    steps = [{"ops": [{"tick": 1000}, {"msg": kf}]}, {"ops": [{"tick": 1100}]}, {"ops": [{"msg": k2}]},
+             {"ops": [{"msg": kf}]}, {"ops": [{"stock": True}]}]
+    def runner(td, *args):
+        out, saved = io.StringIO(), run_vectors.build
+        run_vectors.build = lambda: None                 # built once, at this file's start
+        try:
+            with contextlib.redirect_stdout(out):
+                try: rc = run_vectors.main([*args, "--dir", td, "fxa-same"])
+                except SystemExit as e: rc = "harness error: " + str(e)
+        finally:
+            run_vectors.build = saved
+        return rc, out.getvalue()
+    def go(write_same, check_same=None):
+        """--write with `write_same`, then (when given) the check with "same" changed to `check_same` — an input key, not
+        an expectation: (the write's (status, text, steps filled), the check's (status, text))."""
+        with tempfile.TemporaryDirectory() as td:
+            f = pathlib.Path(td) / "fxa-same.json"
+            f.write_text(json.dumps({"name": "fxa-same", "panel": True, "same": write_same, "steps": steps}))
+            rc, text = runner(td, "--write")
+            filled = sum("expect" in st for st in json.loads(f.read_text())["steps"])
+            if check_same is None: return (rc, text, filled), None
+            vec = json.loads(f.read_text()); vec["same"] = check_same; f.write_text(json.dumps(vec))
+            return (rc, text, filled), runner(td)
+    w, c = go([[0, 1], [0, 3]], [[0, 1], [0, 3]])
+    check("same: pairs whose answers are equal (a tick; the keyframe drawn again) — written, then checked: both pass",
+          (w[0], w[2], c[0], '2 "same" pair(s) equal' in c[1]), (0, 5, 0, True))
+    w, c = go([[0, 1]], [[0, 2]])
+    check("same: a pair whose shadows differ (keyframe A, keyframe B) fails the run, on both lenses",
+          (c[0], "same [0, 2]: the shadow of lens L differs" in c[1], "same [0, 2]: the shadow of lens R differs" in c[1]),
+          (1, True, True))
+    w, c = go([[0, 1]], [[0, 4]])
+    check("same: a pair whose panels alone differ (the stock repaint) fails the run: the panel is compared",
+          (c[0], "same [0, 4]: the panel differs" in c[1], "shadow" in c[1]), (1, True, False))
+    w, _ = go([[0, 2]])
+    check("same: with --write, a pair that differs fails the run and the file is not written",
+          (w[0], "NOT WRITTEN" in w[1], w[2]), (1, True, 0))
+    for bad in ([[1, 0]], [[0, 5]], [[0]], [[0, True]], {"0": 1}):
+        w, _ = go(bad)
+        check(f"same: the malformed key {bad!r} ends the run as a harness error, nothing written",
+              (str(w[0]).startswith('harness error: fxa-same: a "same" key is'), w[2]), (True, 0))
+
 def main():
     run_vectors.build()
     fails = 0
@@ -5778,6 +5828,7 @@ def main():
     c4_rows_checks(check, kf)
     c4_roles_checks(check, kf)
     c4_place_checks(check, kf)
+    same_key_checks(check, kf)              # C4 FXa
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
