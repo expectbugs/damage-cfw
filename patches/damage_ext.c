@@ -148,6 +148,10 @@
  * DamageCaps features bit 11 (features 0xdff), flag bit 6 EFFECTS (implemented; cleared at every release point with
  * the rest, refused without the lease as every FLAGS_SET; a disarm closes nothing, §7.9), telemetry 40 (the slots that
  * own, the slots a PLAY-AFTER opened that have drawn nothing), reason 19 (damage_input.c).
+ *
+ * ---- C4 (Damage FIRMWARE.md §8): text rows ---------------------------------------------------------------
+ * DamageCaps features bit 12 ROWS (GLYPHS kind 2: its walk, cull, two-stage LUT and budget term; gated by flag bit 6
+ * EFFECTS as every C3 verb). F1's build reports 0x1dff: bit 13 PULSE is F3's, in its own tree, merged at F2.
  */
 
 #define DMG_CAPS_FIELD        110u
@@ -165,9 +169,10 @@
 #define DMG_FEATURE_RIDERS    (1u << 8)      /* C1: op 5 to 256 KiB, fields 27-29, mode 25, the survival check (§5.9) */
 #define DMG_FEATURE_BIND      (1u << 10)     /* C2: local input (FIRMWARE.md §6.8); bit 9, the link item, is not in */
 #define DMG_FEATURE_EFFECTS   (1u << 11)     /* C3: effects (FIRMWARE.md §7.9) */
+#define DMG_FEATURE_ROWS      (1u << 12)     /* C4: text rows, GLYPHS kind 2 (FIRMWARE.md §8.7) */
 #define DMG_FEATURES (DMG_FEATURE_TELEMETRY | DMG_FEATURE_FLAGS | DMG_FEATURE_PRESENTED | \
                       DMG_FEATURE_CACHEKEEP | DMG_FEATURE_SELFTEST | DMG_FEATURE_DRAW2 | DMG_FEATURE_LINK | \
-                      DMG_FEATURE_ENGINE | DMG_FEATURE_RIDERS | DMG_FEATURE_BIND | DMG_FEATURE_EFFECTS)
+                      DMG_FEATURE_ENGINE | DMG_FEATURE_RIDERS | DMG_FEATURE_BIND | DMG_FEATURE_EFFECTS | DMG_FEATURE_ROWS)
 #define DMG_FLAG_PRESENTED    (1u << 0)
 #define DMG_FLAG_CACHE_KEEP   (1u << 1)
 #define DMG_FLAG_DRAW2        (1u << 2)      /* the v2 drawing ops answer */

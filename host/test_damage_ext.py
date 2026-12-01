@@ -4171,6 +4171,380 @@ def c4_walk_checks(check, kf):
           (D >= 1, got[50][1] % 12, [got[b] for b in (35, 28, 20, 80, 88, 100)]),
           (True, 0, [(0, 7 * D), (0, 0), (0, 0), (0, 8 * D), (0, 0), (0, 0)]))
 
+# ---- C4 F1 (Damage FIRMWARE.md §8.4, §8.5): ROWS — a model of the row table, the row record and the draw, written from
+# the text; the walk's refusals one a case; the read range; the budget term; the cull's count ----
+def _rt(entries, pitch, flags=0, a4=0xFFFF, z=0, n=None):
+    """a row table: n u16 · pitch s16 · alphabet off4 u16 · flags u8 · 0 u8 · off4[n] u16, padded to 4 B"""
+    b = struct.pack("<HhHBB", len(entries) if n is None else n, pitch, a4, flags, z) + struct.pack(f"<{len(entries)}H", *entries)
+    return b + bytes((-len(b)) % 4)
+def _ritem(it):
+    if it[0] == "run":
+        _, L, f4, x, y, gl = it[:6]
+        z = it[6] if len(it) > 6 else 0
+        return struct.pack("<BBHhhBB", 1, L, f4, x, y, len(gl), z) + b"".join(struct.pack("<Bb", c, a) for c, a in gl)
+    if it[0] == "piece":
+        _, L, r4, x, y = it; return struct.pack("<BBHhh", 2, L, r4, x, y)
+    _, L, x, y, w, h = it[:6]
+    return struct.pack("<BBhhHBB", 3, L, x, y, w, h, it[6] if len(it) > 6 else 0)
+def _rrec(top, h, items, extra=b"", ln=None):
+    body = b"".join(_ritem(i) for i in items) + extra
+    b = struct.pack("<HbB", 4 + len(body) if ln is None else ln, top, h) + body
+    return b + bytes((-len(b)) % 4)
+
+def rows_model(base, area, X, Y, lvl, n, pitch, ring, entries, aux0, m, recs, pieces, two_stage=True):
+    """§8.4-§8.5's draw at one step on one lens: recs maps an entry's off4 to (top, h, items), pieces a PIECE's off4 to
+    (w, h, pixels); the glyphs are GLYPHS_DEF's. Returns (the picture, the rows past the cull)."""
+    l, t, w, h = area
+    out, painted = dict(base), 0
+    def put(x, y, v):
+        if l <= x < l + w and t <= y < t + h: out[(x, y)] = v
+    for i in range(m):
+        r = aux0 + i
+        if ring: q = r % n
+        elif 0 <= r < n: q = r
+        else: continue
+        top, bh, items = recs[entries[q]]
+        oy = Y + i * pitch
+        if oy + top >= t + h or oy + top + bh <= t: continue
+        painted += 1
+        for it in items:
+            L = it[1]
+            if it[0] == "fill":
+                _, _, x, y, fw, fh = it[:6]
+                for yy in range(max(oy + y, t), min(oy + y + fh, t + h)):
+                    for xx in range(max(X + x, l), min(X + x + fw, l + w)): out[(xx, yy)] = L * lvl // 15
+                continue
+            lut = [((s * L) // 15) * lvl // 15 if two_stage else s * (L * lvl // 15) // 15 for s in range(16)]
+            if it[0] == "piece":
+                _, _, r4, x, y = it
+                pw, ph, pix = pieces[r4]
+                for k, v in enumerate(pix):
+                    if v: put(X + x + k % pw, oy + y + k // pw, lut[v])
+                continue
+            _, _, f4, x, y, gl = it[:6]
+            p = x
+            for c, adv in gl:
+                if c not in (0, 32):
+                    gw, gh = GLYPHS_DEF[c]
+                    for k, v in enumerate(glyph_pixels(c)):
+                        if v: put(X + p + k % gw, oy + y + k // gw, lut[v])
+                p += adv
+    return out, painted
+
+def rows_term(n, ring, entries, aux0, m, recs, pieces, Wa, Ha):
+    """§8.5's GLYPHS ROWS term: Σ over the rows named (each time named; the cull not counted) of 64 + its items'"""
+    s = 0
+    for i in range(m):
+        r = aux0 + i
+        if ring: q = r % n
+        elif 0 <= r < n: q = r
+        else: continue
+        s += 64
+        for it in recs[entries[q]][2]:
+            if it[0] == "fill": s += min(it[4], Wa) * min(it[5], Ha) + 64
+            elif it[0] == "piece":
+                pw, ph, pix = pieces[it[2]]
+                s += 16 * len(rle1(pix)) + 10 * pw * ph + 64
+            else:
+                s += 64 + sum(16 * len(rle1(glyph_pixels(c))) + 10 * GLYPHS_DEF[c][0] * GLYPHS_DEF[c][1] + 64
+                              for c, _ in it[5] if c not in (0, 32))
+    return s
+
+def c4_rows_checks(check, kf):
+    import random
+    print("-- C4 F1: ROWS (GLYPHS kind 2) against §8.4-§8.5's text: the rows, the pitch, the items in record order, the pen,"
+          " the two-stage LUT, the cull, RING and plain ends, the walk's refusals, the read range, the budget term")
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS
+    writes, F4, AA, AB = glyphs_setup()
+    arm = lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf] + writes
+    def val(lines, w): return [l.split()[1:] for l in lines if l.startswith(w + " ")]
+    def flat(g, area):
+        l, t, w, h = area
+        return "".join("%x" % g[(l + c, t + r)] for r in range(h) for c in range(w))
+    def costs(lines): return [int(l.split()[2]) for l in lines if l.startswith("cost ")]
+    RT4 = 20480 // 4
+    REC4 = [(21504 + 192 * q) // 4 for q in range(16)]
+    P4, P4B = 28672 // 4, 29696 // 4
+    PW, PH = 9, 7
+    PPIX = [((x * 5 + y * 3) % 16) if (x * y + x) % 3 else 0 for y in range(PH) for x in range(PW)]
+    PW2, PH2 = 6, 4
+    PPIX2 = [(x + 2 * y + 1) % 16 for y in range(PH2) for x in range(PW2)]
+    pieces = {P4: (PW, PH, PPIX), P4B: (PW2, PH2, PPIX2)}
+    pw = [m19(P4, struct.pack("<HH", PW, PH) + rle1(PPIX)), m19(P4B, struct.pack("<HH", PW2, PH2) + rle1(PPIX2))]
+    GL = [65, 66, 67, 68, 69, 70]
+    rnd = random.Random(0xC4F1)
+    def rand_run(L, y=1):
+        gl = [(rnd.choice(GL + [32, 0]), rnd.choice((6, 7, 8, 5, -2))) for _ in range(rnd.randint(3, 9))]
+        return ("run", L, F4, rnd.randint(-4, 6), y, gl)
+    recs = {}
+    for q in range(8):
+        items = [rand_run(rnd.choice((15, 12, 9, 6, 3)))]
+        if q % 3 == 1: items.append(("fill", rnd.choice((4, 11)), rnd.randint(0, 30), 2, rnd.randint(3, 20), 5))
+        if q % 3 == 2: items.insert(0, ("piece", rnd.choice((15, 8)), P4, rnd.randint(10, 40), 0))
+        if q % 4 == 3: items.append(rand_run(13, 2))
+        recs[REC4[q]] = (-1, 11, items)
+    recw = [m19(REC4[q], _rrec(*recs[REC4[q]])) for q in range(8)]
+    def setup(n, pitch, ring=0, ents=None, extra=()):
+        e = REC4[:n] if ents is None else ents
+        return arm + pw + recw + [m19(RT4, _rt(e, pitch, flags=ring))] + list(extra), e
+    def ROWS(steps, aux0, m, role=0, back=3, area=(40, 40, 200, 60), areaR=None, flags=0, **kw):
+        sd = dict(kind=2, src=RT4, lvl0=15, lvl1=15, aux0=aux0 & 0xFFFF, aux1=m | (role << 8))
+        sd.update(kw)
+        return prog2(track([seg2(GLYPHS, steps, **sd)], back, area, areaR=areaR), flags=flags)
+    def steps_of(cmds, pr, n, area):
+        rd = "fpx %d %d %d %d" % area
+        lines = run(cmds + [m19(16, pr), "rowspainted", "tick 1000", play(0), "rowspainted", rd] +
+                    [x for j in range(1, n) for x in (f"tick {1000 + 34 * j}", "wake", "rowspainted", rd)] + ["cost 0", "dmg"])
+        return lines, [x[0] for x in val(lines, "fpx")]
+
+    # the plain table, a per-lens track (its right lens), offsets and the level eased, steps 1..n against the model
+    n, A, AR = 6, (40, 40, 200, 60), (50, 40, 200, 60)                       # a lens's area: same size and rows
+    cmds, ents = setup(6, 14)
+    pr = ROWS(n, 1, 4, back=3, area=A, areaR=AR, xL=30, xR=44, y=38, dxL=-12, dxR=10, dy=6, lvl0=15, lvl1=7, ease=1)
+    lines, pics = steps_of(cmds, pr, n, AR)
+    want, wantp = [], []
+    for k in range(1, n + 1):
+        E = _E(1, n, k)
+        base = {(AR[0] + c, AR[1] + r): 3 for r in range(AR[3]) for c in range(AR[2])}
+        o, pnt = rows_model(base, AR, 44 + _mul12(10, E), 38 + _mul12(6, E), 15 + _mul12(7 - 15, E), 6, 14, 0, ents, 1, 4, recs, pieces)
+        want.append(flat(o, AR)); wantp.append(pnt)
+    check("ROWS on a plain table: rows 1..4 of 6 at pitch 14, RUNs (codes 0 and 32, negative advances), PIECEs and FILLs in"
+          " record order, on a per-lens track's right lens (xR, dxR), the offsets and the level (15 -> 7) eased: steps 1..6"
+          " equal the text's draw", (rcs(lines)[-1], pics == want), (0, True))
+    print("  note  plain: distinct pictures %d; pixels not the backdrop at each step %s" % (len(set(want)), [sum(ch != "3" for ch in w) for w in want]))
+    term = rows_term(6, 0, ents, 1, 4, recs, pieces, 200, 60)
+    check("its kept cost C is 1,024 + the backdrop's A (the larger lens's area) + the ROWS term (§8.5: 64 a row named, a RUN"
+          " 64 + Σ (16·Lg + 10·w·h + 64) over its codes other than 0 and 32, a PIECE 16·L + 10·w·h + 64, a FILL"
+          " min(w, Wa)·min(h, Ha) + 64)", costs(lines), [1024 + 200 * 60 + term])
+
+    print("-- C4 F1: ROWS' ends — a plain row past either end names nothing; a RING table wraps (Euclidean); m > n on RING;"
+          " aux0 from a parameter (pref 16) read as s16")
+    res, exp = [], []
+    for ring, aux0, m, par in ((0, -1, 3, None), (0, 5, 3, None), (1, -1, 3, None), (1, 5, 3, None), (1, -3, 14, None),
+                               (0, 4, 4, None), (1, 0, 3, -2), (0, 0, 3, -2)):
+        cmds, ents = setup(6, 9, ring=ring)
+        kw = dict(xL=48, y=42)
+        if par is not None: kw["pref0"] = pref(16, 1)
+        pr = ROWS(2, aux0 if par is None else 0, m, area=(40, 40, 200, 150), **kw)
+        P = (0, par if par is not None else 0, 0, 0)
+        rd = "fpx 40 40 200 150"
+        lines = run(cmds + [m19(16, pr), "tick 1000", play(0, P=P), "tick 1034", "wake", rd, "cost 0"])
+        a0 = aux0 if par is None else par
+        base = {(40 + c, 40 + r): 3 for r in range(150) for c in range(200)}
+        o, _ = rows_model(base, (40, 40, 200, 150), 48, 42, 15, 6, 9, ring, ents, a0, m, recs, pieces)
+        res.append((rcs(lines)[-1], val(lines, "fpx")[-1][0] == flat(o, (40, 40, 200, 150)), costs(lines)[0]))
+        exp.append((0, True, 1024 + 200 * 150 + rows_term(6, ring, ents, a0, m, recs, pieces, 200, 150)))
+    check("plain aux0 -1 and 5 (n 6: rows past each end draw nothing and cost nothing), RING aux0 -1 and 5 (they wrap), RING"
+          " m 14 > n 6 from -3 (each row drawn and counted at each place it is named), plain rows 4..7, and aux0 = -2 from a"
+          " PLAY parameter through pref 16 on RING and plain: pixels at step 2 and C equal the text's", res, exp)
+
+    st = [("fill", 5, 0, 0, 500, 100)]
+    cmds = arm + [m19(REC4[15], _rrec(0, 120, st)), m19(RT4, _rt([REC4[15]], 0))]
+    lines = run(cmds + [m19(16, ROWS(2, 0, 1, xL=40, y=40)), "tick 1000", play(0), "cost 0"])
+    check("a FILL wider and taller than the area counts min(w, Wa)·min(h, Ha) + 64 (500 x 100 on 200 x 60)",
+          (rcs(lines)[-1], costs(lines)), (0, [1024 + 200 * 60 + 64 + 200 * 60 + 64]))
+
+    print("-- C4 F1: the cull — a row whose band misses the area is skipped before any other work (its count; no pixel changes)")
+    res, exp, rps = [], [], {}
+    for y in (40, 31, 20, 70, 85, -200, 200):
+        cmds, ents = setup(6, 12)
+        pr = ROWS(3, 0, 6, area=(40, 40, 200, 50), xL=46, y=y)
+        lines, pics = steps_of(cmds, pr, 3, (40, 40, 200, 50))
+        rps[y] = [int(x[0]) for x in val(lines, "rowspainted")][1:]
+        base = {(40 + c, 40 + r): 3 for r in range(50) for c in range(200)}
+        o, pnt = rows_model(base, (40, 40, 200, 50), 46, y, 15, 6, 12, 0, ents, 0, 6, recs, pieces)
+        res.append((y, rcs(lines)[-1], all(p == flat(o, (40, 40, 200, 50)) for p in pics), pnt))
+    ref_y, ref_p = 40, [r[3] for r in res if r[0] == 40][0]
+    check("rows at y 40, 31, 20, 70, 85, -200 and 200 (6 bands of 11 rows at pitch 12; the area's rows 40..89): every step's"
+          " pixels equal the text's; in every message the rows past the cull are the paints times the rows whose band meets"
+          " the area (the model's count)", ([(r[1], r[2]) for r in res], [[v * ref_p for v in rps[r[0]]] == [v * r[3] for v in rps[ref_y]] for r in res],
+          ref_p > 0 and all(v > 0 for v in rps[ref_y])), ([(0, True)] * 7, [True] * 7, True))
+    print("  note  cull: rows meeting the area for y 40, 31, 20, 70, 85, -200, 200: %s; rows past the cull a message at y 40: %s" % (
+          [r[3] for r in res], rps[ref_y]))
+
+    print("-- C4 F1: the two-stage LUT ⌊⌊s·L/15⌋·lvl(t)/15⌋ at L 1, 3, 8, 12, 15 with lvl(t) eased (a one-stage LUT differs)")
+    lrecs = dict(recs)
+    for q, L in enumerate((1, 3, 8, 12, 15)):
+        lrecs[REC4[q]] = (0, 9, [("run", L, F4, 0, 0, [(c, 8) for c in GL]), ("piece", L, P4, 50, 1), ("fill", L, 64, 0, 3, 2)])
+    cmds = arm + pw + [m19(REC4[q], _rrec(*lrecs[REC4[q]])) for q in range(5)] + [m19(RT4, _rt(REC4[:5], 10))]
+    n = 7
+    pr = ROWS(n, 0, 5, area=(40, 40, 120, 60), xL=40, y=40, lvl0=15, lvl1=1, ease=1)
+    lines, pics = steps_of(cmds, pr, n, (40, 40, 120, 60))
+    want, one = [], []
+    for k in range(1, n + 1):
+        E = _E(1, n, k); lv = 15 + _mul12(1 - 15, E)
+        base = {(40 + c, 40 + r): 3 for r in range(60) for c in range(120)}
+        want.append(flat(rows_model(base, (40, 40, 120, 60), 40, 40, lv, 5, 10, 0, REC4[:5], 0, 5, lrecs, pieces)[0], (40, 40, 120, 60)))
+        one.append(flat(rows_model(base, (40, 40, 120, 60), 40, 40, lv, 5, 10, 0, REC4[:5], 0, 5, lrecs, pieces, two_stage=False)[0],
+                        (40, 40, 120, 60)))
+    check("RUNs, PIECEs and FILLs at L 1, 3, 8, 12, 15, the level eased 15 -> 1 (ease 1): steps 1..7 equal the two-stage LUT"
+          " and the FILL's ⌊L·lvl(t)/15⌋ (and the one-stage model differs at %d steps)" % sum(a != b for a, b in zip(want, one)),
+          (rcs(lines)[-1], pics == want, sum(a != b for a, b in zip(want, one)) > 0), (0, True, True))
+
+    print("-- C4 F1: ROWS against the same rows painted into one picture (⌊s·L/15⌋) and DRAWn, over a level-0 backdrop (§8.5)")
+    PA = (60, 50, 160, 40)
+    base0 = {(PA[0] + c, PA[1] + r): 0 for r in range(PA[3]) for c in range(PA[2])}
+    pic, _ = rows_model(base0, PA, PA[0], PA[1], 15, 6, 12, 0, REC4[:6], 0, 3, recs, pieces)
+    pix = [pic[(PA[0] + c, PA[1] + r)] for r in range(PA[3]) for c in range(PA[2])]
+    PIC4 = 32768 // 4
+    cmds, ents = setup(6, 12, extra=[m19(PIC4, struct.pack("<HH", PA[2], PA[3]) + rle1(pix))])
+    n = 6
+    crcs = []
+    for pr in (ROWS(n, 0, 3, back=0, area=PA, xL=PA[0], y=PA[1], lvl0=15, lvl1=4, ease=1),
+               prog2(track([seg2(DRAW, n, src=PIC4, xL=PA[0], y=PA[1], lvl0=15, lvl1=4, ease=1)], 0, PA))):
+        lines = run(cmds + [m19(16, pr), "tick 1000", play(0), "crc"] + [x for j in range(1, n) for x in (f"tick {1000 + 34 * j}", "wake", "crc")])
+        crcs.append(([l.split()[1:3] for l in lines if l.startswith("crc ")], rcs(lines)[-1]))
+    check("the rows' picture DRAWn and the rows themselves: the shadow (END) and the framebuffer CRCs equal at every step, the"
+          " level eased 15 -> 4", (crcs[0][1], crcs[1][1], crcs[0][0] == crcs[1][0], len(crcs[0][0])), (0, 0, True, n))
+
+    print("-- C4 F1: the read range (one interval, §5.6): each object a ROWS walk reads, put at the range's top — a write over"
+          " its last byte closes the instance, the next word does not; a row the segment does not name is not in it")
+    HIGH = 57344
+    G65 = _glyph(5, 7, glyph_pixels(65))
+    PREC = struct.pack("<HH", PW, PH) + rle1(PPIX)
+    def layout(top):
+        at = {"table": 20480, "record": 21504, "glyph": 22528, "font": 23552, "piece": 24576, "other": 25600}
+        if top: at[top] = HIGH
+        rec = _rrec(-1, 11, [("run", 15, at["font"] // 4, 0, 1, [(65, 6), (32, 6)]), ("piece", 15, at["piece"] // 4, 10, 1)])
+        objs = {"table": _rt([at["record"] // 4, at["other"] // 4], 12), "record": rec, "glyph": G65,
+                "font": _font({65: at["glyph"] // 4}), "piece": PREC, "other": rec}
+        ends = {"table": 8 + 2 * 2, "record": 4 + 12 + 2 + 8, "glyph": 2 + len(rle1(glyph_pixels(65))), "font": 448,
+                "piece": 4 + len(rle1(PPIX)), "other": 4 + 12 + 2 + 8}
+        return [m19(at[k] // 4, v) for k, v in objs.items()], at, ends
+    res = []
+    for top in ("table", "record", "glyph", "font", "piece", "other"):
+        ws, at, ends = layout(top)
+        pr = ROWS(30, 0, 1, src=at["table"] // 4, area=(40, 40, 200, 60), xL=46, y=42)
+        end = at[top] + ends[top]
+        st = []
+        for w in (m19((end - 1) // 4, b"\x00\x00\x00\x00"), m19((end + 3) // 4, b"\x00\x00\x00\x00")):
+            lines = run(lease + ["settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf] + ws +
+                        [m19(16, pr), "tick 1000", play(0), "tick 1034", "wake", w, "inst 0"])
+            st.append((rcs(lines)[-2], int(val(lines, "inst")[-1][1])))
+        res.append(st)
+    check("the table (8 + 2n B, its padding not), the named row's record (len B), its RUN's glyph record (2 + RLE), the font"
+          " (448 B), its PIECE's record (4 + RLE), each at the top: the word holding its last byte closes it (EMPTY), the next"
+          " word does not; the record of the row it does not name (m 1 of a table of 2) at the top: neither closes it",
+          res, [[(0, 0), (0, 1)]] * 5 + [[(0, 1), (0, 1)]])
+
+    print("-- C4 F1: the walk's refusals (5) one a case, the field rules (5), the values and the budget (12)")
+    def ref(extra, pr=None, ents=None, flags_=ALL):
+        st = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, flags_).hex(), "msg " + kf]
+        e = REC4[:6] if ents is None else ents
+        lines = run(st + writes + pw + recw + [m19(RT4, _rt(e, 12))] + list(extra) +
+                    [m19(16, pr or ROWS(4, 0, 3, xL=46, y=42)), "tick 1000", play(0), "dmg"])
+        r = rcs(lines)[-1]
+        return dmg(lines)["refReason"] if r else 0
+    BAD = REC4[12]
+    def rec_at(r, ln=None, top=-1, h=11, extra=b""): return m19(BAD, _rrec(top, h, r, extra=extra, ln=ln))
+    T = lambda *a, **k: m19(RT4, _rt(*a, **k))
+    run0 = ("run", 15, F4, 0, 1, [(65, 6), (66, 6)])
+    got = [ref([]),
+           ref([T(REC4[:6], 12, n=0)]), ref([T(REC4[:6] + [REC4[0]] * 1019, 12, n=1025)]), ref([T(REC4[:6], 12, flags=2)]),
+           ref([T(REC4[:6], 12, flags=0x80)]), ref([T(REC4[:6], 12, z=1)]),
+           ref([m19(16382, struct.pack("<HhHBB", 6, 12, 0xFFFF, 0, 0))], pr=ROWS(4, 0, 3, src=16382, xL=46, y=42)),
+           ref([], ents=[REC4[0], 0xFFFF] + REC4[2:6]), ref([], ents=[REC4[0], 0x3FFF] + REC4[2:6]),
+           ref([rec_at([run0], ln=3)], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([run0], ln=4 + 14 - 2)], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([run0], extra=b"\x00\x00")], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([run0], extra=b"\x04\x0f")], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("run", 15, F4, 0, 1, [])])], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("run", 15, F4, 0, 1, [(65, 6)], 1)])], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("run", 15, F4, 0, 1, [(65, 6), (31, 6)])])], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("run", 15, F4, 0, 1, [(1, 6)])])], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("run", 0x2F, F4, 0, 1, [(65, 6)])])], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("run", 0x8F, F4, 0, 1, [(65, 6)])])], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("piece", 0x4F, P4, 0, 1)])], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("fill", 0x1F, 0, 1, 4, 4)])], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("fill", 15, 0, 1, 0, 4)])], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("fill", 15, 0, 1, 4, 0)])], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("fill", 15, 0, 1, 4, 4, 1)])], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("piece", 15, 30208 // 4, 0, 1)]), m19(30208 // 4, struct.pack("<HH", 4, 2) + bytes([0x9F]))],
+               ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("piece", 15, 0x3FFF, 0, 1)])], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("run", 15, F4, 0, 4, [(68, 6)])], top=-1, h=11)], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("run", 15, F4, 0, -2, [(65, 6)])], top=-1, h=11)], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("piece", 15, P4, 0, 5)], top=-1, h=11)], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("fill", 15, 0, 8, 4, 3)], top=-1, h=11)], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("run", 15, 0x3FF0, 0, 1, [(65, 6)])])], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("run", 15, 30464 // 4, 0, 1, [(65, 6)])]), m19(30464 // 4, _font({65: 30976 // 4})),
+                m19(30976 // 4, bytes([0, 3, 0x1F]))], ents=[BAD] + REC4[1:6])]
+    check("ROWS taken; the walk's 5s: table n 0, n 1025, flags bit 1, flags bit 7, the reserved byte, the entries past the"
+          " cache's end, a named entry outside the cache (0xFFFF, 0x3FFF), len 3, len cutting a RUN, two bytes left over"
+          " (type 0), an item type 4, RUN n 0, its reserved byte, a code 31, a code 1, RUN opt bit 5, bit 7, PIECE opt bit"
+          " 6, FILL opt bit 4, FILL w 0, h 0, its reserved byte, a PIECE record that does not decode (a token past w·h), one"
+          " outside the cache, ink below the band (RUN, PIECE, FILL) and above it (RUN), a font outside the cache, a glyph"
+          " record of w 0", got, [0] + [5] * 31)
+    got = [ref([], ents=[REC4[0]] + REC4[1:3] + [0xFFFF, 0x3FFF, 7]),
+           ref([rec_at([("run", 15, 0x3FFF, 0, 30, [(32, 6), (0, 6), (32, 4)])], top=-1, h=11)], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([("run", 15, 0x3FFF, 0, 30, [(32, 6)]), ("fill", 3, 0, 0, 2, 2)], top=-1, h=11)], ents=[BAD] + REC4[1:6]),
+           ref([rec_at([])], ents=[BAD] + REC4[1:6])]
+    check("taken: bad entries on rows the segment does not name (CR F5); a RUN of only codes 32 and 0 whose font lies past the"
+          " cache and whose y is outside the band (it names no glyph: CR F6), and with a FILL after it; a record of no items"
+          " (len 4)", got, [0, 0, 0, 0])
+    PR = lambda **kw: ROWS(4, 0, kw.pop("m", 3), **{**dict(xL=46, y=42), **kw})
+    got = [ref([], pr=PR(m=0)), ref([], pr=PR(m=33)), ref([], pr=PR(m=3 | 0x40)), ref([], pr=PR(m=3 | 0x400)),
+           ref([], pr=PR(m=3 | 0x8000)), ref([], pr=PR(role=3)), ref([], pr=PR(role=1)), ref([], pr=PR(role=2)),
+           ref([], pr=PR(h1=1)), ref([], pr=PR(w0=1)), ref([], pr=PR(w1=1)), ref([], pr=PR(opt=0x40)), ref([], pr=PR(kind=3)),
+           ref([], pr=PR(opt=0x80)), ref([], pr=PR(m=32)), ref([], pr=PR(m=1)), ref([], pr=PR(lvl1=16)),
+           ref([], flags_=FLAG_DRAW2 | FLAG_ENGINE)]
+    check("the field rules: m 0, m 33, aux1 bit 6, bit 10, bit 15, role 3, role 1 and role 2 (F1's stage limit), h1 with"
+          " role 0, w0, w1, opt bit 6, kind 3: 5; opt bit 7, m 32, m 1 taken; an eased level 16: 12; version 2 without"
+          " EFFECTS: 5", got, [5] * 13 + [0, 0, 0, 12, 5])
+    cmds, ents = setup(6, 12)
+    lines = run(cmds + [m19(16, ROWS(30, 0, 3, xL=46, y=42)), "tick 1000", play(0), "tick 1034", "wake", retarget(0, (1, 0, 0, 0)), "dmg"])
+    check("a RETARGET of a ROWS instance is 12", (rcs(lines)[-1], dmg(lines)["refReason"]), (-1, 12))
+    cmds, ents = setup(6, 12)
+    lines = run(cmds + [m19(16, ROWS(6, 0, 3, back=3, flags=OWN, xL=46, y=42)), "tick 1000", play(0), "dmg"])
+    check("ROWS in an OWN program played: taken (ROWS is never in place)", rcs(lines)[-1], 0)
+
+    print("-- C4 F1: the budget — C at the cap (taken) and one past it (12); a plain row past an end adds nothing, RING m > n"
+          " counts a row again")
+    BW, BH = 640, 255
+    BIGPIX = [1 + (y // 40) % 15 for y in range(BH) for x in range(BW)]
+    BIG4 = 36864 // 4
+    bigw = m19(BIG4, struct.pack("<HH", BW, BH) + rle1(BIGPIX))
+    PCS = {BIG4: (BW, BH, BIGPIX)}
+    RA, RB = REC4[13], REC4[14]
+    recA = (0, 255, [("piece", 15, BIG4, 0, 0), ("fill", 9, 0, 0, 640, 255)])
+    def recB(j, fh1, fw2): return (0, 255, [("fill", 7, 0, 0, 640, 255)] * j + [("fill", 7, 0, 0, 640, fh1), ("fill", 5, 0, 0, fw2, 1)])
+    k = 4
+    def C_of(rb, ring=0, aux0=0, m=k + 1):
+        rc = {RA: recA, RB: rb}
+        return 1024 + 640 * 480 + rows_term(k + 1, ring, [RA] * k + [RB], aux0, m, rc, PCS, 640, 480)
+    j = 0
+    while 8000000 - C_of(recB(j, 1, 1)) >= 254 * 640: j += 1
+    D = 8000000 - C_of(recB(j, 1, 1))
+    fh1, fw2 = 1 + D // 640, 1 + D % 640
+    def capcase(rb, ring=0, aux0=0, m=k + 1):
+        st = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf]
+        pr = prog2(track([seg2(GLYPHS, 4, kind=2, src=RT4, lvl0=15, lvl1=15, aux0=aux0 & 0xFFFF, aux1=m, xL=0, y=0)], 3, (0, 0, 640, 480)))
+        lines = run(st + [bigw, m19(RA, _rrec(*recA)), m19(RB, _rrec(*rb)), m19(RT4, _rt([RA] * k + [RB], 0, flags=ring)),
+                          m19(16, pr), "tick 1000", play(0), "dmg", "cost 0"])
+        r = rcs(lines)[-1]
+        return (dmg(lines)["refReason"] if r else 0), C_of(rb, ring, aux0, m), (costs(lines)[0] if not r else None)
+    at, over = recB(j, fh1, fw2), (recB(j, fh1, fw2 + 1) if fw2 < 640 else recB(j, fh1 + 1, 1))
+    got = [capcase(at), capcase(over), capcase(at, m=k + 2), capcase(at, ring=1, m=k + 2), capcase(at, aux0=-1, m=k + 2)]
+    check("the cap (8,000,000 u): rows naming a 640 x 255 PIECE and FILLs whose sizes bring C to the cap exactly — taken, its kept"
+          " C the text's; a FILL one pixel wider (12); with the same table, a plain row past its end (taken, C unchanged); a RING"
+          " table counting row 0 again (12); a plain table from -1 (taken, C unchanged)",
+          [(g[0], g[1], g[2]) for g in got],
+          [(0, 8000000, 8000000), (12, 8000001, None), (0, 8000000, 8000000), (12, got[3][1], None), (0, 8000000, 8000000)])
+    print("  note  cap: %d coarse FILLs, the fine FILLs 640 x %d and %d x 1; RING's C %d" % (j, fh1, fw2, got[3][1]))
+
+    print("-- C4 F1: a SET decides the field rules with every parameter 0 (an aux1 from a parameter: m 0, 5)")
+    st = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(),
+          "settings " + control(OP_FLAGS_SET, ALL | FLAG_BIND).hex(), "msg " + kf]
+    got = []
+    for kw in (dict(aux1=3), dict(aux1=0, pref0=pref(17, 0)), dict(aux1=3, pref0=pref(16, 0)), dict(aux1=0x103)):
+        pr = prog2(track([seg2(GLYPHS, 4, kind=2, src=RT4, lvl0=15, lvl1=15, xL=46, y=42, **kw)], 3, (40, 40, 200, 60)))
+        lines = run(st + [m19(16, pr), M(bset(0, ANY, 4, 0, 1, 0)), "dmg"])
+        got.append(dmg(lines)["refReason"] if rcs(lines)[-1] else 0)
+    check("a SET of a ROWS program: m 3 taken; aux1 from pref 17 (m 0 at the SET) 5; aux0 from pref 16 taken; role 1 5 (F1)",
+          got, [0, 5, 0, 5])
+
+
 def main():
     run_vectors.build()
     fails = 0
@@ -4753,6 +5127,7 @@ def main():
     fx_fastkeep_past_end_checks(check, kf)
     fx_after_close_hint_checks(check, kf)
     c4_walk_checks(check, kf)
+    c4_rows_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
