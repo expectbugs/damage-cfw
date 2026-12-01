@@ -472,8 +472,7 @@ static __attribute__((noinline)) void damage_flow_old(customCfwContext *ctx, uin
     uint8_t lv = (uint8_t)(V.v * 0x11u);
     for (uint32_t lam = 0; lam < NL; lam++) {
         int32_t Ob = damage_flow_O(ctx, g, lam, NL, Fb), Ok = damage_flow_O(ctx, g, lam, NL, Fk);
-        if (Ob > Ha) Ob = Ha;
-        if (Ok > Ha) Ok = Ha;
+        if (Ok > Ha) Ok = Ha;                           /* Ō(k); Ō(b) needs no clamp: Ob > Ha means Ok = Ha, no row moves */
         uint32_t D = (uint32_t)(Ok - Ob) * DMG_STRIDE, nib = 2u * lam + 1u >= (uint32_t)Wa, sy = V.v == DMG_VAC_ATT ? (uint32_t)(Ha - Ok) : 0u;
         uint8_t *col = fb + ((uint32_t)l >> 1) + lam;
         for (int32_t Y = t + Ha - 1; Y >= t + Ok; Y--) {                            /* moved */
@@ -504,8 +503,7 @@ static __attribute__((noinline)) void damage_flow_new(customCfwContext *ctx, uin
     const uint8_t *bt = damage_bytetab(ctx, lut);
     if (g->aux0 & 1u) {                                                          /* axis H: the rows */
         for (int32_t q = 0; q < Ha; q++) {
-            int32_t O = damage_flow_O(ctx, g, (uint32_t)q, (uint32_t)Ha, F);
-            if (O <= -Wa || O >= Wa) continue;
+            int32_t O = damage_flow_O(ctx, g, (uint32_t)q, (uint32_t)Ha, F);   /* |O| >= Wa: an empty span */
             uint32_t row = (uint32_t)(t + q) * DMG_STRIDE;
             damage_row_blit(fb + row, shadow + row, O > 0 ? l + O : l, O < 0 ? l + Wa + O : l + Wa, -O, bt, 0);
         }
@@ -513,8 +511,7 @@ static __attribute__((noinline)) void damage_flow_new(customCfwContext *ctx, uin
     }
     uint32_t NL = ((uint32_t)Wa + 1u) >> 1;
     for (uint32_t lam = 0; lam < NL; lam++) {                                    /* axis V: the column pairs */
-        int32_t O = damage_flow_O(ctx, g, lam, NL, F);
-        if (O <= -Ha || O >= Ha) continue;
+        int32_t O = damage_flow_O(ctx, g, lam, NL, F);                  /* |O| >= Ha: no row (|O| < 2^19) */
         uint32_t xb = ((uint32_t)l >> 1) + lam, nib = 2u * lam + 1u >= (uint32_t)Wa;
         for (int32_t Y = O > 0 ? t + O : t; Y < (O < 0 ? t + Ha + O : t + Ha); Y++) {
             uint8_t *d = fb + (uint32_t)Y * DMG_STRIDE + xb, s = bt[shadow[(uint32_t)(Y - O) * DMG_STRIDE + xb]];

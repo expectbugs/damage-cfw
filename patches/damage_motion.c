@@ -566,7 +566,7 @@ static int damage_motion_anchor_ok(const damage_seg *g, uint32_t v2) {
  * context rules — `self` never in an OWN program, `new` only in one. Every check is one line. */
 static int damage_motion_seg2_ok(const damage_seg *g, uint32_t pflags) {
     uint32_t own = pflags & DMG_PROG_OWN, src = g->verb == DMG_VERB_DRAW || g->verb == DMG_VERB_REVEAL || g->verb == DMG_VERB_PIECES;
-    uint32_t inplace = ((g->verb == DMG_VERB_PIECES || g->verb == DMG_VERB_FLOW) && g->kind == DMG_SRC_RECORD) || g->verb == DMG_VERB_SHRINK;
+    uint32_t inplace = (g->verb == DMG_VERB_PIECES && g->kind == DMG_SRC_RECORD) || g->verb == DMG_VERB_SHRINK;   /* FLOW: below */
     /* C3 F4 (§7.2's table, §7.6): GLYPHS — kind 0 CELLS or 1 RAIN, h1, w0, w1 and aux1 0, RAIN's aux0 0, opt bit 7 only.
      * C4 (§8.4): kind 2 ROWS on this bit-12 build — w0 and w1 0; aux1 bits 0-5 m (1..32), bits 6-7 and 10-15 zero, bits
      * 8-9 the role (0 plain, 1 out, 2 in; 3 refused); h1 bits 0-7 N, bits 8-15 zero, the whole h1 0 with role 0; opt bit 3

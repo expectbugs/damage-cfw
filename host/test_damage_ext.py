@@ -2823,22 +2823,24 @@ def f3_refusal_checks(check, kf):
                  PN(aux1=2 | (2 << 8), dy=5, steps=5, ease=2, table=100), PN(aux1=2 | (5 << 8), dy=5, steps=5, ease=2, table=100)],
                  extra=[m19(100, T3)]), [5, 0, 5, 12])
     check("the values' 12s: gw 0, gw 65, a 17 x 16 grid (272 pieces), uniform with aux0 not 0x0101, radial with a dx, stagger on"
-          " layer old, stagger = steps, layer new src 1, layer old src 16, layer old f0 not 0, layer old radial f1 < 0, layer old"
+          " layer old, stagger = steps, layer new src 1, layer old src 0x12 (16 is the vacate's `new` on a bit-14 build, AF1),"
+          " layer old f0 not 0, layer old radial f1 < 0, layer old"
           " random gw 2, layer old random dy, an eased level 16",
           plays([PO(aux0=0 | (1 << 8)), PO(aux0=65 | (1 << 8), aux1=2), PO(aux0=17 | (16 << 8), aux1=1, dxL=0, dxR=0),
                  PO(aux0=0x0201), PO(aux0=4 | (3 << 8), aux1=1), PO(aux1=0 | (1 << 8)), PN(aux1=2 | (4 << 8), dy=5, steps=4),
-                 PN(src=1), PO(src=16), PO(w0=5), PO(aux0=4 | (3 << 8), aux1=1, dxL=0, dxR=0, w1=0xFFFF), PO(aux0=2 | (3 << 8), aux1=2),
+                 PN(src=1), PO(src=0x12), PO(w0=5), PO(aux0=4 | (3 << 8), aux1=1, dxL=0, dxR=0, w1=0xFFFF), PO(aux0=2 | (3 << 8), aux1=2),
                  PO(aux0=1 | (3 << 8), aux1=2, dy=4), PO(lvl1=16)]), [12] * 14)
     print("-- C3 F3: SHRINK's refusals (§7.2, §7.5)")
     check("taken: rows, columns, both, unscaled; every anchor pair",
           plays([SH(), SH(h0=0, h1=0, w0=60, w1=0), SH(w0=50, w1=20), SH(h0=0, h1=0)] +
                 [SH(anchor=a) for a in (0, 1, 2, 4, 5, 6, 8, 9, 10)]), [0] * 13)
-    check("the walk's 5s: kind 1, opt 1, an x, a dy, aux0, aux1, a vertical anchor 3, a horizontal anchor 3, anchor bit 4, without"
-          " OWN; the values' 12s: w1 > w0, w0 > the area's width, h0 > its height, h0 0 with h1 not, the vacate level 16, an"
-          " eased level past 15 (lvl1 16; §7.2 as decided: SHRINK's levels feed G)",
-          plays([SH(kind=1), SH(opt=1), SH(xL=1), SH(dy=1), SH(aux0=1), SH(aux1=1), SH(anchor=3), SH(anchor=12), SH(anchor=16),
+    check("the walk's 5s: kind 1, opt 4 (bits 0 and 1 are the carry and the row profile on a bit-15 build, AF1), an x, a dy,"
+          " aux0, aux1, a vertical anchor 3, a horizontal anchor 3, anchor bit 4, without"
+          " OWN; the values' 12s: w1 > w0, w0 > the area's width, h0 > its height, h0 0 with h1 not, the vacate 0x12 (16 is `new`"
+          " on a bit-14 build, AF1), an eased level past 15 (lvl1 16; §7.2 as decided: SHRINK's levels feed G)",
+          plays([SH(kind=1), SH(opt=4), SH(xL=1), SH(dy=1), SH(aux0=1), SH(aux1=1), SH(anchor=3), SH(anchor=12), SH(anchor=16),
                  prog2(track([seg2(SHRINK, 4, src=0, lvl0=15, lvl1=15, h0=40, h1=10)], NONE, A)),
-                 SH(w0=10, w1=20), SH(w0=61, w1=0), SH(h0=41), SH(h0=0, h1=5), SH(src=16), SH(lvl1=16)]), [5] * 10 + [12] * 6)
+                 SH(w0=10, w1=20), SH(w0=61, w1=0), SH(h0=41), SH(h0=0, h1=5), SH(src=0x12), SH(lvl1=16)]), [5] * 10 + [12] * 6)
     print("-- C3 F3: the in-place track's rules (§7.2, 12)")
     S1 = seg2(SHRINK, 4, src=0, lvl0=15, lvl1=15, h0=40, h1=10)
     S0 = seg2(SHRINK, 4, src=0, lvl0=15, lvl1=9)        # unscaled: a dim, it moves no pixels
@@ -5346,7 +5348,10 @@ def _af_every(T): return [1000 + 34 * j for j in range(1, T)]
 def _af_play(kf, prog, area, wakes, extra=(), between=None, P=(0, 0, 0, 0), lens="R"):
     """PLAY of `prog` at tick 1000 (its present draws step 1), then a wake at each tick of `wakes`, `between[i]` sent before
     wake i; the framebuffer's and the shadow's area before the PLAY and after each present, and the PLAY's rc"""
-    rd, sd = "fpx %d %d %d %d" % area, "px %d %d %d %d" % area
+    l, t, w, h = area
+    R = (max(0, l - 3), max(0, t - 3), min(640, l + w + 3) - max(0, l - 3), min(480, t + h + 3) - max(0, t - 3))
+    rd = "fpx %d %d %d %d" % area
+    sd = "px %d %d %d %d" % area + "\n" + "fpx %d %d %d %d" % R + "\n" + "px %d %d %d %d" % R   # the area, then the ring
     cmds = _af_arm(kf) + [m19(16, prog)] + list(extra) + [rd, sd, "tick 1000", play(0, P=P), "dmg"]
     if lens != "R": cmds[0] = "lens " + lens
     at = sum(1 for c in cmds if c.startswith("msg ")) - 1
@@ -5354,8 +5359,16 @@ def _af_play(kf, prog, area, wakes, extra=(), between=None, P=(0, 0, 0, 0), lens
     for i, tk in enumerate(wakes): cmds += list((between or {}).get(i, ())) + [f"tick {tk}", "wake", rd, sd]
     lines = run(cmds)
     reason = dmg([l for l in lines if l.startswith("dmg ")][:1])["refReason"]     # the PLAY's refusal reason (0: taken)
-    return ([l.split()[1] for l in lines if l.startswith("fpx ")], [l.split()[1] for l in lines if l.startswith("px ")],
-            reason if rcs(lines)[at] else 0)
+    fpx, px = [l.split()[1] for l in lines if l.startswith("fpx ")], [l.split()[1] for l in lines if l.startswith("px ")]
+    ring = [all(fr[i] == pr[i] for i in range(len(fr)) if not (l <= R[0] + i % R[2] < l + w and t <= R[1] + i // R[2] < t + h))
+            for fr, pr in zip(fpx[1::2], px[1::2])]
+    _AF_RING.append(all(ring))                       # read by _af_ring(): outside the area the panel shows the shadow
+    return fpx[0::2], px[0::2], reason if rcs(lines)[at] else 0
+_AF_RING = []
+def _af_ring():
+    """every play since the last call kept the panel outside the track's area equal to the shadow at every read (no pixel
+    written past the area — the odd Wa's last line a nibble, Ō clamped at Ha)"""
+    ok = all(_AF_RING); _AF_RING.clear(); return ok
 def _af_want(fb, sh, area, n, model):
     """the model chained from the area before the PLAY: step k from step k - 1, the shadow as read after step k"""
     base, want = _af_grid(fb[0], area), []
@@ -5381,8 +5394,8 @@ def af1_flow_checks(check, kf):
          dict(P=[0, 4095, 1000, 3000], f0=0, f1=30, src=5, lvl1=9, n=6)),
         ("a flat profile (n 1), the vacate 0x10 at rest (r 0), a phone frame written under it after step 2",
          dict(P=[4095], f0=0, f1=24, src=VNEW, n=5, between={1: [AF_FRAME]})),
-        ("0x11 attached with a ramp of 3 steps of 6, ease-out, a frame under it after step 3",
-         dict(P=[1000, 4095], f0=0, f1=26, src=VATT | 3 << 8, ease=1, n=6, between={2: [AF_FRAME2]})),
+        ("0x11 attached with a ramp of 3 steps of 6, ease-out, G dimming 15 -> 9 (the vacate not), a frame under it after step 3",
+         dict(P=[1000, 4095], f0=0, f1=26, src=VATT | 3 << 8, ease=1, lvl1=9, n=6, between={2: [AF_FRAME2]})),
         ("the carry: f0 9 -> f1 20 (the base holds the lines at f0), 0x10 with r = n",
          dict(P=[2000, 4095, 2000], f0=9, f1=20, src=VNEW | 5 << 8, n=5)),
         ("a table with a hold; f1 32,767 with P 4,095 (the largest offset): O reaches Ha",
@@ -5400,8 +5413,9 @@ def af1_flow_checks(check, kf):
         extra = [m19(PROF4, prof(*c["P"]))] + ([m19(TAB4, table(*tab))] if tab else [])
         fb, sh, r = _af_play(kf, pr, area, _af_every(n), extra, c.get("between"))
         if r != 0: check(f"FLOW old, {what}: the PLAY is taken", r, 0); continue
-        check(f"FLOW old, {what}: steps 1..{n} equal the text's function (b = d each step)", fb[1:],
-              _af_want(fb, sh, area, n, lambda base, s, b, k: flow_old_model(base, s, area, mv, b, k, c["f0"], c["f1"], c["P"], c["src"])))
+        check(f"FLOW old, {what}: steps 1..{n} equal the text's function (b = d each step); outside the area the shadow",
+              (fb[1:], _af_ring()),
+              (_af_want(fb, sh, area, n, lambda base, s, b, k: flow_old_model(base, s, area, mv, b, k, c["f0"], c["f1"], c["P"], c["src"])), True))
 
     print("-- AF1: FLOW layer new (§12.4, axes V and H) against the text's function, every step")
     OSC = [2000, -1500, 3000, -800, 4096]
@@ -5431,7 +5445,7 @@ def af1_flow_checks(check, kf):
             before = dict(s) if c["back"] == BNEW else {q: c["back"] for q in s}
             want.append(_af_flat(flow_new_model(s, before, area, axis, flow_F(c["f0"], c["f1"], e), c["P"],
                                                 c.get("lvl0", 15) + _mul12(c["lvl1"] - c.get("lvl0", 15), e)), area))
-        check(f"FLOW new, {what}: steps 1..{n} equal the text's function", fb[1:], want)
+        check(f"FLOW new, {what}: steps 1..{n} equal the text's function; outside the area the shadow", (fb[1:], _af_ring()), (want, True))
 
 def af1_shrink_checks(check, kf, old=False):
     print("-- AF1: SHRINK with the vacate, the carry, the row profile and the quiver (§12.2, §12.5), every step"
@@ -5465,11 +5479,11 @@ def af1_shrink_checks(check, kf, old=False):
         fb, sh, r = _af_play(kf, prog2(track(segs, NONE, B), flags=OWN), B, _af_every(T), (["shrinkold 1"] if old else []) + extra,
                              c.get("between"))
         if r != 0: check(f"SHRINK, {what}: the PLAY is taken", r, 0); continue
-        check(f"SHRINK, {what}: steps 1..{T} equal the text's function", fb[1:],
-              _af_want(fb, sh, B, T, lambda base, s, b, k: shrink2_model(base, s, B, mv, b, k, c.get("w0", 0), c.get("w1", 0),
+        check(f"SHRINK, {what}: steps 1..{T} equal the text's function; outside the area the shadow", (fb[1:], _af_ring()),
+              (_af_want(fb, sh, B, T, lambda base, s, b, k: shrink2_model(base, s, B, mv, b, k, c.get("w0", 0), c.get("w1", 0),
                                                                            c.get("h0", 0), c.get("h1", 0), c.get("anchor", 0),
                                                                            c["src"], (c.get("opt", 0) & 1) == 1, c.get("P"),
-                                                                           c.get("dxL", 0))))
+                                                                           c.get("dxL", 0))), True))
     if old: return
     print("-- AF1: PIECES layer old with the vacate 0x10 and its ramp (§12.2), every step")
     A = (41, 30, 57, 45)
@@ -5485,8 +5499,8 @@ def af1_shrink_checks(check, kf, old=False):
         if r != 0: check(f"PIECES layer old, {what}: the PLAY is taken", r, 0); continue
         g = {k_: kw[k_] for k_ in ("gw", "gh", "model")}
         g.update({k2: kw[k1] for k1, k2 in (("x", "x"), ("y", "y"), ("dx", "dx"), ("dy", "dy"), ("seed", "seed")) if k1 in kw})
-        check(f"PIECES layer old, {what}: steps 1..{n} equal the text's function", fb[1:],
-              _af_want(fb, sh, A, n, lambda base, s, b, k: pieces_vac_model(base, s, mv, b, k, kw["src"], A, **g)))
+        check(f"PIECES layer old, {what}: steps 1..{n} equal the text's function; outside the area the shadow", (fb[1:], _af_ring()),
+              (_af_want(fb, sh, A, n, lambda base, s, b, k: pieces_vac_model(base, s, mv, b, k, kw["src"], A, **g)), True))
 
 def af1_map_checks(check, kf):
     print("-- AF1: the column map against C3's pixel-at-a-time writer (§12.5)")
