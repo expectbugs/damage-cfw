@@ -37,10 +37,11 @@ FC_RELEASE = bytes([0x08, 1, 0x10, 0]) + ldelim(101, b"FC" + bytes([1, 6, 1, 0])
 OP_TELEMETRY, OP_FLAGS_SET, OP_FLAGS_CLEAR, OP_CACHE_INFO, OP_CACHE_SIZE = 1, 2, 3, 4, 5
 FLAG_PRESENTED, FLAG_CACHE_KEEP, FLAG_DRAW2, FLAG_PROBE = 0x0001, 0x0002, 0x0004, 0x8000
 FLAG_ENGINE, FLAG_ZWRITE = 0x0008, 0x0020               # C1 (FIRMWARE.md §5.8)
-FEATURES = 0x3DFF                                       # telemetry, flags, presented, cache-keep, self-test, v2 drawing, the link,
+FEATURES = 0xFDFF                                       # telemetry, flags, presented, cache-keep, self-test, v2 drawing, the link,
                                                         # C1's engine (bit 7) and riders (bit 8), C2's local input (bit 10),
-                                                        # C3's effects (bit 11), C4's ROWS (bit 12) and Pulse (bit 13); bit 9
-                                                        # (the link item) is not in C1 to C4
+                                                        # C3's effects (bit 11), C4's ROWS (bit 12) and Pulse (bit 13), AF1's
+                                                        # FLOW (bit 14) and squeeze (bit 15); bit 9 (the link item) is not in
+                                                        # C1 to C4
 FLAG_BIND = 0x0010                                      # C2 (FIRMWARE.md §6.8)
 FLAG_EFFECTS = 0x0040                                   # C3 (FIRMWARE.md §7.9)
 CONTRACT = 2
@@ -5241,6 +5242,455 @@ def same_key_checks(check, kf):
         check(f"same: the malformed key {bad!r} ends the run as a harness error, nothing written",
               (str(w[0]).startswith('harness error: fxa-same: a "same" key is'), w[2]), (True, 0))
 
+# ---- ANIM AF1 (Damage FIRMWARE.md §12.2-§12.5, §12.8-§12.10): the vacated part's `new` (0x10 at rest, 0x11 attached) and
+# its ramp, the line profile, FLOW (verb 7), the later track that waits out the move, SHRINK's carry, row profile and
+# quiver, and the column map — written from the contract text, never from the C ----
+FLOW = 7
+VNEW, VATT = 0x10, 0x11
+PROF4, TAB4 = 1024, 1536                    # off4 of the profiles (byte 4096) and of the tables (byte 6144)
+def prof(*P, z=0): return bytes([len(P), z]) + struct.pack(f"<{len(P)}H", *P)       # n u8 · 0 u8 · P[n] u16 (§12.3)
+def prof_P(P, lam, NL):
+    """§12.3: P(λ) over NL lines — P[0] when n = 1 or NL = 1; else linear between entries (u32), the last on line NL - 1"""
+    n = len(P)
+    if n == 1 or NL == 1: return P[0]
+    i, nu = divmod(lam * (n - 1), NL - 1)
+    return P[n - 1] if i == n - 1 else (P[i] * (NL - 1 - nu) + P[i + 1] * nu) // (NL - 1)
+def lutl(level): return [(i * level) // 15 for i in range(16)]           # §2's v1 LUT (make_lut), no inverse
+def vac_pix(src, j, s):
+    """§12.2: a vacated pixel whose source value is s (0 outside the area) at the segment's local step j"""
+    v, r = src & 0xFF, src >> 8
+    if v <= 15: return v
+    return s if r == 0 or j >= r else lutl((15 * j) // r)[s]
+def flow_F(f0, f1, e): return _s32(f0 + _mul12(f1 - f0, e))             # §12.4: F = f0 + (((f1 - f0)·e + 2048) >> 12)
+
+def flow_old_model(base, shadow, area, mv, b, k, f0, f1, P, src):
+    """§12.4 kind 0 (axis V) from base step b to k: line λ = (x - l) >> 1 moved down by Ō = min(O, Ha)"""
+    l, t, Wa, Ha = area
+    NL = (Wa + 1) >> 1
+    def Ob(kk, lam): return min(_mul(prof_P(P, lam, NL), flow_F(f0, f1, mv.e(kk))) >> 12, Ha)
+    G, j, out = mv.G(b, k), mv.j(k), {}
+    for x in range(l, l + Wa):
+        ok, ob = Ob(k, (x - l) >> 1), Ob(b, (x - l) >> 1)
+        for Y in range(t, t + Ha):
+            if Y >= t + ok: out[(x, Y)] = G[base[(x, Y - (ok - ob))]]; continue
+            sy = Y if src & 0xFF == VNEW else Y + Ha - ok
+            out[(x, Y)] = vac_pix(src, j, shadow[(x, sy)] if src & 0xFF >= VNEW else 0)
+    return out
+
+def flow_new_model(shadow, before, area, axis, F, P, lvl):
+    """§12.4 kind 4: over the backdrop (`before`), the shadow's lines displaced by O through make_lut(lvl); a pixel whose
+    source lies outside the area is not drawn"""
+    l, t, Wa, Ha = area
+    NL = (Wa + 1) >> 1 if axis == 0 else Ha
+    lut, out = lutl(lvl), dict(before)
+    for x in range(l, l + Wa):
+        for Y in range(t, t + Ha):
+            O = _mul(prof_P(P, (x - l) >> 1 if axis == 0 else Y - t, NL), F) >> 12
+            sx, sy = (x, Y - O) if axis == 0 else (x - O, Y)
+            if l <= sx < l + Wa and t <= sy < t + Ha: out[(x, Y)] = lut[shadow[(sx, sy)]]
+    return out
+
+def shrink2_model(base, shadow, area, mv, b, k, w0, w1, h0, h1, anchor, src, carry=False, P=None, dxL=0):
+    """§7.5 with §12.5's carry, row profile and quiver and §12.2's vacate, from base step b to k"""
+    l, t, Wa, Ha = area
+    def size(kk, full, s0, s1):
+        if (s0 | s1) == 0: return full
+        return full if kk == 0 and not carry else s0 + _mul12(s1 - s0, mv.e(kk))
+    Wb, Wk, Hb, Hk = size(b, Wa, w0, w1), size(k, Wa, w0, w1), size(b, Ha, h0, h1), size(k, Ha, h0, h1)
+    def Wr(W, r): return W if P is None else min(Wa, W + ((W * prof_P(P, r, Ha) + 2048) >> 12))
+    def places(full, sz, a):
+        o = (full - sz) >> 1 if a == 1 else full - sz if a == 2 else 0
+        return {R: o + r for r, R in enumerate(sorted(drop_order(full)[:sz]))}
+    j, J = mv.j(k), 0
+    if mv.pre < k <= mv.pre + mv.n:                                          # the quiver: inside the segment's own steps
+        c, i = 0, j
+        while i >= 1 and _E(mv.ease, mv.n, i, mv.tab) == _E(mv.ease, mv.n, i - 1, mv.tab): c += 1; i -= 1
+        J = dxL if c % 2 else 0
+    inv_r, rowsb = {v: R for R, v in places(Ha, Hk, anchor & 3).items()}, places(Ha, Hb, anchor & 3)
+    G, out = mv.G(b, k), {}
+    for qy in range(Ha):
+        Wkr, Wbr = Wr(Wk, qy), Wr(Wb, qy)
+        inv_c, colsb = {v: C for C, v in places(Wa, Wkr, anchor >> 2).items()}, places(Wa, Wbr, anchor >> 2)
+        for qx in range(Wa):
+            X, Y = l + qx, t + qy
+            if qy in inv_r and qx in inv_c:
+                out[(X, Y)] = G[base[(l + colsb[inv_c[qx]], t + rowsb[inv_r[qy]])]]; continue
+            sx, sy = X, Y
+            if src & 0xFF == VATT and (w0 | w1): A = Wkr + J; sx = X - A if (anchor >> 2) == 0 else X + A
+            elif src & 0xFF == VATT: A = Hk + J; sy = Y - A if (anchor & 3) == 0 else Y + A
+            out[(X, Y)] = vac_pix(src, j, shadow[(sx, sy)] if l <= sx < l + Wa and t <= sy < t + Ha else 0)
+    return out
+
+def pieces_vac_model(base, shadow, mv, b, k, src, area, **kw):
+    """§7.4's layer old with §12.2's vacate (a level or 0x10 at rest, the ramp)"""
+    out = pieces_old_model(base, area, mv, b, k, vac=-1, **kw)
+    return {q: (vac_pix(src, mv.j(k), shadow[q]) if v == -1 else v) for q, v in out.items()}
+
+def _af_arm(kf):
+    LV = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15]
+    paint = "msg " + batch_hex(bytes([21]) + rect(0, 0, 640, 480) + bytes([2]),
+                               *[bytes([21]) + rect(30 + 5 * i + (i % 3), 20 + (i * 7) % 40, 1 + i % 4, 200) + bytes([LV[i % 14]]) for i in range(60)],
+                               *[bytes([21]) + rect(20, 30 + 9 * r, 400, 1 + r % 3) + bytes([(r * 5) % 16]) for r in range(20)])
+    return ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(),
+            "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS).hex(), "msg " + kf, paint]
+def _af_frame(*fills): return "msg " + batch_hex(*[bytes([21]) + rect(*r) + bytes([lv]) for r, lv in fills])
+AF_FRAME = _af_frame(((44, 28, 9, 40), 13), ((58, 36, 21, 5), 9), ((0, 0, 3, 3), 1))      # a phone frame under the owner
+AF_FRAME2 = _af_frame(((40, 40, 60, 12), 14), ((70, 20, 4, 60), 0))
+def _af_grid(hexs, area):
+    l, t, w, h = area
+    return {(l + c, t + r): int(hexs[r * w + c], 16) for r in range(h) for c in range(w)}
+def _af_flat(g, area):
+    l, t, w, h = area
+    return "".join("%x" % g[(l + c, t + r)] for r in range(h) for c in range(w))
+def _af_every(T): return [1000 + 34 * j for j in range(1, T)]
+def _af_play(kf, prog, area, wakes, extra=(), between=None, P=(0, 0, 0, 0), lens="R"):
+    """PLAY of `prog` at tick 1000 (its present draws step 1), then a wake at each tick of `wakes`, `between[i]` sent before
+    wake i; the framebuffer's and the shadow's area before the PLAY and after each present, and the PLAY's rc"""
+    rd, sd = "fpx %d %d %d %d" % area, "px %d %d %d %d" % area
+    cmds = _af_arm(kf) + [m19(16, prog)] + list(extra) + [rd, sd, "tick 1000", play(0, P=P)]
+    if lens != "R": cmds[0] = "lens " + lens
+    at = sum(1 for c in cmds if c.startswith("msg ")) - 1
+    cmds += [rd, sd]
+    for i, tk in enumerate(wakes): cmds += list((between or {}).get(i, ())) + [f"tick {tk}", "wake", rd, sd]
+    lines = run(cmds)
+    return ([l.split()[1] for l in lines if l.startswith("fpx ")], [l.split()[1] for l in lines if l.startswith("px ")],
+            rcs(lines)[at])
+def _af_want(fb, sh, area, n, model):
+    """the model chained from the area before the PLAY: step k from step k - 1, the shadow as read after step k"""
+    base, want = _af_grid(fb[0], area), []
+    for k in range(1, n + 1):
+        out = model(base, _af_grid(sh[k], area), k - 1, k); want.append(_af_flat(out, area)); base = out
+    return want
+def _af_flow(n, kind=0, src=5, P0=None, **kw):
+    """a FLOW segment; its profile at PROF4 unless h1 says otherwise"""
+    base = dict(kind=kind, src=src, lvl0=15, lvl1=15, h1=PROF4)
+    base.update(kw)
+    return seg2(FLOW, n, **base)
+
+def af1_flow_checks(check, kf):
+    print("-- AF1: the line profile's P(λ) (§12.3)")
+    check("P(λ) at n = 1, NL = 1, n = 2 over 5 lines, n = 128 over 3 lines and n = 3 over 4 lines (written out by hand)",
+          [prof_P([77], 3, 9), prof_P([5, 900], 0, 1), [prof_P([0, 4000], i, 5) for i in range(5)],
+           [prof_P(list(range(0, 4096, 32)), i, 3) for i in range(3)], [prof_P([0, 3000, 30], i, 4) for i in range(4)]],
+          [77, 5, [0, 1000, 2000, 3000, 4000], [0, 2032, 4064], [0, 2000, 2010, 30]])
+    print("-- AF1: FLOW layer old (§12.4, axis V) against the text's function, every step")
+    A = (40, 30, 33, 24)
+    cases = [
+        ("a drip profile (n 4 over 17 lines, the last line one pixel), the vacate level 5, G dimming 15 -> 9, linear",
+         dict(P=[0, 4095, 1000, 3000], f0=0, f1=30, src=5, lvl1=9, n=6)),
+        ("a flat profile (n 1), the vacate 0x10 at rest (r 0), a phone frame written under it after step 2",
+         dict(P=[4095], f0=0, f1=24, src=VNEW, n=5, between={1: [AF_FRAME]})),
+        ("0x11 attached with a ramp of 3 steps of 6, ease-out, a frame under it after step 3",
+         dict(P=[1000, 4095], f0=0, f1=26, src=VATT | 3 << 8, ease=1, n=6, between={2: [AF_FRAME2]})),
+        ("the carry: f0 9 -> f1 20 (the base holds the lines at f0), 0x10 with r = n",
+         dict(P=[2000, 4095, 2000], f0=9, f1=20, src=VNEW | 5 << 8, n=5)),
+        ("a table with a hold; f1 32,767 with P 4,095 (the largest offset): O reaches Ha",
+         dict(P=[4095], f0=0, f1=32767, src=7, ease=2, tab=[100, 100, 4096], n=3)),
+        ("a per-lens track (both left edges even, the right lens's drawn), 0x11 with r 1",
+         dict(P=[4095, 0, 4095], f0=0, f1=40, src=VATT | 1 << 8, n=4, areaR=(100, 44, 33, 24))),
+    ]
+    for what, c in cases:
+        n, tab = c["n"], c.get("tab")
+        mv = Mover(0, n, c.get("ease", 0), tab, 15, c.get("lvl1", 15))
+        sg = _af_flow(n, src=c["src"], lvl1=c.get("lvl1", 15), w0=c["f0"], w1=c["f1"], ease=c.get("ease", 0),
+                      table=TAB4 if tab else 0)
+        area = c.get("areaR", A)
+        pr = prog2(track([sg], NONE, A, areaR=c.get("areaR")), flags=OWN)
+        extra = [m19(PROF4, prof(*c["P"]))] + ([m19(TAB4, table(*tab))] if tab else [])
+        fb, sh, r = _af_play(kf, pr, area, _af_every(n), extra, c.get("between"))
+        if r != 0: check(f"FLOW old, {what}: the PLAY is taken", r, 0); continue
+        check(f"FLOW old, {what}: steps 1..{n} equal the text's function (b = d each step)", fb[1:],
+              _af_want(fb, sh, area, n, lambda base, s, b, k: flow_old_model(base, s, area, mv, b, k, c["f0"], c["f1"], c["P"], c["src"])))
+
+    print("-- AF1: FLOW layer new (§12.4, axes V and H) against the text's function, every step")
+    OSC = [2000, -1500, 3000, -800, 4096]
+    cases = [
+        ("axis V, an oscillating table (signed), f0 -10 -> f1 30, over a level backdrop, the ramp 15 -> 6", 0,
+         dict(P=[4095, 0, 4095], f0=-10, f1=30, back=3, lvl1=6, tab=OSC)),
+        ("axis H over the backdrop `new`, f0 -20 -> f1 20, a frame under it after step 2", 1,
+         dict(P=[4095, 1000], f0=-20, f1=20, back=BNEW, lvl1=15, tab=OSC, between={1: [AF_FRAME]})),
+        ("axis V per lens (the right lens's area), linear", 0,
+         dict(P=[3000, 4095], f0=0, f1=-25, back=1, lvl1=12, tab=None, areaR=(120, 50, 33, 24))),
+        ("F past s16 (f0 32,767, f1 -32,768, E -2,048 and -4,096) with P 4,095: O 65,519 and 98,278, past the area — the backdrop alone", 0,
+         dict(P=[4095], f0=32767, f1=-32768, back=4, lvl1=15, tab=[-2048, -4096, 4096])),
+    ]
+    for what, axis, c in cases:
+        tab = c["tab"]; n = len(tab) if tab else 5
+        sg = _af_flow(n, kind=SRC_NEW, src=0, lvl1=c["lvl1"], w0=c["f0"] & 0xFFFF, w1=c["f1"] & 0xFFFF, aux0=axis,
+                      ease=2 if tab else 0, table=TAB4 if tab else 0)
+        area = c.get("areaR", A)
+        pr = prog2(track([sg], c["back"], A, areaR=c.get("areaR")), flags=OWN)
+        extra = [m19(PROF4, prof(*c["P"]))] + ([m19(TAB4, table(*tab))] if tab else [])
+        fb, sh, r = _af_play(kf, pr, area, _af_every(n), extra, c.get("between"))
+        if r != 0: check(f"FLOW new, {what}: the PLAY is taken", r, 0); continue
+        want = []
+        for k in range(1, n + 1):
+            e = _E(2 if tab else 0, n, k, tab)
+            s = _af_grid(sh[k], area)
+            before = dict(s) if c["back"] == BNEW else {q: c["back"] for q in s}
+            want.append(_af_flat(flow_new_model(s, before, area, axis, flow_F(c["f0"], c["f1"], e), c["P"],
+                                                15 + _mul12(c["lvl1"] - 15, e)), area))
+        check(f"FLOW new, {what}: steps 1..{n} equal the text's function", fb[1:], want)
+
+def af1_shrink_checks(check, kf, old=False):
+    print("-- AF1: SHRINK with the vacate, the carry, the row profile and the quiver (§12.2, §12.5), every step"
+          + (" — C3's pixel-at-a-time writer forced (the host door)" if old else ""))
+    B = (60, 40, 37, 23)
+    Q = [500, 500, 1000, 1000, 1000, 2000, 2000, 2000, 2000, 4096]           # flat runs of 1, 2 and 3 (two runs of 1..)
+    cases = [
+        ("columns 37 -> 5, 0x10 with a ramp of 2, a frame under it after step 1", dict(w0=37, w1=5, src=VNEW | 2 << 8, between={0: [AF_FRAME]})),
+        ("columns 37 -> 3, 0x11 anchor left, G dimming 15 -> 9", dict(w0=37, w1=3, src=VATT, lvl1=9)),
+        ("columns 37 -> 3, 0x11 anchor right with a ramp of 2", dict(w0=37, w1=3, src=VATT | 2 << 8, anchor=8)),
+        ("rows 23 -> 4, 0x11 anchor top", dict(h0=23, h1=4, src=VATT)),
+        ("rows 23 -> 4, 0x11 anchor bottom, a frame under it after step 3", dict(h0=23, h1=4, src=VATT, anchor=2, between={2: [AF_FRAME]})),
+        ("a bell row profile (0, 4095, 0), columns to 0, the level 4, the centre anchor", dict(w0=37, w1=0, src=4, opt=2, P=[0, 4095, 0], anchor=4)),
+        ("a ramp row profile (0 -> 4095) clamped at Wa, 0x11 left: the new screen's edge bows", dict(w0=30, w1=6, src=VATT, opt=2, P=[0, 4095])),
+        ("the carry (opt bit 0): the base at w0 20 of 37, 0x10", dict(w0=20, w1=4, src=VNEW, opt=1)),
+        ("the carry and a profile (opt bits 0 and 1), the level 3", dict(w0=25, w1=2, src=3, opt=3, P=[4095, 0, 2048])),
+        ("the quiver dxL 5 at flat runs of 1, 2 and 3 (two runs in one table), 0x11 left, [WAIT 2, SHRINK 10, WAIT 2]",
+         dict(w0=37, w1=3, src=VATT, dxL=5, tab=Q, pre=2, post=2)),
+        ("dxL 0 at the same table: no quiver", dict(w0=37, w1=3, src=VATT, tab=Q, pre=2, post=2)),
+    ]
+    for what, c in cases:
+        tab, pre, post = c.get("tab"), c.get("pre", 0), c.get("post", 0)
+        n = len(tab) if tab else 5
+        mv = Mover(pre, n, 2 if tab else 1, tab, 15, c.get("lvl1", 15))
+        sg = seg2(SHRINK, n, ease=2 if tab else 1, table=TAB4 if tab else 0, src=c["src"], lvl0=15, lvl1=c.get("lvl1", 15),
+                  w0=c.get("w0", 0), w1=c.get("w1", 0), h0=c.get("h0", 0), h1=c.get("h1", 0), anchor=c.get("anchor", 0),
+                  opt=c.get("opt", 0), aux0=PROF4 if c.get("P") else 0, dxL=c.get("dxL", 0), dxR=c.get("dxL", 0))
+        segs = ([seg2(WAIT, pre)] if pre else []) + [sg] + ([seg2(WAIT, post)] if post else [])
+        T = pre + n + post
+        extra = ([m19(PROF4, prof(*c["P"]))] if c.get("P") else []) + ([m19(TAB4, table(*tab))] if tab else [])
+        fb, sh, r = _af_play(kf, prog2(track(segs, NONE, B), flags=OWN), B, _af_every(T), (["shrinkold 1"] if old else []) + extra,
+                             c.get("between"))
+        if r != 0: check(f"SHRINK, {what}: the PLAY is taken", r, 0); continue
+        check(f"SHRINK, {what}: steps 1..{T} equal the text's function", fb[1:],
+              _af_want(fb, sh, B, T, lambda base, s, b, k: shrink2_model(base, s, B, mv, b, k, c.get("w0", 0), c.get("w1", 0),
+                                                                           c.get("h0", 0), c.get("h1", 0), c.get("anchor", 0),
+                                                                           c["src"], (c.get("opt", 0) & 1) == 1, c.get("P"),
+                                                                           c.get("dxL", 0))))
+    if old: return
+    print("-- AF1: PIECES layer old with the vacate 0x10 and its ramp (§12.2), every step")
+    A = (41, 30, 57, 45)
+    for what, kw, n, between in (
+            ("uniform, 0x10 at rest (r 0), a frame under it after step 2", dict(model=0, gw=1, gh=1, dx=13, dy=-9, src=VNEW, lvl1=7), 6, {1: [AF_FRAME]}),
+            ("radial 4x3, 0x10 with r = n (5)", dict(model=1, gw=4, gh=3, x=60, y=50, src=VNEW | 5 << 8), 5, None),
+            ("random slices, 0x10 with r 1", dict(model=2, gw=1, gh=9, dx=40, seed=77, src=VNEW | 1 << 8), 6, None)):
+        mv = Mover(0, n, 0, None, 15, kw.get("lvl1", 15))
+        sg = seg2(PIECES, n, kind=0, src=kw["src"], xL=kw.get("x", 0), xR=kw.get("x", 0), y=kw.get("y", 0), dxL=kw.get("dx", 0),
+                  dxR=kw.get("dx", 0), dy=kw.get("dy", 0), lvl0=15, lvl1=kw.get("lvl1", 15), h0=kw.get("seed", 0), w1=4096,
+                  aux0=kw["gw"] | (kw["gh"] << 8), aux1=kw["model"])
+        fb, sh, r = _af_play(kf, prog2(track([sg], NONE, A), flags=OWN), A, _af_every(n), (), between)
+        if r != 0: check(f"PIECES layer old, {what}: the PLAY is taken", r, 0); continue
+        g = {k_: kw[k_] for k_ in ("gw", "gh", "model")}
+        g.update({k2: kw[k1] for k1, k2 in (("x", "x"), ("y", "y"), ("dx", "dx"), ("dy", "dy"), ("seed", "seed")) if k1 in kw})
+        check(f"PIECES layer old, {what}: steps 1..{n} equal the text's function", fb[1:],
+              _af_want(fb, sh, A, n, lambda base, s, b, k: pieces_vac_model(base, s, mv, b, k, kw["src"], A, **g)))
+
+def af1_map_checks(check, kf):
+    print("-- AF1: the column map against C3's pixel-at-a-time writer (§12.5)")
+    lines = run(["lens R", "shrinkdiff 7 3000", "shrinkdiff 1234 3000"])
+    d = [[int(v) for v in l.split()[1:]] for l in lines if l.startswith("shrinkdiff ")]
+    check("the host differential, two seeds of 3,000 rows each (random areas with odd and even l and Wa, every anchor, sizes"
+          " W(k) <= W(b) <= Wa, random G and rows): no byte different, and odd l, odd Wa and odd edges all met",
+          [(x[0], x[1], x[3] > 300, x[4] > 300, x[5] > 300) for x in d], [(3000, 0, True, True, True)] * 2)
+    af1_shrink_checks(check, kf, old=True)
+    print("-- AF1: C3's SHRINK cases twice — the map, then the old writer forced: the same framebuffer at every step")
+    B = (60, 40, 37, 23)
+    same = []
+    for (w0, w1, h0, h1) in ((37, 9, 0, 0), (37, 0, 23, 0), (30, 12, 20, 7), (37, 1, 0, 0), (37, 36, 0, 0)):
+        for anchor in (0x0, 0x5, 0xA, 0x9, 0x6):
+            pr = prog2(track([seg2(SHRINK, 5, ease=1, src=11, lvl0=15, lvl1=9, h0=h0, h1=h1, w0=w0, w1=w1, anchor=anchor)], NONE, B), flags=OWN)
+            a, _, ra = _af_play(kf, pr, B, _af_every(5))
+            o, _, ro = _af_play(kf, pr, B, _af_every(5), ["shrinkold 1"])
+            same.append((ra, ro, a == o))
+    check("25 programs (W 1 and Wa - 1 among them, every anchor pair): taken, and the two writers' pictures equal",
+          same, [(0, 0, True)] * 25)
+
+def af1_after_checks(check, kf):
+    print("-- AF1: §12.8 — a later track that waits out the move")
+    A = (40, 30, 33, 24)
+    L = (50, 34, 12, 10)                                               # inside A: it meets the in-place track
+    mvF = Mover(2, 4, 0, None, 15, 15)
+    fl = [seg2(WAIT, 2), _af_flow(4, src=6, w0=0, w1=30)]
+    def later(w, pref0=0): return track([seg2(WAIT, w, pref0=pref0), seg2(FILL, 3, kind=12)], 2, L)
+    def model(base, s, b, k):
+        out = flow_old_model(base, s, A, mvF, b, k, 0, 30, [4095, 1000], 6)
+        if k > 6: out.update({(x, y): 12 for x in range(L[0], L[0] + L[2]) for y in range(L[1], L[1] + L[3])})
+        return out
+    ext = [m19(PROF4, prof(4095, 1000))]
+    fb, sh, r = _af_play(kf, prog2(track(fl, NONE, A), later(6), flags=OWN), A, _af_every(9), ext)
+    check("over FLOW old [WAIT 2, FLOW 4] (s_e 6), a FILL track waiting exactly 6 steps: taken; it paints nothing — no"
+          " backdrop, no state — at steps 1..6 and from 7 on as §5.4 says", (r, fb[1:] if r == 0 else None),
+          (0, _af_want(fb, sh, A, 9, model) if r == 0 else None))
+    _, _, r5 = _af_play(kf, prog2(track(fl, NONE, A), later(5), flags=OWN), A, [], ext)
+    _, _, rp6 = _af_play(kf, prog2(track(fl, NONE, A), later(1, pref(13, 0)), flags=OWN), A, [], ext, P=(6, 0, 0, 0))
+    _, _, rp5 = _af_play(kf, prog2(track(fl, NONE, A), later(1, pref(13, 0)), flags=OWN), A, [], ext, P=(5, 0, 0, 0))
+    check("waiting s_e - 1 steps: 12; s_e reached by a substituted WAIT (pref 13, P0 6) taken and P0 5 refused 12",
+          (r5, rp6, rp5), (12, 0, 12))
+    import random
+    rnd = random.Random(12)
+    full, _, _ = _af_play(kf, prog2(track(fl, NONE, A), later(6), flags=OWN), A, _af_every(9), ext)
+    ok = True
+    for trial in range(5):
+        sub = sorted(rnd.sample(_af_every(9), rnd.randint(1, 7)))
+        if _af_every(9)[-1] not in sub: sub.append(_af_every(9)[-1])
+        part, _, _ = _af_play(kf, prog2(track(fl, NONE, A), later(6), flags=OWN), A, sub, ext)
+        ok &= part[-1] == full[-1] and all(part[i + 2] == full[min(9, 1 + (tk - 1000) // 34)] for i, tk in enumerate(sub))
+    check("a fold across s_e: 5 random schedules (steps passed over on both sides of 6) draw the every-step picture at each"
+          " step they draw", ok, True)
+    B = (60, 40, 37, 23)
+    rs = [_af_play(kf, prog2(track([seg2(WAIT, 1), seg2(SHRINK, 5, src=VNEW, lvl0=15, lvl1=15, w0=37, w1=0)], NONE, B),
+                             track([seg2(WAIT, w), seg2(FILL, 2, kind=3)], 1, (70, 45, 10, 8)), flags=OWN), B, [])[2] for w in (6, 5)]
+    A2 = (41, 30, 57, 45)
+    pc = seg2(PIECES, 4, kind=0, src=3, dxL=13, dxR=13, lvl0=15, lvl1=15, w1=4096, aux0=0x0101)
+    rs += [_af_play(kf, prog2(track([pc], NONE, A2), track([seg2(WAIT, w), seg2(FILL, 2, kind=3)], 1, (50, 40, 9, 9)), flags=OWN),
+                    A2, [])[2] for w in (4, 3)]
+    check("over SHRINK (s_e 1 + 5) and PIECES layer old (s_e 4): waiting s_e taken, s_e - 1 refused 12", rs, [0, 12, 0, 12])
+    pr = prog2(track(fl, NONE, A), track([seg2(WAIT, 6), seg2(FILL, 2, kind=2)], 2, (60, 40, 60, 30)),
+               track([seg2(FILL, 2, kind=1)], NONE, (100, 60, 10, 8)), flags=OWN)
+    check("a none-backdrop track lying inside a waiting track (and in no other that paints its whole area) is refused 2",
+          _af_play(kf, pr, A, [], ext)[2], 2)
+    pr = prog2(track(fl, NONE, A), track([seg2(WAIT, 7), seg2(FILL, 2, kind=2)], 2, (60, 40, 60, 30)),
+               track([seg2(FILL, 2, kind=1)], NONE, (100, 60, 10, 8)), track([seg2(FILL, 1, kind=4)], 3, (200, 200, 10, 10)), flags=OWN)
+    check("a track over a still in-place track is not a waiting track (paints its whole area): FLOW with f1 = f0 under a"
+          " level track holding a none-backdrop one, taken", _af_play(kf, prog2(track([seg2(WAIT, 2), _af_flow(4, src=6, w0=9, w1=9)], NONE, A),
+                                                                         track([seg2(WAIT, 7), seg2(FILL, 2, kind=2)], 2, (60, 40, 60, 30)),
+                                                                         track([seg2(FILL, 2, kind=1)], NONE, (62, 42, 10, 8)), flags=OWN), A, [], ext)[2], 0)
+
+def af1_refusal_checks(check, kf):
+    print("-- AF1: the walk's 5s, the values' 12s, in §12.9's order, each case reaching its own check alone")
+    A = (40, 30, 34, 24)
+    B = (60, 40, 37, 23)
+    setup = _af_arm(kf) + [m19(PROF4, prof(4095, 1000, 2000)), m19(1040, bytes([0, 0, 1, 0])), m19(0x3FFF, bytes([3, 0, 1, 0])),
+                           m19(1050, prof(*range(129))), m19(1120, prof(5, 6, z=1)), m19(1130, prof(5, 4096)),
+                           m19(1140, prof(4095, 0)), m19(1150, prof(*range(0, 4096, 32))), m19(TAB4, table(3000, 2000, 1000, 4096)),
+                           m19(TAB4 + 8, table(100, 200, 300, 4096))]
+    def plays(progs, P=(0, 0, 0, 0)):
+        cmds = list(setup)
+        for pr in progs: cmds += [close(0xFF), m19(16, pr), play(0, P=P), "dmg"]
+        lines = run(cmds)
+        d = [dmg([l]) for l in lines if l.startswith("dmg ")]
+        r = rcs(lines)[-3 * len(progs) + 2::3]
+        return [x["refReason"] if rc else 0 for rc, x in zip(r, d)]
+    def FL(n=4, back=NONE, area=A, flags=OWN, areaR=None, **kw):
+        base = dict(kind=0, src=5, lvl0=15, lvl1=15, h1=PROF4, w0=0, w1=20)
+        base.update(kw)
+        return prog2(track([seg2(FLOW, n, **base)], back, area, areaR=areaR), flags=flags)
+    def SH(n=4, perlens=None, areaR=None, **kw):
+        base = dict(src=0, lvl0=15, lvl1=15, w0=37, w1=5)
+        base.update(kw)
+        return prog2(track([seg2(SHRINK, n, **base)], NONE, B, areaR=areaR, perlens=perlens), flags=OWN)
+    def PO(**kw):
+        base = dict(kind=0, src=3, dxL=10, dxR=10, lvl0=15, lvl1=15, w1=4096, aux0=0x0101, aux1=0)
+        base.update(kw)
+        return prog2(track([seg2(PIECES, 4, **base)], NONE, A), flags=OWN)
+    cases = [
+        ("FLOW old and new taken (the base programs)", [FL(), FL(kind=SRC_NEW, src=0, back=3)], [0, 0]),
+        ("verb 8 (BURN, bit 16 not in this build) 5", [prog2(track([seg2(8, 4)], NONE, A), flags=OWN)], [5]),
+        ("FLOW kind 1, 2, 3 each 5", [FL(kind=1), FL(kind=2), FL(kind=3)], [5, 5, 5]),
+        ("each field FLOW does not use (xL, y, dxL, dy, h0, aux1, anchor) 5", [FL(xL=2, xR=2), FL(y=1), FL(dxL=1, dxR=1), FL(dy=1),
+                                                                             FL(h0=1), FL(aux1=1), FL(anchor=1)], [5] * 7),
+        ("an opt bit 5; aux0 bits 1-15 5", [FL(opt=1), FL(opt=0x80), FL(aux0=2), FL(aux0=0x8000)], [5, 5, 5, 5]),
+        ("FLOW without OWN (kind 0 and kind 4) 5", [FL(flags=0), FL(kind=SRC_NEW, src=0, back=3, flags=0)], [5, 5]),
+        ("FLOW old over a level backdrop 5; its falling table 5 (kind 4 with the same table taken)",
+         [FL(back=3), FL(ease=2, table=TAB4), FL(kind=SRC_NEW, src=0, back=3, ease=2, table=TAB4)], [5, 5, 0]),
+        ("the profile: n 0, n 129, the reserved byte, an entry 4,096, the record past the cache 5; an entry 4,095 and n 128 taken",
+         [FL(h1=1040), FL(h1=1050), FL(h1=1120), FL(h1=1130), FL(h1=0x3FFF), FL(h1=1140), FL(h1=1150)], [5, 5, 5, 5, 5, 0, 0]),
+        ("FLOW old on axis H 12; an odd left edge on axis V 12 (kind 0, kind 4, the right lens only); axis H kind 4 at an odd edge taken",
+         [FL(aux0=1), FL(area=(41, 30, 33, 24)), FL(kind=SRC_NEW, src=0, back=3, area=(41, 30, 33, 24)),
+          FL(area=(40, 30, 33, 24), areaR=(43, 30, 33, 24)), FL(kind=SRC_NEW, src=0, back=3, aux0=1, area=(41, 30, 33, 24))],
+         [12, 12, 12, 12, 0]),
+        ("kind 0's f0 < 0, f1 < f0 12; f0 = f1 taken", [FL(w0=0xFFF0, w1=20), FL(w0=30, w1=20), FL(w0=20, w1=20)], [12, 12, 0]),
+        ("FLOW's src: a level with a ramp byte, 0x10 with r past n, v 0x12, kind 4 not 0 — 12; 0x11 with r = n taken",
+         [FL(src=5 | 1 << 8), FL(src=VNEW | 5 << 8), FL(src=0x12), FL(kind=SRC_NEW, src=VNEW, back=3), FL(src=VATT | 4 << 8)],
+         [12, 12, 12, 12, 0]),
+        ("an eased level past 15 12", [FL(lvl1=16)], [12]),
+        ("SHRINK: opt bits 2-7 5, aux0 without opt bit 1 5, aux1 5, y 5, a profile past the cache 5",
+         [SH(opt=4), SH(opt=0x80), SH(aux0=PROF4), SH(aux1=1), SH(y=1), SH(opt=2, aux0=0x3FFF)], [5, 5, 5, 5, 5, 5]),
+        ("SHRINK: a profile with the height scaled 12, with the width unscaled 12; with the width scaled taken",
+         [SH(opt=2, aux0=PROF4, h0=23, h1=3), SH(opt=2, aux0=PROF4, w0=0, w1=0, h0=23, h1=3), SH(opt=2, aux0=PROF4)], [12, 12, 0]),
+        ("SHRINK 0x11: both axes scaled 12, no axis scaled 12, the centre anchor 12, rows at anchor 1 12; left, right, top, bottom taken",
+         [SH(src=VATT, h0=23, h1=3), SH(src=VATT, w0=0, w1=0), SH(src=VATT, anchor=4), SH(src=VATT, w0=0, w1=0, h0=23, h1=2, anchor=1),
+          SH(src=VATT), SH(src=VATT, anchor=8), SH(src=VATT, w0=0, w1=0, h0=23, h1=2), SH(src=VATT, w0=0, w1=0, h0=23, h1=2, anchor=2)],
+         [12, 12, 12, 12, 0, 0, 0, 0]),
+        ("SHRINK's quiver: dxL 64 12, dxL -1 12, dxL 3 without 0x11 12, dxR on a per-lens track 12; dxL 63 with 0x11 taken",
+         [SH(src=VATT, dxL=64, dxR=64), SH(src=VATT, dxL=-1, dxR=-1), SH(dxL=3, dxR=3), SH(src=VATT, dxL=2, dxR=1, areaR=B),
+          SH(src=VATT, dxL=63, dxR=63)], [12, 12, 12, 12, 0]),
+        ("SHRINK's src: v 0x12 12, a level with a ramp byte 12, 0x10 with r past n 12; 0x10 r = n taken",
+         [SH(src=0x12), SH(src=3 | 1 << 8), SH(src=VNEW | 5 << 8), SH(src=VNEW | 4 << 8)], [12, 12, 12, 0]),
+        ("PIECES layer old: 0x11 12, 0x10 with r past n 12, a level with a ramp byte 12; 0x10 r = n taken; layer new 0x10 12",
+         [PO(src=VATT), PO(src=VNEW | 5 << 8), PO(src=3 | 2 << 8), PO(src=VNEW | 4 << 8),
+          prog2(track([seg2(PIECES, 4, kind=SRC_NEW, src=VNEW, dxL=10, dxR=10, lvl0=15, lvl1=15, w0=4096, w1=0, aux0=0x0101)], 2, A), flags=OWN)],
+         [12, 12, 12, 0, 12]),
+        ("a later track over moving FLOW old that does not wait 12; over FLOW old with f1 = f0 taken",
+         [prog2(track([seg2(FLOW, 4, kind=0, src=5, lvl0=15, lvl1=15, h1=PROF4, w1=20)], NONE, A), track([seg2(FILL, 2, kind=3)], 1, (50, 34, 8, 8)), flags=OWN),
+          prog2(track([seg2(FLOW, 4, kind=0, src=5, lvl0=15, lvl1=15, h1=PROF4, w0=9, w1=9)], NONE, A), track([seg2(FILL, 2, kind=3)], 1, (50, 34, 8, 8)), flags=OWN)],
+         [12, 0]),
+        ("the order: aux0 bit 1 with an odd left edge 5 (the walk first); f1 < f0 with a none-backdrop track in a waiting one 2",
+         [FL(aux0=2, area=(41, 30, 33, 24)),
+          prog2(track([seg2(WAIT, 2), seg2(FLOW, 4, kind=0, src=5, lvl0=15, lvl1=15, h1=PROF4, w0=30, w1=20)], NONE, A),
+                track([seg2(WAIT, 6), seg2(FILL, 2, kind=2)], 2, (60, 40, 60, 30)), track([seg2(FILL, 2, kind=1)], NONE, (100, 60, 10, 8)), flags=OWN)],
+         [5, 2]),
+    ]
+    for what, progs, want in cases: check(f"{what}", plays(progs), want)
+    print("-- AF1: the profile is in the read range (§12.3, §5.6)")
+    def inst_after(write):
+        lines = run(setup + [m19(16, FL(n=20)), "tick 1000", play(0), "tick 1034", write, "inst 0"])
+        return [int(l.split()[2]) for l in lines if l.startswith("inst ")][-1]
+    lines_n1 = [m19(1200, prof(4000))]
+    def inst_n1(write):
+        lines = run(setup + lines_n1 + [m19(16, FL(n=20, h1=1200)), "tick 1000", play(0), "tick 1034", write, "inst 0"])
+        return [int(l.split()[2]) for l in lines if l.startswith("inst ")][-1]
+    check("a cache write over the profile closes the instance (empty); a write just past a one-entry profile (its 4-B"
+          " record's end) leaves it drawing", (inst_after(m19(PROF4, prof(4095, 1000, 2000))), inst_n1(m19(1201, bytes(4)))), (0, 1))
+
+def af1_budget_checks(check, kf):
+    print("-- AF1: the step budget's terms (§12.9): FLOW 3·A + 64·NL, SHRINK with a profile 13·A + 64·Ha")
+    def one(pr, extra=()):
+        lines = run(_af_arm(kf) + [m19(PROF4, prof(4095, 1000))] + list(extra) + [m19(16, pr), play(0), "dmg", "cost 0"])
+        r = rcs(lines)[-1]
+        return (dmg(lines)["refReason"] if r else 0), [int(l.split()[2]) for l in lines if l.startswith("cost ")][-1]
+    A = (40, 30, 33, 24)
+    FLO = lambda **kw: seg2(FLOW, 4, kind=0, src=5, lvl0=15, lvl1=15, h1=PROF4, w1=20, **kw)
+    FLN = lambda **kw: seg2(FLOW, 4, kind=SRC_NEW, lvl0=15, lvl1=15, h1=PROF4, w1=20, **kw)
+    got = [one(prog2(track([FLO()], NONE, A), flags=OWN)), one(prog2(track([FLN()], 3, A), flags=OWN)),
+           one(prog2(track([FLN(aux0=1)], 3, (41, 30, 33, 24)), flags=OWN)),
+           one(prog2(track([seg2(SHRINK, 4, lvl0=15, lvl1=15, w0=33, w1=5, opt=2, aux0=PROF4)], NONE, A), flags=OWN)),
+           one(prog2(track([seg2(SHRINK, 4, lvl0=15, lvl1=15, w0=33, w1=5)], NONE, A), flags=OWN))]
+    Aa = 33 * 24
+    check("kept C: FLOW old 1,024 + 3A + 64·17; FLOW new over a level 1,024 + A + 3A + 64·17; axis H 1,024 + A + 3A + 64·24;"
+          " SHRINK with a profile 1,024 + 13A + 64·24; without it 1,024 + 13A",
+          got, [(0, 1024 + 3 * Aa + 64 * 17), (0, 1024 + 4 * Aa + 64 * 17), (0, 1024 + 4 * Aa + 64 * 24),
+                (0, 1024 + 13 * Aa + 64 * 24), (0, 1024 + 13 * Aa)])
+    # one instance at the cap exactly and one unit over: the in-place track at the left (x < 64), six full FLOW new tracks
+    # (axis H, 576 x 480) and one sized to the remainder beside it — eight tracks, none meeting the in-place one
+    def C_new(w, h, ax): return 1024 + 4 * w * h + 64 * ((w + 1) >> 1 if ax == 0 else h)
+    FULL, rest = C_new(576, 480, 1), {}
+    for h in range(1, 481):
+        for w in range(1, 577):
+            for ax in (0, 1): rest.setdefault(C_new(w, h, ax), (w, h, ax))
+    def program(first, C1, over):
+        for h1 in range(480, 0, -1):
+            for w1 in range(64, 5, -1):
+                need = 8000000 + over - C1(w1, h1) - 6 * FULL
+                if need in rest:
+                    w, h, ax = rest[need]
+                    return prog2(first((0, 0, w1, h1), w1), *[track([FLN(aux0=1)], 3, (64, 0, 576, 480))] * 6,
+                                 track([FLN(aux0=ax)], 3, (64, 0, w, h)), flags=OWN)
+    for name, first, C1 in (
+            ("FLOW old", lambda a, w1: track([FLO()], NONE, a), lambda w1, h1: 1024 + 3 * w1 * h1 + 64 * ((w1 + 1) >> 1)),
+            ("SHRINK with a profile", lambda a, w1: track([seg2(SHRINK, 4, lvl0=15, lvl1=15, w0=w1, w1=5, opt=2, aux0=PROF4)], NONE, a),
+             lambda w1, h1: 1024 + 13 * w1 * h1 + 64 * h1)):
+        ex, ov = one(program(first, C1, 0)), one(program(first, C1, 1))
+        check(f"{name} beside seven FLOW new tracks: a sum of exactly 8,000,000 taken (its kept cost 8,000,000), one unit"
+              " over 12", (ex, ov[0]), ((0, 8000000), 12))
+
+def af1_caps_checks(check, kf):
+    print("-- AF1: the capability bits (§12.10)")
+    check("features answers 0xfdff: bits 14 (FLOW) and 15 (the squeeze) beside C4's 0x3dff",
+          [l for l in run(["lens R", "features"]) if l.startswith("features ")], ["features %d" % 0xFDFF])
+
 def main():
     run_vectors.build()
     fails = 0
@@ -5829,6 +6279,13 @@ def main():
     c4_roles_checks(check, kf)
     c4_place_checks(check, kf)
     same_key_checks(check, kf)              # C4 FXa
+    af1_caps_checks(check, kf)              # ANIM AF1 (FIRMWARE.md §12.2-§12.5, §12.8-§12.10)
+    af1_flow_checks(check, kf)
+    af1_shrink_checks(check, kf)
+    af1_map_checks(check, kf)
+    af1_after_checks(check, kf)
+    af1_refusal_checks(check, kf)
+    af1_budget_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0
