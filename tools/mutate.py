@@ -89,12 +89,16 @@ CHECK_FUNCS = {"damage_motion.c": ("damage_motion_name_record", "damage_motion_w
                                    "damage_motion_shape", "damage_motion_scale_ok",
                                    # C3: the version-2 rules, the fast path's keep, the in-place ease
                                    "damage_motion_seg2_ok", "damage_motion_anchor_ok", "damage_fast_keep",
-                                   "damage_motion_ease_rises", "damage_motion_reveal_keeps"),
+                                   "damage_motion_ease_rises", "damage_motion_reveal_keeps",
+                                   # C4 F2: PULSE's field checks (F3; §8.6)
+                                   "damage_pulse_values"),
                "damage_input.c": ("damage_input_decide", "damage_input_params"),
                # C3: the effects' walks and values (§7.4-§7.6)
                "damage_effects.c": ("damage_effects_values", "damage_effects_track_ok", "damage_glyphs_alphabet",
                                     "damage_glyphs_glyph", "damage_glyphs_alpha_in", "damage_glyphs_walk",
-                                    "damage_glyphs_values")}
+                                    "damage_glyphs_values",
+                                    # C4 F2: ROWS' walk (F1, the roles' alphabet F2; §8.4, §8.5). damage_rows_q has no check
+                                    "damage_rows_walk")}
 # a call in a condition: a name followed by `(` (not `sizeof`); a cast's `)(` does not match
 CALL = re.compile(r"\b(?!sizeof\b)[A-Za-z_]\w*\s*\(")
 
@@ -595,6 +599,53 @@ EXTRA = [
       "(no per-piece row test), so without it the rows past the bottom are written: the walk's differential "
       "(`glyphrand`, c4_walk_checks), its count pin (`glyphpieces`) and the vectors catch it. On C3's walk it was NOT "
       "CAUGHT by the gates (the same pixels; C3-X3F-built.md: 8,094,720 iterations a step without it, 63,488 with it)"),
+    # -- C4 F2 (Damage FIRMWARE.md §8.4, §8.5): Scramble's roles and `box` on text rows; what no one-line site expresses --
+    X("rows-role-key-row", "damage_effects.c", [("damage_rows_phase(ctx, in, e, ((uint32_t)q << 16) | j);", "damage_rows_phase(ctx, in, e, j);")],
+      "κ's row part: a glyph's key is (q << 16) | j, so one record at two rows scrambles on two schedules",
+      "T 'a RING table naming one record'"),
+    X("rows-role-key-ordinal", "damage_effects.c", [("            for (uint32_t u = 0; u < k; u++, j++) {",
+                                                     "            for (uint32_t u = 0; u < k; u++) {"),
+                                                    ("                ix += adv;\n",
+                                                     "                ix += adv; j += it[10u + 2u * u] != 0u && it[10u + 2u * u] != 32u;\n")],
+      "j counts every code of the record's RUNs, codes 0 and 32 included", "T 'the roles on a plain table'"),
+    X("rows-role-phase", "damage_effects.c", [("    if (t < s) return 0u;\n", "    if (t <= s) return 0u;\n")],
+      "the first phase ends at s (t < s)", "T 'the roles on a plain table'"),
+    X("rows-role1-items", "damage_effects.c",
+      [("            if (it[0] != 1u && role == 1u) { p += it[0] == 2u ? 8u : 10u; continue; }   /* role 1: no PIECE, no FILL */\n", "")],
+      "role 1 draws no PIECE and no FILL", "T 'the roles on a plain table'"),
+    X("rows-role-tag", "damage_effects.c", [("N = g->h1 & 0xFFu, seed = (uint32_t)g->h0 ^ ((g->opt & 0x80u) ? in->tag : 0u);",
+                                             "N = g->h1 & 0xFFu, seed = (uint32_t)g->h0;")],
+      "opt bit 7 mixes the tag into ROWS' seed", "T 'the roles on a plain table'"),
+    X("rows-box-order", "damage_effects.c",
+      [("                    if ((g->opt & 0x08u) && ph < 0x200u && adv > 0) damage_rows_box(buf, &c, ix, adv, band, rc[3]);   /* `box` */\n",
+        "                    bx = (g->opt & 0x08u) && ph < 0x200u && adv > 0;\n"),
+       ("                int32_t adv = (int8_t)it[11u + 2u * u];\n", "                int32_t adv = (int8_t)it[11u + 2u * u];\n                uint32_t bx = 0;\n"),
+       ("                ix += adv;\n", "                if (bx) damage_rows_box(buf, &c, ix, adv, band, rc[3]);\n                ix += adv;\n")],
+      "a glyph's box is filled just before the glyph (or its noise), not after it", "T '`box`: role 1 with opt bit 3'"),
+    X("rows-box-level", "damage_effects.c", [("top + (int32_t)h, 0);", "top + (int32_t)h, 5);")],
+      "the box is level 0 at every lvl(t)", "T '`box`: role 1 with opt bit 3'"),
+    X("rows-box-phase", "damage_effects.c", [("ph < 0x200u && adv > 0) damage_rows_box", "adv > 0) damage_rows_box")],
+      "a settled glyph (t >= s + N) has no box", "T '`box`: role 1 with opt bit 3'"),
+    X("rows-alpha-range", "damage_effects.c", [("if (a4 == 0xFFFFu || !damage_glyphs_alphabet(ctx, a4, lo, hi)) return 0;",
+                                                "uint32_t xl = *lo, xh = *hi; if (a4 == 0xFFFFu || !damage_glyphs_alphabet(ctx, a4, &xl, &xh)) return 0;")],
+      "the alphabet's n + 1 bytes are in the read range (a write over them closes the instance)",
+      "T 'the read range with role 1 or 2'"),
+    X("rows-alpha-band", "damage_effects.c",
+      [("                        if (al[j] != 32u && damage_glyphs_rec(ctx, fm, al[j])[1] > ih) ih = damage_glyphs_rec(ctx, fm, al[j])[1];\n",
+        "                        (void)0;\n")],
+      "an alphabet glyph's height is under the band rule in each RUN's font", "T 'the alphabet (roles 1 and 2'"),
+    X("rows-alpha-term", "damage_effects.c", [("sum += 16u * (uint64_t)(l > aL ? l : aL) + 10u * (uint64_t)(wh > aG ? wh : aG) + 64u;",
+                                               "sum += 16u * (uint64_t)l + 10u * (uint64_t)wh + 64u;")],
+      "Lg and g take the alphabet's glyphs in the RUN's font", "T 'the kept C', 'the cap (8,000,000 u) decided by'"),
+    X("rows-box-term", "damage_effects.c", [("* (bh < Ha ? bh : Ha) + 372u;", "* (bh < Ha ? bh : Ha);")],
+      "each boxed code adds 372 (M0's box setup) besides its area", "T 'the kept C', 'the cap (8,000,000 u) decided by'"),
+    # -- C4 F3X (§8.6): an accepted top-level PULSE leaves the stale mark; never noted inside a batch --
+    X("pulse-stale-note", Z, [("        if (!rl.draws_nothing) ctx->dmg_panel_stale = 1;", "        ctx->dmg_panel_stale = 1;")],
+      "the image worker leaves the panel-stale mark as it was after an accepted top-level PULSE",
+      "T 'a PULSE (count 2, then count 0) between hinted batches'"),
+    X("pulse-note-batch", M, [("        if (present) rl->draws_nothing = 1;", "        rl->draws_nothing = 1;")],
+      "the PULSE's note is top-level only (a refused batch after a PULSE still marks)",
+      "T 'a batch refused part-way after an accepted PULSE'"),
 ]
 
 
@@ -692,7 +743,13 @@ def run_gates(work, budget, wrap=()):
             return "ran away", f"{script}: ended by --wrap's limit or bound (exit 99)"
         if p.returncode != 0:
             first = next((l.strip() for l in out.splitlines() if "FAIL" in l or "MISMATCH" in l.upper()), "")
-            return True, script + (f": {first[:120]}" if first else "")
+            # C4 F2: a harness ended by a signal (test_damage_ext.py's run() exits "harness exited -N") before any check
+            # failed ran away (the machine's rule); after a check failed by a comparison it is caught, and the note says so
+            sig = re.search(r"harness exited (-\d+)", out + err)
+            if sig and not first:
+                return "ran away", f"{script}: the harness ended on signal {-int(sig.group(1))} before any check failed"
+            return True, script + (f": {first[:120]}" if first else "") + (
+                f"; later the harness ended on signal {-int(sig.group(1))}" if sig else "")
     return False, ""
 
 

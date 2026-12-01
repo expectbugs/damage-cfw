@@ -555,7 +555,7 @@ static int damage_rows_walk(customCfwContext *ctx, const damage_seg *g, uint64_t
     if (n < 1u || n > DMG_TABLE_MAX || (tb[6] & 0xFEu) != 0u || tb[7] != 0u) return 0;     /* n; flags bits 1-7; the byte */
     if (size - off - DMG_ROWS_HEAD < 2u * n) return 0;                                     /* the n entries */
     damage_range_fold(off, off + DMG_ROWS_HEAD + 2u * n, lo, hi);
-    if ((g->aux1 & 0x300u) != 0u && (g->h1 & 0xFFu) != 0u) {                               /* roles 1 and 2 with N >= 1 */
+    if ((g->h1 & 0xFFu) != 0u) {                       /* roles 1 and 2 with N >= 1 (role 0's h1 is 0: seg2_ok, first) */
         if (a4 == 0xFFFFu || !damage_glyphs_alphabet(ctx, a4, lo, hi)) return 0;           /* named; §7.6's form */
         al = ctx->texture_cache + a4 * 4u;
     }
@@ -708,7 +708,7 @@ static int damage_glyphs_walk(customCfwContext *ctx, const damage_seg *g, uint32
  * 0-7); rain in place with still offsets; every eased level 0..15 (C4 F1: ROWS' too). Called after the walk, so every record
  * named is inside the cache and well formed. */
 static int damage_glyphs_values(customCfwContext *ctx, const damage_seg *g) {
-    if (g->kind == 2u && (g->aux1 & 0x300u) != 0u && (g->h1 & 0xFFu) >= g->steps) return 0;          /* ROWS' n - N >= 1 */
+    if (g->kind == 2u && (g->h1 & 0xFFu) >= g->steps) return 0;          /* ROWS' n - N >= 1 (role 0's h1 is 0: seg2_ok) */
     if (g->kind == 0u) {
         const uint8_t *L = damage_glyphs_at(ctx, rd16(damage_glyphs_at(ctx, g->src) + 4u + 2u * g->aux0));
         if (L[4] >= g->steps) return 0;                                                 /* n - N >= 1 */
@@ -898,6 +898,29 @@ __attribute__((noinline)) static void damage_glyphs_paint(customCfwContext *ctx,
     }
 }
 
+/* C4 F2 (§8.5): the phase at local step t = e->j of the ROWS glyph of key `key` (κ = (q << 16) | j): s = 1 + H2(seed, κ) mod
+ * (n - N), the seed h0 mixed with the tag under opt bit 7 (kind 0's); 0 before s; 0x100 | alphabet[H3(seed, κ, t) mod
+ * n_alpha], the noise, for s <= t < s + N; 0x200 from s + N on (settled). The alphabet is read only in the noise phase (N
+ * >= 1: the walk read it). A leaf of four arguments, not inlined: its frame sits beside the glyph writer's, not on the
+ * paint's (§8.8: ROWS' paint frame no larger than kind 0's). */
+__attribute__((noinline)) static uint32_t damage_rows_phase(customCfwContext *ctx, const damage_instance *in,
+                                                            const struct damage_eval_s *e, uint32_t key) {
+    const damage_seg *g = &e->g;
+    uint32_t t = e->j, N = g->h1 & 0xFFu, seed = (uint32_t)g->h0 ^ ((g->opt & 0x80u) ? in->tag : 0u);
+    uint32_t s = 1u + damage_H2(seed, key) % ((uint32_t)g->steps - N);
+    if (t < s) return 0u;
+    if (t >= s + N) return 0x200u;
+    const uint8_t *al = damage_glyphs_at(ctx, rd16(damage_glyphs_at(ctx, g->src) + 4));
+    return 0x100u | al[1u + damage_H3(seed, key, t) % al[0]];
+}
+
+/* C4 F2 (§8.5): a glyph's box, [x, x + adv) x [top, top + h) filled with level 0 (not through the LUT), clipped to c. Not
+ * inlined, for the same frame: the paint keeps one inlined fill (the FILL item's). */
+__attribute__((noinline)) static void damage_rows_box(uint8_t *buf, const damage_clip *c, int32_t x, int32_t adv, int32_t top,
+                                                      uint32_t h) {
+    damage_motion_fill(buf, c, x, top, x + adv, top + (int32_t)h, 0);
+}
+
 /* C4 F1 (§8.5): ROWS at local step t (e->j) on this lens: rows i = 0..m - 1 in order, row i's origin (X(t), Y(t) + i·pitch)
  * (32-bit products); the cull — a row whose band [origin y + top, + h) does not meet the area's rows is skipped before any
  * other work; otherwise its items in record order, a RUN's glyphs in pen order (p_0 = x, p_k+1 = p_k + adv_k), each through
@@ -921,9 +944,8 @@ __attribute__((noinline)) static void damage_rows_paint(customCfwContext *ctx, c
     c.l = a[0]; c.t = a[1]; c.r = (int32_t)a[0] + a[2]; c.b = (int32_t)a[1] + a[3];
     int32_t E = damage_motion_E(ctx->texture_cache, g, e->j);
     int32_t X = g->x[lens] + damage_mul12(g->dx[lens], E), Y = g->y + damage_mul12(g->dy, E);
-    uint32_t lvl = (uint32_t)e->lvl, m = g->aux1 & 63u, t = e->j, role = (g->aux1 >> 8) & 3u, N = g->h1 & 0xFFu;
-    uint32_t seed = (uint32_t)g->h0 ^ ((g->opt & 0x80u) ? in->tag : 0u), box = (g->opt & 0x08u) != 0u;
-    const uint8_t *tb = damage_glyphs_at(ctx, g->src), *al = role != 0u && N != 0u ? damage_glyphs_at(ctx, rd16(tb + 4)) : 0;
+    uint32_t lvl = (uint32_t)e->lvl, m = g->aux1 & 63u, role = (g->aux1 >> 8) & 3u;
+    const uint8_t *tb = damage_glyphs_at(ctx, g->src);
     uint32_t n = rd16(tb), ring = tb[6] & DMG_ROWS_RING, pitch = rd16(tb + 2);
     uint8_t lut[16];
     lut[0] = 0;
@@ -960,10 +982,9 @@ __attribute__((noinline)) static void damage_rows_paint(customCfwContext *ctx, c
                 uint32_t code = it[10u + 2u * u];
                 int32_t adv = (int8_t)it[11u + 2u * u];
                 if (code != 0u && code != 32u && role != 0u) {                         /* the roles' phases */
-                    uint32_t key = ((uint32_t)q << 16) | j, sk = 1u + damage_H2(seed, key) % ((uint32_t)g->steps - N);
-                    if (box && t < sk + N && adv > 0) damage_motion_fill(buf, &c, ix, band, ix + adv, band + rc[3], 0);
-                    code = t < sk ? (role == 1u ? code : 0u) : t < sk + N ? al[1u + damage_H3(seed, key, t) % al[0]]
-                                                                         : (role == 1u ? 0u : code);
+                    uint32_t ph = damage_rows_phase(ctx, in, e, ((uint32_t)q << 16) | j);
+                    if ((g->opt & 0x08u) && ph < 0x200u && adv > 0) damage_rows_box(buf, &c, ix, adv, band, rc[3]);   /* `box` */
+                    code = ph == 0u ? (role == 1u ? code : 0u) : ph < 0x200u ? (ph & 0xFFu) : (role == 1u ? 0u : code);
                 }
                 if (code != 0u && code != 32u) {
                     const uint8_t *gr = damage_glyph_of(ctx, in, f4, code, &room);

@@ -4871,8 +4871,9 @@ def c4_roles_checks(check, kf):
     # the draw: each role, N >= 1 and N 0, the tag under opt bit 7, alphabet A and B (B holds 32: a noise 32 draws nothing)
     A, n = (40, 40, 200, 60), 10
     res, exp, notes = [], [], []
-    for role, N, opt, tag, alpha, a4 in ((1, 3, 0, 0x1234, ALA, AA), (2, 3, 0, 0x1234, ALA, AA), (1, 0, 0, 0x1234, (), 0xFFFF),
-                                         (2, 0, 0, 0x1234, (), 0xFFFF), (1, 2, 0x80, 0x4321, ALB, AB), (2, 4, 0x80, 0x4321, ALB, AB)):
+    def plain(cases):
+      res, exp = [], []
+      for role, N, opt, tag, alpha, a4 in cases:
         cmds = lease + base_w + [m19(RT4, _rt(REC4[:6], 12, a4=a4))]
         pr = prog2(track([SEG(n, 0, 5, role=role, N=N, opt=opt, h0=0x5A5A, xL=46, y=42)], 3, A))
         lines, pics = plays(cmds, pr, n, A, tag=tag)
@@ -4880,9 +4881,15 @@ def c4_roles_checks(check, kf):
         want = model(A, 46, 42, REC4[:6], 0, 5, 0, 12, [(role, N, seed, alpha, False)], n)
         res.append((rcs(lines)[-1], pics == want)); exp.append((0, True))
         notes.append(len(set(want)))
+      return res, exp
+    # N >= 1 first, N 0 after it: a phase bound off by one reads the alphabet with N 0 (none named) and may end the harness,
+    # so the comparison that shows it comes first
     check("the roles on a plain table, rows 0..4 at pitch 12 (RUNs with codes 0 and 32, advances -2 and 0, PIECEs, FILLs): role 1"
-          " and role 2 with N 3 (alphabet A), N 0 (the table names no alphabet), N 2 and 4 with opt bit 7 and a tag (alphabet B,"
-          " holding 32): every step 1..10 equals the text's draw", res, exp)
+          " and role 2 with N 3 (alphabet A), N 2 and 4 with opt bit 7 and a tag (alphabet B, holding 32): every step 1..10"
+          " equals the text's draw", *plain(((1, 3, 0, 0x1234, ALA, AA), (2, 3, 0, 0x1234, ALA, AA), (1, 2, 0x80, 0x4321, ALB, AB),
+                                             (2, 4, 0x80, 0x4321, ALB, AB))))
+    check("the roles with N 0 (the table names no alphabet), role 1 and role 2: every step equals the text's draw",
+          *plain(((1, 0, 0, 0x1234, (), 0xFFFF), (2, 0, 0, 0x1234, (), 0xFFFF))))
     print("  note  roles: distinct pictures a play %s" % notes)
     no_tag = model(A, 46, 42, REC4[:6], 0, 5, 0, 12, [(1, 2, 0x5A5A, ALB, False)], n)
     tagged = model(A, 46, 42, REC4[:6], 0, 5, 0, 12, [(1, 2, 0x5A5A ^ 0x4321, ALB, False)], n)
