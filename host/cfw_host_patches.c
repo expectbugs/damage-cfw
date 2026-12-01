@@ -119,6 +119,39 @@ void host_send_toolong(void) {
     damage_send_package(buf, sizeof buf, 111u, body, sizeof body);
 }
 
+/* AF1 (Damage FIRMWARE.md §12.5): the column map against C3's pixel-at-a-time writer on §7.5's inputs — random areas (odd
+ * and even l and Wa), anchors, sizes W(k) <= W(b) <= Wa, a random G and random source and destination rows; a destination
+ * row whose 320 bytes differ anywhere is a mismatch. Returns the mismatches, *first the first one's case index (or N), and
+ * the cases with an odd l, an odd Wa and an odd edge of the kept span. The same xorshift generator as fastdiff's. */
+static uint32_t sdiff_rng;
+static uint32_t sdiff_next(void) { sdiff_rng ^= sdiff_rng << 13; sdiff_rng ^= sdiff_rng >> 17; sdiff_rng ^= sdiff_rng << 5; return sdiff_rng; }
+static uint32_t sdiff_upto(uint32_t n) { return n ? sdiff_next() % n : 0u; }
+static uint8_t sdiff_a[320], sdiff_b[320], sdiff_src[320], sdiff_ck[80], sdiff_cb[80];
+static uint16_t sdiff_pos[640];
+uint32_t host_shrink_diff(uint32_t seed, uint32_t cases, uint32_t *first, uint32_t *oddl, uint32_t *oddw, uint32_t *odde) {
+    sdiff_rng = seed ? seed : 1u;
+    uint32_t bad = 0;
+    *first = cases; *oddl = 0; *oddw = 0; *odde = 0;
+    for (uint32_t n = 0; n < cases; n++) {
+        int32_t Wa = 1 + (int32_t)sdiff_upto(sdiff_upto(4u) == 0u ? 640u : 64u), l = (int32_t)sdiff_upto(641u - (uint32_t)Wa);
+        int32_t Wb = (int32_t)sdiff_upto((uint32_t)Wa + 1u), Wk = (int32_t)sdiff_upto((uint32_t)Wb + 1u);
+        uint32_t anchor = sdiff_upto(3u);
+        uint8_t G16[16];
+        for (uint32_t i = 0; i < 16u; i++) G16[i] = (uint8_t)sdiff_upto(16u);
+        for (uint32_t i = 0; i < 320u; i++) { sdiff_src[i] = (uint8_t)sdiff_next(); sdiff_a[i] = sdiff_b[i] = (uint8_t)sdiff_next(); }
+        int32_t k0 = damage_shrink_at(anchor, Wa, Wk), b0 = damage_shrink_at(anchor, Wa, Wb);
+        damage_drop_pos((uint32_t)Wa, sdiff_pos);
+        damage_drop_mark((uint32_t)Wa, (uint32_t)Wk, sdiff_ck); damage_drop_mark((uint32_t)Wa, (uint32_t)Wb, sdiff_cb);
+        damage_shrink_row(sdiff_a, sdiff_src, sdiff_pos, l, Wa, Wk, Wb, k0, b0, G16);
+        damage_shrink_row_px(sdiff_b, 0, sdiff_src, sdiff_ck, sdiff_cb, l, Wa, k0, b0, G16);
+        uint32_t same = 1;
+        for (uint32_t i = 0; i < 320u; i++) same &= sdiff_a[i] == sdiff_b[i];
+        if (!same) { if (bad == 0u) *first = n; bad++; }
+        *oddl += (uint32_t)l & 1u; *oddw += (uint32_t)Wa & 1u; *odde += (uint32_t)(((l + k0) | (l + k0 + Wk)) & 1);
+    }
+    return bad;
+}
+
 /* C1 (F2a): engine slot n as `inst` prints it — state, T, d, ordinal, t0, the first read range, the
  * capture range, the END CRC, tag, period, prog4, tracks, the notify sequence, the ui_task's capture mask,
  * then each track's cap4. Returns the count of values (0 with no context or a slot past 3). */

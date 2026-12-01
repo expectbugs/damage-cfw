@@ -546,6 +546,10 @@ typedef struct {
     uint8_t  pulse_spare[2];
     uint32_t pulse_due;
     uint32_t pulse_posts;
+    /* ---- ANIM AF1 (Damage FIRMWARE.md §12.5, §12.15): the engine's scratch, the display task's under the word: SHRINK's
+     * column map (the drop order's position of every column, 640 x 2 B, built once a track a present) and PIECES layer
+     * old's vacate ramp (its 256-B byte table, beside G's in eng_bytetab) ---- */
+    uint16_t eng_scratch16[640];
 } customCfwContext;
 
 /* The busy handshake between a task that is USING a buffer and a task that wants it FREED.
@@ -558,13 +562,14 @@ typedef struct {
 #define CFW_CTX_SLOT  0x202a6270U    /* first word of the CFW-reserved TLSF tail */
 #define CFW_ALLOC_DIAG_SLOT 0x202a6274U /* second word: magic | sticky failure bit */
 #define CFW_ALLOC_DIAG_MAGIC 0xA110CA7EU
-#define CFW_CTX_MAGIC 0xC0FFEE70U    /* bumped for the context layout change (Damage Phase 2 fields;
+#define CFW_CTX_MAGIC 0xC0FFEE71U    /* bumped for the context layout change (Damage Phase 2 fields;
                                       * again 2026-09-16: the two busy flags became one state word;
                                       * again for C1: the engine, the larger reply, the survival record;
                                       * again for C2: the binding table, S, the local instance;
                                       * again for C3: the instance's version-2 fields, the byte table, the job's
                                       * owned rects, the RING flag;
-                                      * again for C4 F3: Pulse's schedule and the thread's Pulse state) */
+                                      * again for C4 F3: Pulse's schedule and the thread's Pulse state;
+                                      * again for ANIM AF1: the engine's scratch) */
 
 #define FW_MS_TICK  (*(volatile uint32_t *)0x20074a34U)  /* firmware OS tick (SysTick chain): 1.024 per
                                                           * wall-clock ms, measured (Damage CLAIMS.md) */

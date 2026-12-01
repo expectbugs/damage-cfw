@@ -152,6 +152,10 @@
  * ---- C4 (Damage FIRMWARE.md §8): text rows ---------------------------------------------------------------
  * DamageCaps features bit 12 ROWS (GLYPHS kind 2: its walk, cull, two-stage LUT and budget term; gated by flag bit 6
  * EFFECTS as every C3 verb) and bit 13 PULSE (mode 26 sub 9, flag bit 7, telemetry 42-43): features 0x3dff.
+ *
+ * ---- ANIM AF1 (Damage FIRMWARE.md §12.10) ------------------------------------------------------------------
+ * Bit 14 FLOW (verb 7, the line profile, the vacate's `new` and its ramp, the later track that waits out the move) and
+ * bit 15 the squeeze (SHRINK's carry, row profile and quiver), both gated by flag bit 6 EFFECTS: features 0xfdff.
  */
 
 #define DMG_CAPS_FIELD        110u
@@ -171,10 +175,12 @@
 #define DMG_FEATURE_EFFECTS   (1u << 11)     /* C3: effects (FIRMWARE.md §7.9) */
 #define DMG_FEATURE_ROWS      (1u << 12)     /* C4: text rows, GLYPHS kind 2 (FIRMWARE.md §8.7) */
 #define DMG_FEATURE_PULSE     (1u << 13)     /* C4 F3: mode 26 sub 9, flag bit 7, telemetry 42-43 (FIRMWARE.md §8.6, §8.7) */
+#define DMG_FEATURE_FLOW      (1u << 14)     /* ANIM AF1: FLOW, the profile, the vacate, the waiting track (FIRMWARE.md §12.10) */
+#define DMG_FEATURE_SQUEEZE   (1u << 15)     /* ANIM AF1: SHRINK's carry, row profile and quiver (FIRMWARE.md §12.10) */
 #define DMG_FEATURES (DMG_FEATURE_TELEMETRY | DMG_FEATURE_FLAGS | DMG_FEATURE_PRESENTED | \
                       DMG_FEATURE_CACHEKEEP | DMG_FEATURE_SELFTEST | DMG_FEATURE_DRAW2 | DMG_FEATURE_LINK | \
                       DMG_FEATURE_ENGINE | DMG_FEATURE_RIDERS | DMG_FEATURE_BIND | DMG_FEATURE_EFFECTS | DMG_FEATURE_ROWS | \
-                      DMG_FEATURE_PULSE)
+                      DMG_FEATURE_PULSE | DMG_FEATURE_FLOW | DMG_FEATURE_SQUEEZE)
 #define DMG_FLAG_PRESENTED    (1u << 0)
 #define DMG_FLAG_CACHE_KEEP   (1u << 1)
 #define DMG_FLAG_DRAW2        (1u << 2)      /* the v2 drawing ops answer */

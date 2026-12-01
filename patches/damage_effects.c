@@ -15,6 +15,11 @@
  * so a fold needs no rule of its own (the fold-invariant harness in host/test_damage_ext.py compares schedules).
  * The verbs' functions are not inlined into the paint: each holds a 320-B row buffer (SHRINK also its kept-index marks), and
  * on the display task's 2 KiB stack (tools/verify.py step 7) they must sit beside the fast DRAW path's chain, not on it.
+ *
+ * ANIM AF1 (FIRMWARE.md §12.2-§12.5, §12.8): the vacated part's `new` and its ramp on PIECES layer old, SHRINK and FLOW
+ * layer old; the line profile; FLOW (verb 7, kinds 0 and 4); SHRINK's carry, row profile and quiver and its column map;
+ * the later track that waits out the move. The vacate reads only the shadow, so each verb's result at k stays a function
+ * of (base, b, k) and the shadow at k: a fold needs no rule of its own.
  */
 
 struct damage_eval_s;
@@ -86,6 +91,55 @@ static const uint8_t *damage_mover_G(customCfwContext *ctx, const damage_mover *
         prev = L;
     }
     return damage_bytetab(ctx, G);
+}
+
+/* ---- AF1 (FIRMWARE.md §12.2, §12.3): the vacated part's source and the line profile ---------------------------------- */
+/* `src` on the in-place verbs names what the vacated part shows: its low byte v a level (0..15), 0x10 `new` at rest (the
+ * shadow's pixel at the same place) or 0x11 `new` attached (the shadow's pixel displaced with the moving edge, as the verb
+ * says); its high byte r the ramp — a vacated pixel whose source value is s is drawn as make_lut(⌊15·j / r⌋)[s] at the
+ * segment's local step j < r, else as s. A source outside the track's area, or no shadow published, reads 0. Never
+ * through G; it reads nothing of the base. */
+typedef struct {
+    uint32_t v;                    /* the low byte */
+    const uint8_t *shadow, *bt;    /* the live shadow (0: none published); the ramp's byte table (0: as stored) */
+    int32_t l, t, r, b;            /* the track's area on this lens */
+} damage_vac;
+
+/* the vacate of segment g at local step j, its ramp's byte table (when j < r) built into `tab` (256 B) */
+static void damage_vac_of(const damage_seg *g, const uint8_t *shadow, const uint16_t *a, uint32_t j, uint8_t *tab, damage_vac *V) {
+    uint32_t r = (uint32_t)g->src >> 8;
+    V->v = g->src & 0xFFu; V->shadow = shadow; V->bt = 0;
+    V->l = a[0]; V->t = a[1]; V->r = (int32_t)a[0] + a[2]; V->b = (int32_t)a[1] + a[3];
+    if (V->v > 15u && j < r) {
+        uint8_t lut[16];
+        cfw_texture_make_lut((uint8_t)((15u * j) / r), lut);
+        for (uint32_t i = 0; i < 256u; i++) tab[i] = (uint8_t)((lut[i >> 4] << 4) | lut[i & 15u]);
+        V->bt = tab;
+    }
+}
+
+/* pixels [X0, X1) of row Y vacated, the source of pixel X the shadow's (X + dx, sy): a level as a fill; the shadow's row
+ * through the ramp's table, two pixels a byte, its part whose source lies outside the area 0 */
+static void damage_vac_run(uint8_t *fb, const damage_vac *V, int32_t Y, int32_t X0, int32_t X1, int32_t sy, int32_t dx) {
+    uint8_t *d = fb + (uint32_t)Y * DMG_STRIDE;
+    if (X0 >= X1) return;
+    if (V->v <= 15u) { damage_run_fill(d, X0, X1, (uint8_t)V->v); return; }
+    int32_t S0 = X0 + dx < V->l ? V->l - dx : X0, S1 = X1 + dx > V->r ? V->r - dx : X1;   /* the source inside the area */
+    if (!V->shadow || sy < V->t || sy >= V->b || S0 >= S1) { damage_run_fill(d, X0, X1, 0); return; }
+    damage_run_fill(d, X0, S0, 0);
+    damage_run_fill(d, S1, X1, 0);
+    damage_row_blit(d, V->shadow + (uint32_t)sy * DMG_STRIDE, S0, S1, dx, V->bt, 0);
+}
+
+/* P(λ) of the line profile at off4 over NL lines (§12.3, u32; the walk checked the record): P[0] when n = 1 or NL = 1, else
+ * linear between entries, the first on line 0 and the last on line NL - 1 */
+static uint32_t damage_profile_P(customCfwContext *ctx, uint32_t off4, uint32_t lam, uint32_t NL) {
+    const uint8_t *p = ctx->texture_cache + off4 * 4u;
+    uint32_t n = p[0];
+    if (n == 1u || NL == 1u) return rd16(p + 2u);
+    uint32_t u = lam * (n - 1u), i = u / (NL - 1u), nu = u % (NL - 1u);
+    if (i == n - 1u) return rd16(p + 2u + 2u * i);
+    return (rd16(p + 2u + 2u * i) * (NL - 1u - nu) + rd16(p + 4u + 2u * i) * nu) / (NL - 1u);
 }
 
 /* ---- PIECES (§7.4) --------------------------------------------------------------------------------------------------- */
@@ -177,23 +231,25 @@ static __attribute__((noinline)) void damage_pieces_new(customCfwContext *ctx, u
  * the rows moving down in descending order, then the rows no piece's valid source lands on are vacated: the bands keep
  * their order and grow apart under a non-decreasing ease and f >= 0 (§7.4's informative order), so no row is read after
  * it is written. A destination row: the source row copied into the row buffer, the row's area columns set to the vacate
- * level, then each piece's columns whose source lies in its base rect written through G's byte table, in index order
- * (the higher index wins). The vacate level is not passed through G. Each piece's columns (its moved columns cut to its
+ * (a level, or AF1's 0x10: the shadow's row through the ramp, §12.2), then each piece's columns whose source lies in its
+ * base rect written through G's byte table, in index order (the higher index wins). The vacate is not passed through G. Each piece's columns (its moved columns cut to its
  * base columns, and its horizontal move) depend on its grid row, not on the destination row: they are worked out once a
  * band into the context's scratch (eng_piece, cfw_context.h), only the pieces that write a column, in index order, so a
  * present makes gw·gh displacement computations, not Ha·gw (C3 X2). */
-static __attribute__((noinline)) void damage_pieces_old(customCfwContext *ctx, uint8_t *fb, const damage_track *tr, uint32_t lens, const damage_mover *m,
-                              uint32_t b, uint32_t k, uint32_t tag) {
+static __attribute__((noinline)) void damage_pieces_old(customCfwContext *ctx, uint8_t *fb, const uint8_t *shadow, const damage_track *tr,
+                              uint32_t lens, const damage_mover *m, uint32_t b, uint32_t k, uint32_t tag) {
     const damage_seg *g = &m->g;
     damage_grid G;
     damage_grid_of(tr, lens, g, tag, &G);
     const uint8_t *bt = damage_mover_G(ctx, m, b, k);
-    uint8_t vac = (uint8_t)g->src, *rowbuf = ctx->eng_rowbuf, *done = ctx->eng_marks[0];   /* scratch (cfw_context.h) */
+    uint8_t *rowbuf = ctx->eng_rowbuf, *done = ctx->eng_marks[0];   /* scratch (cfw_context.h) */
     damage_piece_cols *pc = ctx->eng_piece;                        /* scratch: one band's pieces, gw <= 64 */
     uint32_t jb = damage_mover_j(m, b), jk = damage_mover_j(m, k);
     int32_t fB = damage_pieces_f(g, damage_motion_E(ctx->texture_cache, g, jb));
     int32_t fK = damage_pieces_f(g, damage_motion_E(ctx->texture_cache, g, jk));
     int32_t ar = G.l + G.w, ab = G.t + G.h;
+    damage_vac V;                                                  /* AF1: the vacate; its ramp's table in the scratch */
+    damage_vac_of(g, shadow, tr->area[lens], jk, (uint8_t *)ctx->eng_scratch16, &V);
     for (uint32_t i = 0; i < (PANEL_H + 7u) >> 3; i++) done[i] = 0;
     for (uint32_t pass = 0; pass < 2u; pass++)
         for (uint32_t jj = 0; jj < G.gh; jj++) {
@@ -226,17 +282,23 @@ static __attribute__((noinline)) void damage_pieces_old(customCfwContext *ctx, u
                 uint8_t *d = fb + (uint32_t)Y * DMG_STRIDE;
                 const uint8_t *src = fb + (uint32_t)S * DMG_STRIDE;
                 for (uint32_t x = (uint32_t)G.l >> 1; x < ((uint32_t)ar + 1u) >> 1; x++) rowbuf[x] = src[x];
-                damage_run_fill(d, G.l, ar, vac);
+                damage_vac_run(fb, &V, Y, G.l, ar, Y, 0);
                 for (uint32_t i = 0; i < np; i++) damage_row_blit(d, rowbuf, pc[i].lo, pc[i].hi, -pc[i].dx, bt, 0);
                 uint32_t r = (uint32_t)(Y - G.t);
                 done[r >> 3] = (uint8_t)(done[r >> 3] | (1u << (r & 7u)));
             }
         }
-    for (int32_t q = 0; q < G.h; q++)                              /* rows no valid source lands on: the vacate level */
-        if (!((done[(uint32_t)q >> 3] >> ((uint32_t)q & 7u)) & 1u)) damage_run_fill(fb + (uint32_t)(G.t + q) * DMG_STRIDE, G.l, ar, vac);
+    for (int32_t q = 0; q < G.h; q++)                              /* rows no valid source lands on: the vacate */
+        if (!((done[(uint32_t)q >> 3] >> ((uint32_t)q & 7u)) & 1u)) damage_vac_run(fb, &V, G.t + q, G.l, ar, G.t + q, 0);
 }
 
-/* ---- SHRINK (§7.5) --------------------------------------------------------------------------------------------------- */
+/* ---- SHRINK (§7.5; AF1 §12.5: the carry, the row profile, the quiver, the column map) --------------------------------- */
+/* i = t with its m low bits reversed (the drop order's t-th candidate) */
+static uint32_t damage_drop_rev(uint32_t t, uint32_t m) {
+    uint32_t i = 0;
+    for (uint32_t bit = 0; bit < m; bit++) if (t & (1u << bit)) i |= 1u << (m - 1u - bit);
+    return i;
+}
 /* The kept indices at size `keep` of a size n >= 1 as a bit mark: the first `keep` of the drop order (i = t with its m low
  * bits reversed, 2^m the least power of two >= n, each i < n in turn) */
 static void damage_drop_mark(uint32_t n, uint32_t keep, uint8_t *mark) {
@@ -244,45 +306,114 @@ static void damage_drop_mark(uint32_t n, uint32_t keep, uint8_t *mark) {
     uint32_t m = 0;
     while ((1u << m) < n) m++;
     for (uint32_t t = 0, got = 0; t < (1u << m) && got < keep; t++) {
-        uint32_t i = 0;
-        for (uint32_t bit = 0; bit < m; bit++) if (t & (1u << bit)) i |= 1u << (m - 1u - bit);
+        uint32_t i = damage_drop_rev(t, m);
         if (i < n) { mark[i >> 3] = (uint8_t)(mark[i >> 3] | (1u << (i & 7u))); got++; }
     }
 }
 static int damage_mark_has(const uint8_t *mark, uint32_t i) { return (mark[i >> 3] >> (i & 7u)) & 1u; }
+/* AF1 (§12.5): the column map — the drop order's position of every index 0..n-1 (n <= 640): the first `keep` of the drop
+ * order are the indices whose position is below `keep`, at every size at once */
+static void damage_drop_pos(uint32_t n, uint16_t *pos) {
+    uint32_t m = 0;
+    while ((1u << m) < n) m++;
+    for (uint32_t t = 0, got = 0; t < (1u << m); t++) {
+        uint32_t i = damage_drop_rev(t, m);
+        if (i < n) pos[i] = (uint16_t)got++;
+    }
+}
 
-/* the size on one axis at instance step k: Wa at instance step 0 or when unscaled (both ends 0), else w0 eased to w1 */
+/* the size on one axis at instance step k: the area's when unscaled (both ends 0), and at instance step 0 without the carry
+ * (opt bit 0, §12.5); else w0 eased to w1 (at step 0, j = 0: w0) */
 static int32_t damage_shrink_size(customCfwContext *ctx, const damage_mover *m, uint32_t k, uint32_t full, uint32_t s0, uint32_t s1) {
-    if (k == 0u || (s0 | s1) == 0u) return (int32_t)full;
+    if ((s0 | s1) == 0u || (k == 0u && !(m->g.opt & DMG_SHRINK_CARRY))) return (int32_t)full;
     return damage_motion_ease((int32_t)s0, (int32_t)s1 - (int32_t)s0, damage_motion_E(ctx->texture_cache, &m->g, damage_mover_j(m, k)));
 }
 /* where size `sz` of `full` is placed by an anchor (0 start · 1 centre · 2 end) */
 static int32_t damage_shrink_at(uint32_t anchor, int32_t full, int32_t sz) {
     return anchor == 1u ? (full - sz) >> 1 : anchor == 2u ? full - sz : 0;
 }
+/* row r's width W_r = min(Wa, W + ((W·P(r) + 2048) >> 12)) with the row profile (opt bit 1, aux0, NL = Ha), else W */
+static int32_t damage_shrink_wr(customCfwContext *ctx, const damage_seg *g, int32_t W, int32_t r, int32_t Wa, int32_t Ha) {
+    if (!(g->opt & DMG_SHRINK_PROFILE)) return W;
+    uint32_t Wr = (uint32_t)W + (((uint32_t)W * damage_profile_P(ctx, g->aux0, (uint32_t)r, (uint32_t)Ha) + 2048u) >> 12);
+    return Wr > (uint32_t)Wa ? Wa : (int32_t)Wr;
+}
+/* the quiver J at instance step k (§12.5): inside the segment's own steps, where E[j] = E[j - 1], dxL when the count c of
+ * such steps ending at j is odd; else 0 */
+static int32_t damage_shrink_J(customCfwContext *ctx, const damage_mover *m, uint32_t k) {
+    if (m->g.dx[0] == 0 || k <= m->acc || k > m->acc + m->n) return 0;
+    uint32_t c = 0;
+    for (uint32_t i = k - m->acc; i >= 1u && damage_motion_E(ctx->texture_cache, &m->g, i) == damage_motion_E(ctx->texture_cache, &m->g, i - 1u); i--) c++;
+    return (c & 1u) ? m->g.dx[0] : 0;
+}
+
+/* One destination row of a width-scaling SHRINK through the column map: the columns whose position is below Wk, in column
+ * order, placed from l + k0, each taking the pixel of the same column at size Wb (placed from l + b0) from the source row
+ * `src` through G's 16-entry table; each destination byte assembled from its two pixels, a nibble only at an odd edge. */
+static void damage_shrink_row(uint8_t *d, const uint8_t *src, const uint16_t *pos, int32_t l, int32_t Wa, int32_t Wk, int32_t Wb,
+                              int32_t k0, int32_t b0, const uint8_t *G16) {
+    int32_t X = l + k0, sx = l + b0;
+    uint32_t hi = 0, have = 0;
+    for (int32_t C = 0; C < Wa; C++) {
+        uint32_t p = pos[C];
+        if (p >= (uint32_t)Wb) continue;                       /* dropped at b, so at k (the drop order is nested) */
+        if (p < (uint32_t)Wk) {
+            uint32_t v = G16[(sx & 1) ? (src[(uint32_t)sx >> 1] & 0x0Fu) : (uint32_t)(src[(uint32_t)sx >> 1] >> 4)];
+            uint32_t i = (uint32_t)X >> 1;
+            if (!(X & 1)) { hi = v; have = 1; }
+            else if (have) { d[i] = (uint8_t)((hi << 4) | v); have = 0; }
+            else d[i] = (uint8_t)((d[i] & 0xF0u) | v);           /* an odd first edge */
+            X++;
+        }
+        sx++;
+    }
+    if (have) { uint32_t i = (uint32_t)(X - 1) >> 1; d[i] = (uint8_t)((d[i] & 0x0Fu) | (hi << 4)); }   /* an odd last edge */
+}
+
+#ifdef CFW_HOST
+volatile uint32_t host_shrink_old;      /* AF1: the twice-run's door — 1: C3's pixel-at-a-time writer for the kept columns
+                                         * (a width-scaling SHRINK without a row profile); the map otherwise */
+/* C3's writer, kept for the twice-run and the differential: kept-column marks at Wk and Wb, a pixel at a time */
+static void damage_shrink_row_px(uint8_t *fb, int32_t Y, const uint8_t *src, const uint8_t *ck, const uint8_t *cb, int32_t l,
+                                 int32_t Wa, int32_t k0, int32_t b0, const uint8_t *G16) {
+    for (int32_t C = 0, mk = 0, mb = 0; C < Wa; C++) {
+        int32_t cK = damage_mark_has(ck, (uint32_t)C), cB = damage_mark_has(cb, (uint32_t)C);
+        if (cK) {
+            int32_t sx = l + b0 + mb, X = l + k0 + mk;
+            uint8_t v = (sx & 1) ? (uint8_t)(src[(uint32_t)sx >> 1] & 0x0Fu) : (uint8_t)(src[(uint32_t)sx >> 1] >> 4);
+            damage_put_nibble(fb, DMG_STRIDE, X, Y, G16[v]);
+        }
+        mk += cK; mb += cB;
+    }
+}
+#endif
 
 /* SHRINK in place from base step b to step k: each pixel of the area becomes G(b -> k) of the base pixel at the place, at
- * size (W(b), H(b)), of the kept row and column it is the place of at size (W(k), H(k)), else the vacate level. Rows that
- * move up (or stay) are written in ascending order, then the rest in descending order (§7.5's informative order: the
- * places keep their order, so no source row is overwritten before it is read), then the rows no kept row lands on are
- * vacated; a row through the row buffer, its columns two pixels a byte when the width is unscaled, else a pixel at a time
- * through the column map. */
-static __attribute__((noinline)) void damage_shrink(customCfwContext *ctx, uint8_t *fb, const damage_track *tr, uint32_t lens, const damage_mover *m,
-                          uint32_t b, uint32_t k) {
+ * size (W_r(b), H(b)), of the kept row and column it is the place of at size (W_r(k), H(k)), else the vacate. Rows that move
+ * up (or stay) are written in ascending order, then the rest in descending order (§7.5's informative order: the places keep
+ * their order, so no source row is overwritten before it is read), each through the row buffer: two pixels a byte when the
+ * width is unscaled, else through the column map. Then the vacate, which reads only the shadow: the rows no kept row lands
+ * on, and in a kept row the columns outside its kept span (0x11: the shadow displaced away from the anchor by the kept size
+ * and the quiver). */
+static __attribute__((noinline)) void damage_shrink(customCfwContext *ctx, uint8_t *fb, const uint8_t *shadow, const damage_track *tr,
+                          uint32_t lens, const damage_mover *m, uint32_t b, uint32_t k) {
     const damage_seg *g = &m->g;
     const uint16_t *a = tr->area[lens];
     int32_t l = a[0], t = a[1], Wa = a[2], Ha = a[3];
+    uint32_t av = g->anchor & 3u, ah = (g->anchor >> 2) & 3u, wide = (g->w0 | g->w1) != 0u;
     int32_t Wb = damage_shrink_size(ctx, m, b, (uint32_t)Wa, g->w0, g->w1), Wk = damage_shrink_size(ctx, m, k, (uint32_t)Wa, g->w0, g->w1);
     int32_t Hb = damage_shrink_size(ctx, m, b, (uint32_t)Ha, g->h0, g->h1), Hk = damage_shrink_size(ctx, m, k, (uint32_t)Ha, g->h0, g->h1);
-    uint8_t *rk = ctx->eng_marks[0], *rb_ = ctx->eng_marks[1], *ck = ctx->eng_marks[2], *cb = ctx->eng_marks[3];
+    uint8_t *rk = ctx->eng_marks[0], *rb_ = ctx->eng_marks[1];
     damage_drop_mark((uint32_t)Ha, (uint32_t)Hk, rk); damage_drop_mark((uint32_t)Ha, (uint32_t)Hb, rb_);
-    uint32_t wide = (g->w0 | g->w1) != 0u;
-    if (wide) { damage_drop_mark((uint32_t)Wa, (uint32_t)Wk, ck); damage_drop_mark((uint32_t)Wa, (uint32_t)Wb, cb); }
-    int32_t ak = damage_shrink_at(g->anchor & 3u, Ha, Hk), abv = damage_shrink_at(g->anchor & 3u, Ha, Hb);
-    int32_t ck0 = damage_shrink_at((g->anchor >> 2) & 3u, Wa, Wk), cb0 = damage_shrink_at((g->anchor >> 2) & 3u, Wa, Wb);
+    if (wide) damage_drop_pos((uint32_t)Wa, ctx->eng_scratch16);
+    int32_t ak = damage_shrink_at(av, Ha, Hk), abv = damage_shrink_at(av, Ha, Hb);
     const uint8_t *bt = damage_mover_G(ctx, m, b, k);
-    uint8_t G16[16], vac = (uint8_t)g->src, *rowbuf = ctx->eng_rowbuf;   /* scratch (cfw_context.h) */
+    uint8_t G16[16], *rowbuf = ctx->eng_rowbuf;               /* scratch (cfw_context.h) */
     for (uint32_t v = 0; v < 16u; v++) G16[v] = (uint8_t)(bt[v] & 0x0Fu);
+#ifdef CFW_HOST
+    uint32_t old = host_shrink_old && wide && !(g->opt & DMG_SHRINK_PROFILE);
+    if (old) { damage_drop_mark((uint32_t)Wa, (uint32_t)Wk, ctx->eng_marks[2]); damage_drop_mark((uint32_t)Wa, (uint32_t)Wb, ctx->eng_marks[3]); }
+#endif
     for (uint32_t pass = 0; pass < 2u; pass++) {
         int32_t nk = 0, nb = 0;                                /* ranks among the kept rows, counted from the pass's end */
         for (int32_t q = 0; q < Ha; q++) {
@@ -295,23 +426,104 @@ static __attribute__((noinline)) void damage_shrink(customCfwContext *ctx, uint8
             const uint8_t *src = fb + (uint32_t)(t + S) * DMG_STRIDE;
             for (uint32_t x = (uint32_t)l >> 1; x < ((uint32_t)(l + Wa) + 1u) >> 1; x++) rowbuf[x] = src[x];
             if (!wide) { damage_row_blit(d, rowbuf, l, l + Wa, 0, bt, 0); continue; }
-            damage_run_fill(d, l, l + Wa, vac);
-            for (int32_t C = 0, mk = 0, mb = 0; C < Wa; C++) {
-                int32_t cK = damage_mark_has(ck, (uint32_t)C), cB = damage_mark_has(cb, (uint32_t)C);
-                if (cK) {
-                    int32_t sx = l + cb0 + mb, X = l + ck0 + mk;
-                    uint8_t v = (sx & 1) ? (uint8_t)(rowbuf[(uint32_t)sx >> 1] & 0x0Fu) : (uint8_t)(rowbuf[(uint32_t)sx >> 1] >> 4);
-                    damage_put_nibble(fb, DMG_STRIDE, X, t + D, G16[v]);
-                }
-                mk += cK; mb += cB;
-            }
+            int32_t Wkr = damage_shrink_wr(ctx, g, Wk, D, Wa, Ha), Wbr = damage_shrink_wr(ctx, g, Wb, D, Wa, Ha);   /* D = S here */
+            int32_t k0 = damage_shrink_at(ah, Wa, Wkr), b0 = damage_shrink_at(ah, Wa, Wbr);
+#ifdef CFW_HOST
+            if (old) { damage_shrink_row_px(fb, t + D, rowbuf, ctx->eng_marks[2], ctx->eng_marks[3], l, Wa, k0, b0, G16); continue; }
+#endif
+            damage_shrink_row(d, rowbuf, ctx->eng_scratch16, l, Wa, Wkr, Wbr, k0, b0, G16);
         }
     }
-    for (int32_t Y = 0; Y < Ha; Y++)                           /* rows no kept row lands on: the vacate level */
-        if (Y < ak || Y >= ak + Hk) damage_run_fill(fb + (uint32_t)(t + Y) * DMG_STRIDE, l, l + Wa, vac);
+    damage_vac V;
+    damage_vac_of(g, shadow, a, damage_mover_j(m, k), rowbuf, &V);   /* the ramp's table in the row buffer, free from here */
+    int32_t J = damage_shrink_J(ctx, m, k), att = V.v == DMG_VAC_ATT;
+    for (int32_t q = 0; q < Ha; q++) {
+        int32_t Y = t + q, Wkr = wide ? damage_shrink_wr(ctx, g, Wk, q, Wa, Ha) : Wa, k0 = damage_shrink_at(ah, Wa, Wkr);
+        int32_t sy = Y, dx = 0;
+        if (att && wide) dx = ah == 0u ? -(Wkr + J) : Wkr + J;            /* 0x11: away from the anchor (left or right) */
+        else if (att) sy = av == 0u ? Y - (Hk + J) : Y + (Hk + J);        /* (top or bottom) */
+        if (q < ak || q >= ak + Hk) { damage_vac_run(fb, &V, Y, l, l + Wa, sy, dx); continue; }   /* no kept row lands here */
+        damage_vac_run(fb, &V, Y, l, l + k0, sy, dx);
+        damage_vac_run(fb, &V, Y, l + k0 + Wkr, l + Wa, sy, dx);
+    }
 }
 
-/* ---- the paint's entry for verbs 4 and 5 (damage_motion_paint) ------------------------------------------------------ */
+/* ---- FLOW (§12.4) ---------------------------------------------------------------------------------------------------- */
+/* line λ's offset at factor F: (P(λ)·F) >> 12, the product 32-bit and wrapping (§7.2) */
+static int32_t damage_flow_O(customCfwContext *ctx, const damage_seg *g, uint32_t lam, uint32_t NL, int32_t F) {
+    return damage_mul((int32_t)damage_profile_P(ctx, g->h1, lam, NL), F) >> 12;
+}
+
+/* Kind 0 (layer old, axis V) from base step b to step k: line λ — the column pair from l + 2λ, a byte (the last line of an
+ * odd Wa its high nibble) — holds the area's first Ha - Ō rows of the line moved down by Ō = min(O, Ha). Each line's offsets
+ * once; its rows bottom-up: from row t + Ō(k) down, G's byte table of the base row Δ = Ō(k) - Ō(b) above (a row at or above,
+ * inside the line's picture at b, not yet written); above it the vacate (0x10 the shadow's row Y, 0x11 Y + Ha - Ō(k)). */
+static __attribute__((noinline)) void damage_flow_old(customCfwContext *ctx, uint8_t *fb, const uint8_t *shadow, const damage_track *tr,
+                            uint32_t lens, const damage_mover *m, uint32_t b, uint32_t k) {
+    const damage_seg *g = &m->g;
+    const uint16_t *a = tr->area[lens];
+    int32_t l = a[0], t = a[1], Wa = a[2], Ha = a[3];
+    uint32_t NL = ((uint32_t)Wa + 1u) >> 1, jk = damage_mover_j(m, k);
+    int32_t Fb = damage_pieces_f(g, damage_motion_E(ctx->texture_cache, g, damage_mover_j(m, b)));
+    int32_t Fk = damage_pieces_f(g, damage_motion_E(ctx->texture_cache, g, jk));
+    const uint8_t *bt = damage_mover_G(ctx, m, b, k);
+    damage_vac V;
+    damage_vac_of(g, shadow, a, jk, ctx->eng_rowbuf, &V);      /* the ramp's table in the row buffer (FLOW needs no other) */
+    uint8_t lv = (uint8_t)(V.v * 0x11u);
+    for (uint32_t lam = 0; lam < NL; lam++) {
+        int32_t Ob = damage_flow_O(ctx, g, lam, NL, Fb), Ok = damage_flow_O(ctx, g, lam, NL, Fk);
+        if (Ob > Ha) Ob = Ha;
+        if (Ok > Ha) Ok = Ha;
+        uint32_t D = (uint32_t)(Ok - Ob) * DMG_STRIDE, nib = 2u * lam + 1u >= (uint32_t)Wa, sy = V.v == DMG_VAC_ATT ? (uint32_t)(Ha - Ok) : 0u;
+        uint8_t *col = fb + ((uint32_t)l >> 1) + lam;
+        for (int32_t Y = t + Ha - 1; Y >= t + Ok; Y--) {                            /* moved */
+            uint8_t *d = col + (uint32_t)Y * DMG_STRIDE, s = bt[*(d - D)];
+            *d = nib ? (uint8_t)((*d & 0x0Fu) | (s & 0xF0u)) : s;
+        }
+        for (int32_t Y = t + Ok - 1; Y >= t; Y--) {                                 /* vacated */
+            uint8_t *d = col + (uint32_t)Y * DMG_STRIDE, s = lv;
+            if (V.v > 15u) {
+                s = shadow ? shadow[((uint32_t)Y + sy) * DMG_STRIDE + ((uint32_t)l >> 1) + lam] : 0u;
+                if (V.bt) s = V.bt[s];
+            }
+            *d = nib ? (uint8_t)((*d & 0x0Fu) | (s & 0xF0u)) : s;
+        }
+    }
+}
+
+/* Kind 4 (layer new): over the track's backdrop, the shadow's lines displaced by O through make_lut(lvl) — axis V the pixel
+ * (x, Y) takes the shadow's (x, Y - O), axis H (X, y) takes (X - O, y) — a pixel whose source lies outside the area not
+ * drawn. Stateless; a line whose |O| reaches its extent draws nothing. */
+static __attribute__((noinline)) void damage_flow_new(customCfwContext *ctx, uint8_t *fb, const uint8_t *shadow, const damage_track *tr,
+                            uint32_t lens, const struct damage_eval_s *e) {
+    const damage_seg *g = &e->g;
+    const uint16_t *a = tr->area[lens];
+    int32_t l = a[0], t = a[1], Wa = a[2], Ha = a[3], F = damage_pieces_f(g, damage_motion_E(ctx->texture_cache, g, e->j));
+    uint8_t lut[16];
+    cfw_texture_make_lut((uint8_t)e->lvl, lut);
+    const uint8_t *bt = damage_bytetab(ctx, lut);
+    if (g->aux0 & 1u) {                                                          /* axis H: the rows */
+        for (int32_t q = 0; q < Ha; q++) {
+            int32_t O = damage_flow_O(ctx, g, (uint32_t)q, (uint32_t)Ha, F);
+            if (O <= -Wa || O >= Wa) continue;
+            uint32_t row = (uint32_t)(t + q) * DMG_STRIDE;
+            damage_row_blit(fb + row, shadow + row, O > 0 ? l + O : l, O < 0 ? l + Wa + O : l + Wa, -O, bt, 0);
+        }
+        return;
+    }
+    uint32_t NL = ((uint32_t)Wa + 1u) >> 1;
+    for (uint32_t lam = 0; lam < NL; lam++) {                                    /* axis V: the column pairs */
+        int32_t O = damage_flow_O(ctx, g, lam, NL, F);
+        if (O <= -Ha || O >= Ha) continue;
+        uint32_t xb = ((uint32_t)l >> 1) + lam, nib = 2u * lam + 1u >= (uint32_t)Wa;
+        for (int32_t Y = O > 0 ? t + O : t; Y < (O < 0 ? t + Ha + O : t + Ha); Y++) {
+            uint8_t *d = fb + (uint32_t)Y * DMG_STRIDE + xb, s = bt[shadow[(uint32_t)(Y - O) * DMG_STRIDE + xb]];
+            *d = nib ? (uint8_t)((*d & 0x0Fu) | (s & 0xF0u)) : s;
+        }
+    }
+}
+
+/* ---- the paint's entry for verbs 4, 5 and 7 (damage_motion_paint) --------------------------------------------------- */
 /* Track t of instance `in` at step k (b = in->d, the step its owned rect holds, §7.2). The in-place verbs run only in OWN
  * programs and only in the copy hook (an OWN program writes no END); layer new reads the live shadow (0: not drawn). */
 static __attribute__((noinline)) void damage_effects_paint(customCfwContext *ctx, damage_instance *in, uint8_t *buf, const uint8_t *shadow, uint32_t t,
@@ -323,22 +535,28 @@ static __attribute__((noinline)) void damage_effects_paint(customCfwContext *ctx
         if (shadow) damage_pieces_new(ctx, buf, shadow, tr, lens, &e->g, e->j, e->lvl, in->tag);
         return;
     }
+    if (e->g.verb == DMG_VERB_FLOW && e->g.kind == DMG_SRC_NEW) {         /* AF1 */
+        if (shadow) damage_flow_new(ctx, buf, shadow, tr, lens, e);
+        return;
+    }
     damage_mover m;
     if (!damage_mover_of(ctx, in, t, &m)) return;
     uint32_t b = in->d;
     if (k <= b) return;                                        /* an owner draws only at k > d (§7.3) */
-    if (m.g.verb == DMG_VERB_PIECES) damage_pieces_old(ctx, buf, tr, lens, &m, b, k, in->tag);
-    else damage_shrink(ctx, buf, tr, lens, &m, b, k);
+    if (m.g.verb == DMG_VERB_PIECES) damage_pieces_old(ctx, buf, shadow, tr, lens, &m, b, k, in->tag);
+    else if (m.g.verb == DMG_VERB_FLOW) damage_flow_old(ctx, buf, shadow, tr, lens, &m, b, k);   /* AF1 */
+    else damage_shrink(ctx, buf, shadow, tr, lens, &m, b, k);
 }
 
 /* ---- the checks (§7.2's order: the walk's 5s are in damage_motion_seg2_ok and the walk; these are the values' 12s) ---- */
-/* A track is in place when any of its segments is PIECES kind 0 or SHRINK (F4 adds rain with reveal 1 or 2). */
+/* A track is in place when any of its segments is PIECES kind 0, SHRINK or (AF1) FLOW kind 0 (F4 adds rain with reveal 1
+ * or 2). */
 static int damage_glyphs_rain_reveal(customCfwContext *ctx, const damage_seg *g);
 static int damage_motion_track_in_place(customCfwContext *ctx, const damage_instance *in, const damage_track *tr) {
     if (in->version != 2u) return 0;
     for (uint32_t s = 0; s < tr->segs; s++) {
         const uint8_t *sp = damage_motion_segp(ctx, in, tr, s);
-        if ((sp[0] == DMG_VERB_PIECES && sp[3] == DMG_SRC_RECORD) || sp[0] == DMG_VERB_SHRINK) return 1;
+        if (((sp[0] == DMG_VERB_PIECES || sp[0] == DMG_VERB_FLOW) && sp[3] == DMG_SRC_RECORD) || sp[0] == DMG_VERB_SHRINK) return 1;
         if (sp[0] == DMG_VERB_GLYPHS && sp[3] == 1u) {                            /* F4: rain with reveal 1 or 2 */
             damage_seg g;
             damage_motion_seg(sp, in->param, tr->perlens, 1u, &g);
@@ -348,20 +566,45 @@ static int damage_motion_track_in_place(customCfwContext *ctx, const damage_inst
     return 0;
 }
 
-/* PIECES' and SHRINK's values after substitution (12, §7.4, §7.5) — one line each. */
+/* every eased level of the segment 0..15 (they feed G, or the LUT) */
+static int damage_effects_levels(customCfwContext *ctx, const damage_seg *g) {
+    for (uint32_t j = 0; j <= g->steps; j++) {
+        int32_t v = damage_motion_ease(g->lvl0, (int32_t)g->lvl1 - (int32_t)g->lvl0, damage_motion_E(ctx->texture_cache, g, j));
+        if (v < 0 || v > 15) return 0;
+    }
+    return 1;
+}
+
+/* AF1 (§12.2): the vacate's `src` — a level 0..15 with r 0; 0x10, and 0x11 where the verb takes it, with the ramp r <= n
+ * (the segment's steps after substitution); any other v 12 */
+static int damage_vacate_ok(uint32_t src, uint32_t n, uint32_t attached) {
+    uint32_t v = src & 0xFFu, r = src >> 8;
+    if (v <= 15u) return r == 0u;
+    return (v == DMG_VAC_NEW || (attached && v == DMG_VAC_ATT)) && r <= n;
+}
+
+/* PIECES', SHRINK's and (AF1) FLOW's values after substitution (12, §7.4, §7.5, §12.4, §12.5, in §12.9's order) — one line each. */
 static int damage_effects_values(customCfwContext *ctx, const damage_instance *in, uint32_t t, const damage_seg *g) {
     const damage_track *tr = &in->track[t];
     uint32_t gw = g->aux0 & 0xFFu, gh = g->aux0 >> 8, model = g->aux1 & 3u, stagger = g->aux1 >> 8;
+    if (g->verb == DMG_VERB_FLOW) {
+        uint32_t axisH = g->aux0 & 1u, old = g->kind == DMG_SRC_RECORD;
+        if (axisH && old) return 0;                                                  /* kind 0: axis V only */
+        if (!axisH && ((tr->area[0][0] | tr->area[1][0]) & 1u)) return 0;            /* axis V: every left edge even */
+        if (old && ((int16_t)g->w0 < 0 || (int16_t)g->w1 < (int16_t)g->w0)) return 0;   /* kind 0: f0 >= 0, f1 >= f0 */
+        if (old ? !damage_vacate_ok(g->src, g->steps, 1u) : g->src != 0u) return 0;    /* the vacate; kind 4: 0 */
+        return damage_effects_levels(ctx, g);
+    }
     if (g->verb == DMG_VERB_SHRINK) {
-        uint32_t Wa = tr->area[0][2], Ha = tr->area[0][3];
-        if ((g->w0 | g->w1) != 0u && !(g->w1 <= g->w0 && g->w0 <= Wa)) return 0;    /* w0 = w1 = 0, or 0 <= w1 <= w0 <= Wa */
-        if ((g->h0 | g->h1) != 0u && !(g->h1 <= g->h0 && g->h0 <= Ha)) return 0;    /* the same for h0, h1 against Ha */
-        if (g->src > 15u) return 0;                                                   /* the vacate level */
-        for (uint32_t j = 0; j <= g->steps; j++) {                                    /* every eased level 0..15: they feed G */
-            int32_t v = damage_motion_ease(g->lvl0, (int32_t)g->lvl1 - (int32_t)g->lvl0, damage_motion_E(ctx->texture_cache, g, j));
-            if (v < 0 || v > 15) return 0;
-        }
-        return 1;
+        uint32_t Wa = tr->area[0][2], Ha = tr->area[0][3], wide = (g->w0 | g->w1) != 0u, tall = (g->h0 | g->h1) != 0u;
+        if (wide && !(g->w1 <= g->w0 && g->w0 <= Wa)) return 0;                     /* w0 = w1 = 0, or 0 <= w1 <= w0 <= Wa */
+        if (tall && !(g->h1 <= g->h0 && g->h0 <= Ha)) return 0;                     /* the same for h0, h1 against Ha */
+        if ((g->opt & DMG_SHRINK_PROFILE) && (tall || !wide)) return 0;             /* AF1: the row profile, the width alone */
+        if ((g->src & 0xFFu) == DMG_VAC_ATT && (wide == tall || ((wide ? g->anchor >> 2 : g->anchor) & 3u) == 1u)) return 0;   /* 0x11 */
+        if (g->dx[0] < 0 || g->dx[0] > 63 || (g->dx[0] != 0 && (g->src & 0xFFu) != DMG_VAC_ATT)) return 0;   /* the quiver */
+        if (tr->perlens && g->dx[1] != 0) return 0;                                  /* dxR 0 on a per-lens track */
+        if (!damage_vacate_ok(g->src, g->steps, 1u)) return 0;                       /* the vacate */
+        return damage_effects_levels(ctx, g);
     }
     if (gw < 1u || gw > 64u || gh < 1u || gh > 64u || gw * gh > 256u) return 0;    /* the grid */
     if (model == 0u && g->aux0 != 0x0101u) return 0;                               /* uniform: the area as one piece */
@@ -369,29 +612,46 @@ static int damage_effects_values(customCfwContext *ctx, const damage_instance *i
     if (stagger != 0u && g->kind == DMG_SRC_RECORD) return 0;                      /* stagger: layer new only */
     if (stagger != 0u && stagger >= g->steps) return 0;                            /* n' = steps - stagger >= 1 */
     if (g->kind == DMG_SRC_NEW && g->src != 0u) return 0;                          /* layer new: src 0 */
-    if (g->kind == DMG_SRC_RECORD && g->src > 15u) return 0;                       /* layer old: the vacate level */
+    if (g->kind == DMG_SRC_RECORD && !damage_vacate_ok(g->src, g->steps, 0u)) return 0;   /* layer old: the vacate (AF1: 0x10) */
     if (g->kind == DMG_SRC_RECORD && g->w0 != 0u) return 0;                        /* layer old: f0 = 0 */
     if (g->kind == DMG_SRC_RECORD && model == 1u && (int16_t)g->w1 < 0) return 0;  /* layer old radial: f1 >= 0 */
     if (g->kind == DMG_SRC_RECORD && model == 2u && (gw != 1u || g->dy != 0)) return 0;   /* layer old random: slices */
-    for (uint32_t j = 0; j <= g->steps; j++) {                                     /* every eased level 0..15 */
-        int32_t v = damage_motion_ease(g->lvl0, (int32_t)g->lvl1 - (int32_t)g->lvl0, damage_motion_E(ctx->texture_cache, g, j));
-        if (v < 0 || v > 15) return 0;
-    }
-    return 1;
+    return damage_effects_levels(ctx, g);
 }
 
-/* An in-place segment moves pixels unless it is PIECES with f1 = 0, PIECES uniform or random with no dx, dy, or SHRINK with
- * both axes unscaled (§7.2; F4: a rain track never) */
+/* An in-place segment moves pixels unless it is PIECES with f1 = 0, PIECES uniform or random with no dx, dy, SHRINK with
+ * both axes unscaled (§7.2; F4: a rain track never), or (AF1, §12.4) FLOW with f1 = f0 */
 static int damage_effects_moves(const damage_seg *g) {
     if (g->verb == DMG_VERB_SHRINK) return (g->w0 | g->w1 | g->h0 | g->h1) != 0u;
+    if (g->verb == DMG_VERB_FLOW) return g->w0 != g->w1;
     if (g->w1 == 0u) return 0;                  /* GLYPHS' w1 is 0 by its field rule (5): a rain track never moves pixels */
     if ((g->aux1 & 3u) != 1u && (g->dx[0] | g->dx[1] | g->dy) == 0) return 0;
     return 1;
 }
 
+/* AF1 (§12.8): s_e when track t is a waiting track — a later track that meets, by the box over both lenses, the in-place
+ * track (the program's first, §7.2) while it moves pixels, and whose leading WAITs' steps after substitution sum to at least
+ * s_e, that track's leading WAITs' steps and its non-WAIT segment's; else 0. It paints nothing at instance steps 1..s_e. */
+static uint32_t damage_effects_waits(customCfwContext *ctx, const damage_instance *in, uint32_t t) {
+    if (t == 0u || !damage_motion_track_in_place(ctx, in, &in->track[0])) return 0;
+    damage_mover m;
+    if (!damage_mover_of(ctx, in, 0u, &m) || !damage_effects_moves(&m.g)) return 0;
+    int32_t a[4], b[4];
+    damage_track_box(&in->track[0], 2u, a); damage_track_box(&in->track[t], 2u, b);
+    if (!damage_boxes_meet(a, b)) return 0;
+    const damage_track *tr = &in->track[t];
+    uint32_t w = 0, se = m.acc + m.n;
+    for (uint32_t s = 0; s < tr->segs; s++) {
+        const uint8_t *sp = damage_motion_segp(ctx, in, tr, s);
+        if (sp[0] != DMG_VERB_WAIT) break;
+        w += damage_motion_seg_steps(sp, in->param);
+    }
+    return w >= se ? se : 0u;
+}
+
 /* §7.2's in-place track rules (12): WAITs and exactly one non-WAIT segment; the program's first track and its only
- * in-place track; no later track meeting its area while it moves pixels (one box over both lenses, as every meeting).
- * Called only for an in-place track t (damage_motion_values). */
+ * in-place track; no later track meeting its area while it moves pixels (one box over both lenses, as every meeting) —
+ * AF1 (§12.8): unless that track waits out the move. Called only for an in-place track t (damage_motion_values). */
 static int damage_effects_track_ok(customCfwContext *ctx, const damage_instance *in, uint32_t t) {
     const damage_track *tr = &in->track[t];
     uint32_t movers = 0;
@@ -405,7 +665,7 @@ static int damage_effects_track_ok(customCfwContext *ctx, const damage_instance 
     damage_track_box(tr, 2u, a);
     for (uint32_t u = 1; u < in->tracks; u++) {
         damage_track_box(&in->track[u], 2u, b);
-        if (damage_boxes_meet(a, b)) return 0;                                     /* a later track over a moving one */
+        if (damage_boxes_meet(a, b) && !damage_effects_waits(ctx, in, u)) return 0;   /* a later track over a moving one */
     }
     return 1;
 }

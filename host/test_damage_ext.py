@@ -5347,14 +5347,15 @@ def _af_play(kf, prog, area, wakes, extra=(), between=None, P=(0, 0, 0, 0), lens
     """PLAY of `prog` at tick 1000 (its present draws step 1), then a wake at each tick of `wakes`, `between[i]` sent before
     wake i; the framebuffer's and the shadow's area before the PLAY and after each present, and the PLAY's rc"""
     rd, sd = "fpx %d %d %d %d" % area, "px %d %d %d %d" % area
-    cmds = _af_arm(kf) + [m19(16, prog)] + list(extra) + [rd, sd, "tick 1000", play(0, P=P)]
+    cmds = _af_arm(kf) + [m19(16, prog)] + list(extra) + [rd, sd, "tick 1000", play(0, P=P), "dmg"]
     if lens != "R": cmds[0] = "lens " + lens
     at = sum(1 for c in cmds if c.startswith("msg ")) - 1
     cmds += [rd, sd]
     for i, tk in enumerate(wakes): cmds += list((between or {}).get(i, ())) + [f"tick {tk}", "wake", rd, sd]
     lines = run(cmds)
+    reason = dmg([l for l in lines if l.startswith("dmg ")][:1])["refReason"]     # the PLAY's refusal reason (0: taken)
     return ([l.split()[1] for l in lines if l.startswith("fpx ")], [l.split()[1] for l in lines if l.startswith("px ")],
-            rcs(lines)[at])
+            reason if rcs(lines)[at] else 0)
 def _af_want(fb, sh, area, n, model):
     """the model chained from the area before the PLAY: step k from step k - 1, the shadow as read after step k"""
     base, want = _af_grid(fb[0], area), []
@@ -5387,7 +5388,7 @@ def af1_flow_checks(check, kf):
         ("a table with a hold; f1 32,767 with P 4,095 (the largest offset): O reaches Ha",
          dict(P=[4095], f0=0, f1=32767, src=7, ease=2, tab=[100, 100, 4096], n=3)),
         ("a per-lens track (both left edges even, the right lens's drawn), 0x11 with r 1",
-         dict(P=[4095, 0, 4095], f0=0, f1=40, src=VATT | 1 << 8, n=4, areaR=(100, 44, 33, 24))),
+         dict(P=[4095, 0, 4095], f0=0, f1=40, src=VATT | 1 << 8, n=4, areaR=(100, 30, 33, 24))),
     ]
     for what, c in cases:
         n, tab = c["n"], c.get("tab")
@@ -5405,18 +5406,18 @@ def af1_flow_checks(check, kf):
     print("-- AF1: FLOW layer new (§12.4, axes V and H) against the text's function, every step")
     OSC = [2000, -1500, 3000, -800, 4096]
     cases = [
-        ("axis V, an oscillating table (signed), f0 -10 -> f1 30, over a level backdrop, the ramp 15 -> 6", 0,
-         dict(P=[4095, 0, 4095], f0=-10, f1=30, back=3, lvl1=6, tab=OSC)),
+        ("axis V, an oscillating table (signed), f0 -10 -> f1 30, over a level backdrop, the level 12 -> 6 (14 at E -1,500)", 0,
+         dict(P=[4095, 0, 4095], f0=-10, f1=30, back=3, lvl0=12, lvl1=6, tab=OSC)),
         ("axis H over the backdrop `new`, f0 -20 -> f1 20, a frame under it after step 2", 1,
          dict(P=[4095, 1000], f0=-20, f1=20, back=BNEW, lvl1=15, tab=OSC, between={1: [AF_FRAME]})),
         ("axis V per lens (the right lens's area), linear", 0,
-         dict(P=[3000, 4095], f0=0, f1=-25, back=1, lvl1=12, tab=None, areaR=(120, 50, 33, 24))),
+         dict(P=[3000, 4095], f0=0, f1=-25, back=1, lvl1=12, tab=None, areaR=(120, 30, 33, 24))),
         ("F past s16 (f0 32,767, f1 -32,768, E -2,048 and -4,096) with P 4,095: O 65,519 and 98,278, past the area — the backdrop alone", 0,
          dict(P=[4095], f0=32767, f1=-32768, back=4, lvl1=15, tab=[-2048, -4096, 4096])),
     ]
     for what, axis, c in cases:
         tab = c["tab"]; n = len(tab) if tab else 5
-        sg = _af_flow(n, kind=SRC_NEW, src=0, lvl1=c["lvl1"], w0=c["f0"] & 0xFFFF, w1=c["f1"] & 0xFFFF, aux0=axis,
+        sg = _af_flow(n, kind=SRC_NEW, src=0, lvl0=c.get("lvl0", 15), lvl1=c["lvl1"], w0=c["f0"] & 0xFFFF, w1=c["f1"] & 0xFFFF, aux0=axis,
                       ease=2 if tab else 0, table=TAB4 if tab else 0)
         area = c.get("areaR", A)
         pr = prog2(track([sg], c["back"], A, areaR=c.get("areaR")), flags=OWN)
@@ -5429,7 +5430,7 @@ def af1_flow_checks(check, kf):
             s = _af_grid(sh[k], area)
             before = dict(s) if c["back"] == BNEW else {q: c["back"] for q in s}
             want.append(_af_flat(flow_new_model(s, before, area, axis, flow_F(c["f0"], c["f1"], e), c["P"],
-                                                15 + _mul12(c["lvl1"] - 15, e)), area))
+                                                c.get("lvl0", 15) + _mul12(c["lvl1"] - c.get("lvl0", 15), e)), area))
         check(f"FLOW new, {what}: steps 1..{n} equal the text's function", fb[1:], want)
 
 def af1_shrink_checks(check, kf, old=False):

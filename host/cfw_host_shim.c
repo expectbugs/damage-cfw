@@ -213,6 +213,8 @@ uint32_t host_glyph_rand(uint32_t seed, uint32_t cases, uint32_t *first, uint32_
 uint32_t host_bind_ring(uint32_t n);
 unsigned long long host_cost(uint32_t n);
 uint32_t host_fast_diff(uint32_t seed, uint32_t cases, uint32_t *first, uint32_t *scaled, uint32_t *rows);
+extern volatile uint32_t host_shrink_old;                                    /* damage_effects.c, host only (AF1) */
+uint32_t host_shrink_diff(uint32_t seed, uint32_t cases, uint32_t *first, uint32_t *oddl, uint32_t *oddw, uint32_t *odde);
 int damage_input_hook(const uint8_t *record, uint32_t len);   /* damage_input.c: the patched site's target */
 
 /* ---- fixed regions (addresses from the patch sources) ---- */
@@ -972,6 +974,14 @@ int main(void) {
             /* C3 F1: a request run between present_shadow's snapshot of the owned rects and the job's publication */
             if (!unhex(line + 9, snap_msg, sizeof snap_msg, &snap_len)) { printf("error snapdoor hex\n"); continue; }
             host_snap_door = h_snap_door;
+        } else if (!strncmp(line, "shrinkold ", 10)) {
+            host_shrink_old = (uint32_t)strtoul(line + 10, 0, 10);   /* AF1: 1 C3's pixel-at-a-time SHRINK writer, 0 the map */
+        } else if (!strncmp(line, "shrinkdiff ", 11)) {
+            /* AF1: the column map's differential, "shrinkdiff SEED N": answers "shrinkdiff N MISMATCHES FIRST ODDL ODDW ODDEDGE" */
+            unsigned seed, cases;
+            if (sscanf(line + 11, "%u %u", &seed, &cases) != 2) { printf("error shrinkdiff\n"); continue; }
+            uint32_t first = 0, oddl = 0, oddw = 0, odde = 0, bad = host_shrink_diff(seed, cases, &first, &oddl, &oddw, &odde);
+            printf("shrinkdiff %u %u %u %u %u %u\n", cases, bad, first, oddl, oddw, odde);
         } else if (!strncmp(line, "fastforce ", 10)) {
             host_fast_force = (uint32_t)strtoul(line + 10, 0, 10);   /* C3 F2: 1 the fast path at every opening walk, 2 C2's */
         } else if (!strncmp(line, "glyphcut ", 9)) {

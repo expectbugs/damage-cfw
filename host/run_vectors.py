@@ -8,6 +8,7 @@ format in Damage's FIRMWARE.md §9); Damage's Kotlin simulator runs the same fil
     python3 host/run_vectors.py --write                # fill the expectations from this C
     python3 host/run_vectors.py --dir PATH v1-cache    # one vector from another directory
     python3 host/run_vectors.py --glyphdiff            # C4 F1: every glyph draw drawn by C3's walk and the new one, compared
+    python3 host/run_vectors.py --shrink old           # AF1: every SHRINK's kept columns by C3's writer (the map's twice-run)
 
 A vector carrying "panel": true also has the panel's CRC — what the lens shows, which a
 partial refresh (mode 24) updates only in its own rows — as "P" in every expectation.
@@ -79,6 +80,8 @@ DEFAULT_DIR = (pathlib.Path(os.environ["DAMAGE_VECTORS"]) if os.environ.get("DAM
 LEASE_OP = {"acquire": 5, "release": 6}
 FAST_FORCE = 0              # C3 F2 (Damage FIRMWARE.md §7.13): `--fast on|off` — every opening walk forced onto the fast
                             # DRAW path (1) or C2's (2), the shim's `fastforce`; the twice-run of every engine vector
+SHRINK_OLD = False          # AF1 (Damage FIRMWARE.md §12.5): `--shrink old` — every SHRINK's kept columns written by C3's
+                            # pixel-at-a-time writer (the shim's `shrinkold`, a host door), not the column map
 GLYPH_DIFF = False          # C4 F1 (Damage FIRMWARE.md §8.8): `--glyphdiff` — C3's glyph walk and the new one run on every
 GLYPH_DRAWS = [0]           # glyph draw of every vector (the shim's `glyphdiff`); a byte that differs fails the vector
 
@@ -193,7 +196,8 @@ def run_lens(vec, lens):
     sets = feature_sets(vec)
     c2 = bool(sets) and all(s & FEATURE_BIND for s in sets)      # written for a bit-10 build only: "K"
     c4 = bool(sets) and all(s & FEATURE_PULSE for s in sets)     # C4: written for a bit-13 build only: "B"
-    lines = [f"lens {lens}"] + ([f"fastforce {FAST_FORCE}"] if FAST_FORCE else []) + (["glyphdiff 1"] if GLYPH_DIFF else [])
+    lines = [f"lens {lens}"] + ([f"fastforce {FAST_FORCE}"] if FAST_FORCE else []) + (["glyphdiff 1"] if GLYPH_DIFF else []) + \
+            (["shrinkold 1"] if SHRINK_OLD else [])
     per_step = []
     for st in vec["steps"]:
         msgs = wakes = inputs = 0
@@ -318,7 +322,10 @@ def main(argv):
     args = list(argv)
     write = "--write" in args
     if write: args.remove("--write")
-    global FAST_FORCE, GLYPH_DIFF
+    global FAST_FORCE, GLYPH_DIFF, SHRINK_OLD
+    if "--shrink" in args:
+        i = args.index("--shrink"); SHRINK_OLD = {"old": True, "map": False}[args[i + 1]]; del args[i:i + 2]
+        if write: sys.exit("--shrink checks the filled expectations; it never writes them")
     if "--glyphdiff" in args:
         args.remove("--glyphdiff"); GLYPH_DIFF = True
         if write: sys.exit("--glyphdiff checks the filled expectations; it never writes them")
