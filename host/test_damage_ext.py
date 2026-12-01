@@ -1064,6 +1064,12 @@ def pulse_checks(check, kf):
     check("a refused PULSE (12) is a gated message that ended without presenting: the panel is marked stale as for every"
           " other refused mode-26 message, so the next hinted present goes whole (0) and the one after keeps its hint",
           (rcs(lines)[-3:], paths(lines)[1:]), ([-1, 0, 0], [1, 0, 1]))
+    lines = run(arm + [hinted, "dmg", hinted, "dmg",
+                       "msg " + batch_hex(bytes([21]) + rect(0, 100, 8, 2) + bytes([3]), pulse(), pulse(depth=0)), "dmg",
+                       hinted, "dmg", hinted, "dmg"])
+    check("a batch refused part-way after an accepted PULSE (a fill, the PULSE, a PULSE refused 12) has changed the shadow"
+          " without a present: it marks the panel stale (the PULSE's note is top-level only), so the next hinted present"
+          " goes whole", (rcs(lines)[-3:], refs(lines)[-3], paths(lines)[1:]), ([-1, 0, 0], (26, 12), [1, 1, 0, 1]))
 
 def inst_checks(check, kf):
     REC = bytes([8, 0, 4, 0, 0xFF, 0xFF, 0x2F])                       # an 8x4 v2 record of level 15 at off4 4
