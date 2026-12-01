@@ -1018,7 +1018,9 @@ def pulse_checks(check, kf):
     got = answers(arm[:3] + ["settings " + control(OP_FLAGS_SET, FLAG_ENGINE | FLAG_PULSE).hex(), "msg " + kf], [P()])
     check("DRAW2 clear: 9 (the prefix's)", got, ([(-1, (26, 9))], [0, 4]))
     S = 512 * 256
-    bad = [dict(count=257), dict(t0=-65537), dict(t0=65537, count=1), dict(period=87551), dict(period=1048577),
+    # C4 F2: count 257 at the shortest period from t0 -65,536 ends inside the end bound (22,018 ticks), so only the count
+    # check refuses it (the sweep found the old case, count 257 at the defaults, refused by the end bound as well)
+    bad = [dict(count=257, period=87552, attack=1, decay=1, t0=-65536), dict(t0=-65537), dict(t0=65537, count=1), dict(period=87551), dict(period=1048577),
            dict(depth=0), dict(depth=26), dict(depth=-26), dict(decay=0), dict(attack=255, decay=258),
            dict(t0=209, count=176), dict(period=87552 + 255, attack=342 - 128 + 1)]
     good = [dict(count=256, period=87552, attack=1, decay=1, t0=-65536), dict(t0=-65536), dict(t0=65536, count=1),
