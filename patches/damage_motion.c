@@ -222,6 +222,10 @@ static void damage_engine_release_point(customCfwContext *ctx, int cache_goes) {
 #define DMG_PROFILE_P_MAX  4095u
 #define DMG_SRC_NEW      4u                    /* DRAW, REVEAL (and PIECES layer new, F3): this lens's track area of the shadow */
 #define DMG_BACK_NEW     0x21u
+#define DMG_BACK_DECAY   0x22u                 /* ANIM AF2b (FIRMWARE.md §14.2): the decay backdrop, bit 20; its byte in the
+                                                * track header's reserved byte */
+#define DMG_PAINT_PRESERVE 2u                  /* damage_motion_paint's `record` bit 1: this present did not copy the shadow
+                                                * into the framebuffer first (the preserve path, §14.2) */
 #define DMG_SEG2_BYTES   40u
 #define DMG_HEAD2_BYTES  8u
 #define DMG_PROG_OWN     0x01u                 /* flags bit 0: the program owns its area (§7.3) */
@@ -684,6 +688,7 @@ static uint64_t damage_budget_A(const damage_track *tr) {
 }
 static uint64_t damage_budget_back(const damage_track *tr) {          /* a level or `new` A, `self` 10·A, none 0 */
     uint64_t A = damage_budget_A(tr);
+    if (tr->backdrop == DMG_BACK_DECAY) return 3u * A;                 /* ANIM AF2b (§14.8): 0x22 3·A, the byte table's rate */
     return tr->backdrop == DMG_BACK_SELF ? 10u * A : tr->backdrop == DMG_BACK_NONE ? 0u : A;
 }
 /* one segment's term (GLYPHS': damage_glyphs_walk); L the bytes of the tokens holding a pixel of a record source's rows */
@@ -741,16 +746,19 @@ static int damage_motion_walk_as(customCfwContext *ctx, damage_instance *in, uin
         const uint8_t *h = rec + pos;
         uint32_t segs = h[0], back = h[1], pl = h[2];
         if (segs < 1u || segs > 8u) return 0;
-        if (!(back <= 15u || back == DMG_BACK_SELF || back == DMG_BACK_NONE || (v2 && back == DMG_BACK_NEW))) return 0;
+        if (!(back <= 15u || back == DMG_BACK_SELF || back == DMG_BACK_NONE || (v2 && (back == DMG_BACK_NEW || back == DMG_BACK_DECAY)))) return 0;
         if (back == DMG_BACK_SELF && (pflags & DMG_PROG_OWN)) return 0;   /* C3: `self` never in an OWN program */
         if (back == DMG_BACK_NEW && !(pflags & DMG_PROG_OWN)) return 0;   /* C3: `new` only in one */
+        if (back == DMG_BACK_DECAY && (pflags & DMG_PROG_OWN)) return 0;  /* ANIM AF2b (§14.2): decay never in one */
         if (back == DMG_BACK_NEW) reads = 1;
-        if (pl > 1u || h[3] != 0u) return 0;
+        /* the reserved byte: 0 with every backdrop but 0x22, whose decay byte's f (bits 4-7) is 1..15 (§14.2) */
+        if (pl > 1u || (back != DMG_BACK_DECAY && h[3] != 0u)) return 0;
+        if (back == DMG_BACK_DECAY && (h[3] >> 4) == 0u) return 0;
         uint32_t hs = pl ? 20u : 12u;
         if (len - pos < hs) return 0;
         for (uint32_t l = 0; l < 2u; l++)
             for (uint32_t f = 0; f < 4u; f++) tr->area[l][f] = (uint16_t)rd16(h + 4u + (pl ? 8u * l : 0u) + 2u * f);
-        tr->backdrop = (uint8_t)back; tr->segs = (uint8_t)segs; tr->perlens = (uint8_t)pl;
+        tr->backdrop = (uint8_t)back; tr->segs = (uint8_t)segs; tr->perlens = (uint8_t)pl; tr->decay = h[3];
         pos += hs;
         tr->seg_off = (uint16_t)pos;
         if ((len - pos) / sb < segs) return 0;
@@ -1230,6 +1238,25 @@ static const uint8_t *damage_bytetab(customCfwContext *ctx, const uint8_t *lut) 
     return ctx->eng_bytetab;
 }
 
+/* ANIM AF2b (FIRMWARE.md §14.2): the decay backdrop at a step k < T drawn by a present that did not copy the shadow first —
+ * every pixel of this lens's track area `c` in the framebuffer becomes D(v) = max(0, ⌊v·f / 16⌋ − s), (f, s) the decay
+ * byte's high and low nibbles; two pixels a byte through the byte table built once from D (the call-scoped eng_bytetab,
+ * built before the segment builds its own), a nibble at each odd edge: bt[b] holds D(b >> 4) high and D(b & 15) low. */
+static __attribute__((noinline)) void damage_motion_decay(customCfwContext *ctx, uint8_t *buf, const damage_clip *c, uint32_t fs) {
+    uint8_t D[16];
+    uint32_t f = fs >> 4, s = fs & 15u;
+    for (uint32_t v = 0; v < 16u; v++) { uint32_t m = (v * f) >> 4; D[v] = (uint8_t)(m > s ? m - s : 0u); }
+    const uint8_t *bt = damage_bytetab(ctx, D);
+    for (int32_t y = c->t; y < c->b; y++) {
+        uint8_t *row = buf + (uint32_t)y * DMG_STRIDE;
+        int32_t x = c->l;
+        if (c->l < c->r) DMG_HOST_VISIT(c->r - c->l);
+        if (x < c->r && (x & 1)) { row[x >> 1] = (uint8_t)((row[x >> 1] & 0xF0u) | (bt[row[x >> 1]] & 0x0Fu)); x++; }
+        for (; x + 1 < c->r; x += 2) row[x >> 1] = bt[row[x >> 1]];
+        if (x < c->r) row[x >> 1] = (uint8_t)((row[x >> 1] & 0x0Fu) | (bt[row[x >> 1]] & 0xF0u));
+    }
+}
+
 /* C3 (§7.3, §7.12): the source `new` — this lens's track area a (l, t, w, h) of the shadow, a w x h source whose pixel
  * (c, r) is the shadow's (l + c, t + r) — drawn at (x, y) inside `c`: only the output pixels inside the clip are visited;
  * two pixels a byte through the byte table `bt` (0: as stored), transparency by a mask from the source byte (a source
@@ -1314,7 +1341,8 @@ static int32_t damage_motion_source(customCfwContext *ctx, const damage_track *t
 /* Paint instance `in` at step k (1..T; END is k = T) into `buf` (the shadow, or the framebuffer over the
  * copied shadow), this lens's areas. Each track paints its whole area: its backdrop (a level · the
  * capture · nothing), then its state clipped to the area. With `record`, each track's drawn state is
- * kept (`last`, the copy hook's; a RETARGET restarts from it). */
+ * kept (`last`, the copy hook's; a RETARGET restarts from it); ANIM AF2b: its bit 1 (DMG_PAINT_PRESERVE, the copy hook's
+ * alone) says this present did not copy the shadow first, where the decay backdrop dims what the framebuffer holds (§14.2). */
 static void damage_motion_paint(customCfwContext *ctx, damage_instance *in, uint8_t *buf, const uint8_t *shadow, uint32_t k,
                                 uint32_t lens, int record, const damage_seg_start *krow) {
     for (uint32_t t = 0; t < in->tracks; t++) {
@@ -1324,6 +1352,10 @@ static void damage_motion_paint(customCfwContext *ctx, damage_instance *in, uint
         c.l = a[0]; c.t = a[1]; c.r = (int32_t)a[0] + a[2]; c.b = (int32_t)a[1] + a[3];
         if (t != 0u && k <= damage_effects_waits(ctx, in, t)) continue;   /* AF1 (§12.8): a waiting track, no backdrop, no state */
         if (tr->backdrop <= 15u) damage_motion_fill(buf, &c, c.l, c.t, c.r, c.b, tr->backdrop);
+        else if (tr->backdrop == DMG_BACK_DECAY && (record & DMG_PAINT_PRESERVE) && k < in->T)
+            damage_motion_decay(ctx, buf, &c, tr->decay);                /* ANIM AF2b (§14.2): the trail, dimmed once */
+        else if (tr->backdrop == DMG_BACK_DECAY)                         /* at k = T and on a present that copied the shadow */
+            damage_motion_fill(buf, &c, c.l, c.t, c.r, c.b, 0u);
         else if (tr->backdrop == DMG_BACK_SELF)
             damage_motion_blit(buf, &c, c.l, c.t, ctx->texture_cache + (uint32_t)tr->cap4 * 4u, a[2], a[3], 0, 0);
         else if (tr->backdrop == DMG_BACK_NEW && shadow)                 /* C3 (§7.3): the shadow's own area, a byte copy */
@@ -2390,7 +2422,8 @@ static __attribute__((noinline)) uint32_t damage_engine_present(customCfwContext
                 damage_copy_rect(fb, shadow, b[0], b[1], b[2], b[3]);
                 in->owns = 0;
             } else {
-                damage_motion_paint(ctx, in, fb, shadow, k, lens, 1, ctx->eng_start[i]);
+                damage_motion_paint(ctx, in, fb, shadow, k, lens, path == DMG_PATH_PRESERVE ? 1 | DMG_PAINT_PRESERVE : 1,
+                                    ctx->eng_start[i]);            /* ANIM AF2b: the path, for the decay backdrop (§14.2) */
             }
             uint32_t us = damage_engine_us(ctx, c0);
             if (us > in->step_us_max) in->step_us_max = us;

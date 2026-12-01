@@ -158,7 +158,9 @@ typedef struct {
     uint8_t  segs;                /* its segments, 1..8 */
     uint16_t seg_off;             /* its first segment's byte offset inside the program record */
     uint8_t  perlens;             /* 1: a per-lens pair, xR/dxR used */
-    uint8_t  spare;
+    uint8_t  decay;               /* ANIM AF2b (FIRMWARE.md §14.2): the track header's reserved byte — with backdrop 0x22 the
+                                   * decay byte (f bits 4-7, s bits 0-3), 0 with every other backdrop (it was a spare byte:
+                                   * no layout change) */
     damage_track_state last;
     damage_track_state from;
 } damage_track;
