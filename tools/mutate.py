@@ -742,7 +742,10 @@ def run_gates(work, budget, wrap=()):
         if wrap and p.returncode == 99:                    # capped's own answer: ended by the limit, the bound or a signal
             return "ran away", f"{script}: ended by --wrap's limit or bound (exit 99)"
         if p.returncode != 0:
-            first = next((l.strip() for l in out.splitlines() if "FAIL" in l or "MISMATCH" in l.upper()), "")
+            # a check's own FAIL line, or a RESULT that counts mismatches (C4 F2: not a note's "mismatches 0", which
+            # stood in for a FAIL and hid a harness that ended on a signal before any check failed)
+            first = next((l.strip() for l in out.splitlines()
+                          if l.lstrip().startswith("FAIL") or re.match(r"RESULT: [1-9]\d* mismatch", l)), "")
             # C4 F2: a harness ended by a signal (test_damage_ext.py's run() exits "harness exited -N") before any check
             # failed ran away (the machine's rule); after a check failed by a comparison it is caught, and the note says so
             sig = re.search(r"harness exited (-\d+)", out + err)

@@ -4976,11 +4976,15 @@ def c4_roles_checks(check, kf):
     tall = (-1, 9, [("run", 15, F4, 0, 1, [(65, 6), (32, 5), (70, 6)])])            # 65 is 7 high: rows 1..7 of -1..7
     only32 = (-1, 11, [("run", 15, 0x3FFF, 0, 30, [(32, 6), (0, 4)])])            # names no glyph, its font past the cache
     ea = [BAD] + REC4[1:6]
+    # compared first, on bytes the host can read (C4 F2's sweep: with the walk's whole alphabet test zeroed, the cases
+    # after these paint an alphabet the cache does not hold and end the harness before their comparison)
+    got = [ref(PR(role=1, N=1), [m19(0xFFFF, bytes([3, 65, 66, 67]))], a4=0xFFFF, st=big),
+           ref(PR(role=1, N=1), [m19(16383, bytes([5, 65, 66, 67])), "cachetail 0 " + bytes([68, 69, 0, 0]).hex()], a4=16383)]
+    check("the alphabet's own rule, on readable bytes: off4 0xFFFF with a well-formed alphabet planted there (a 256-KiB"
+          " cache), and an alphabet whose bytes run past the cache's end (planted usable): 5", got, [5, 5])
     got = [ref(PR(role=1, N=1), a4=0xFFFF), ref(PR(role=2, N=1), a4=0xFFFF),
-           ref(PR(role=1, N=1), [m19(0xFFFF, bytes([3, 65, 66, 67]))], a4=0xFFFF, st=big),
            ref(PR(role=1, N=1), [m19(AX, _alpha([]))], a4=AX), ref(PR(role=1, N=1), [m19(AX, _alpha([65, 31]))], a4=AX),
            ref(PR(role=1, N=1), [m19(AX, _alpha([65, 0]))], a4=AX),
-           ref(PR(role=1, N=1), [m19(16383, bytes([5, 65, 66, 67])), "cachetail 0 " + bytes([68, 69, 0, 0]).hex()], a4=16383),
            ref(PR(role=1, N=0), a4=16383), ref(PR(role=0), [m19(AX, _alpha([65, 31]))], a4=AX), ref(PR(role=1, N=0), [m19(AX, _alpha([]))], a4=AX),
            ref(PR(role=1, N=1), [m19(AX, _alpha([65, 71]))], a4=AX), ref(PR(role=0), [m19(AX, _alpha([65, 71]))], a4=AX),
            ref(PR(role=1, N=1), [m19(BAD, _rrec(*tall)), m19(AX, _alpha([65, 66, 68]))], a4=AX, ents=ea),
@@ -4988,13 +4992,12 @@ def c4_roles_checks(check, kf):
            ref(PR(role=0), [m19(BAD, _rrec(*tall)), m19(AX, _alpha([65, 66, 68]))], a4=AX, ents=ea),
            ref(PR(role=2, N=0), [m19(BAD, _rrec(*tall)), m19(AX, _alpha([65, 66, 68]))], a4=AX, ents=ea),
            ref(PR(role=1, N=1), [m19(BAD, _rrec(*only32)), m19(AX, _alpha([65, 66]))], a4=AX, ents=ea)]
-    check("the alphabet (roles 1 and 2 with N >= 1): 0xFFFF 5 (role 1, role 2, and with a well-formed alphabet planted at off4"
-          " 0xFFFF of a 256-KiB cache); n 0, a code 31, a code 0, its bytes running past the cache's end (planted usable): 5; not"
+    check("the alphabet (roles 1 and 2 with N >= 1): 0xFFFF 5 (role 1, role 2); n 0, a code 31, a code 0: 5; not"
           " read with N 0 (off4 16383) nor with role 0 (a code 31 there), nor with N 0 (n 0 there): taken; an alphabet code"
           " (71) whose glyph the RUN's font does not hold: 5 with N 1, taken with role 0; an alphabet glyph (68, 8 high) below"
           " the band the RUN's own glyphs fit: 5 (a shorter alphabet taken; role 0 and role 2 with N 0 taken); a RUN of only"
           " codes 32 and 0 (font past the cache, y outside the band) walks no alphabet: taken",
-          got, [5, 5, 5, 5, 5, 5, 5, 0, 0, 0, 5, 0, 5, 0, 0, 0, 0])
+          got, [5, 5, 5, 5, 5, 0, 0, 0, 5, 0, 5, 0, 0, 0, 0])
     st_ = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, ALL | FLAG_BIND).hex(), "msg " + kf]
     got = []
     for kw in (dict(role=1, N=2), dict(role=2, N=2, opt=8), dict(role=1, N=0x102), dict(role=3), dict(role=1, N=2, opt=8)):
