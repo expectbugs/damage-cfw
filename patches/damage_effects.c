@@ -898,18 +898,21 @@ __attribute__((noinline)) static void damage_glyphs_paint(customCfwContext *ctx,
     }
 }
 
-/* C4 F2 (§8.5): the phase at local step t = e->j of the ROWS glyph of key `key` (κ = (q << 16) | j): s = 1 + H2(seed, κ) mod
- * (n - N), the seed h0 mixed with the tag under opt bit 7 (kind 0's); 0 before s; 0x100 | alphabet[H3(seed, κ, t) mod
- * n_alpha], the noise, for s <= t < s + N; 0x200 from s + N on (settled). The alphabet is read only in the noise phase (N
- * >= 1: the walk read it). A leaf of four arguments, not inlined: its frame sits beside the glyph writer's, not on the
- * paint's (§8.8: ROWS' paint frame no larger than kind 0's). */
+/* C4 F2X (§8.5): what the ROWS glyph of place `key` (κ = (i << 16) | j, i the band's index in the segment) shows at local
+ * step t = e->j in its segment's role: 0 its code; 0x100 | alphabet[H3(seed, κ, t) mod n_alpha], the noise; 0x200 nothing.
+ * One schedule a place, s = 1 + H2(seed, κ) mod (n - N) (the seed h0 mixed with the tag under opt bit 7, kind 0's), in two
+ * halves split at h = s + ⌈N/2⌉: role 1 its code for t < s, the noise for s <= t < h, nothing after; role 2 nothing for
+ * t < h, the noise for h <= t < s + N, its code after. A noise phase needs N >= 1, so the walk has read the alphabet. A
+ * leaf of four arguments, not inlined: its frame sits beside the glyph writer's, not on the paint's (§8.8: ROWS' paint
+ * frame no larger than kind 0's). */
 __attribute__((noinline)) static uint32_t damage_rows_phase(customCfwContext *ctx, const damage_instance *in,
                                                             const struct damage_eval_s *e, uint32_t key) {
     const damage_seg *g = &e->g;
     uint32_t t = e->j, N = g->h1 & 0xFFu, seed = (uint32_t)g->h0 ^ ((g->opt & 0x80u) ? in->tag : 0u);
-    uint32_t s = 1u + damage_H2(seed, key) % ((uint32_t)g->steps - N);
-    if (t < s) return 0u;
-    if (t >= s + N) return 0x200u;
+    uint32_t s = 1u + damage_H2(seed, key) % ((uint32_t)g->steps - N), h = s + ((N + 1u) >> 1);
+    uint32_t out = (g->aux1 & 0x300u) == 0x100u;                                /* role 1, the leaving row; else role 2 */
+    if (out ? t < s : t >= s + N) return 0u;                                    /* its code */
+    if (out ? t >= h : t < h) return 0x200u;                                    /* nothing */
     const uint8_t *al = damage_glyphs_at(ctx, rd16(damage_glyphs_at(ctx, g->src) + 4));
     return 0x100u | al[1u + damage_H3(seed, key, t) % al[0]];
 }
@@ -928,14 +931,15 @@ __attribute__((noinline)) static void damage_rows_box(uint8_t *buf, const damage
  * everything clipped to the area. The walk found the table, every named record and every glyph and PIECE record well formed
  * and inside the cache; a write over any of them closes the instance first (§5.6): a step reads the table's header once and
  * each named row's entry and record header once. Not inlined: its frame sits beside kind 0's, not on it.
- * C4 F2, the roles (Scramble): with role 1 or 2, the code at ordinal j of row q's record (j over the record's RUN codes from
- * 0, codes 0 and 32 counted) has κ = (q << 16) | j and s = 1 + H2(seed, κ) mod (n - N), the seed h0 mixed with the tag under
- * opt bit 7 as kind 0's; at local step t role 1 shows its code for t < s, the noise alphabet[H3(seed, κ, t) mod n_alpha] for
- * s <= t < s + N and nothing after; role 2 nothing, the noise, then its code. The noise is drawn in the RUN's font, at the
- * glyph's pen, through the RUN's LUT; codes 0 and 32 draw nothing in every role. Role 1 draws no PIECE or FILL, role 2
- * every one. `box` (opt bit 3, role 1 alone): a code other than 0 and 32 that has not settled (t < s + N) and has an
- * advance above 0 gets [pen, pen + adv) x the row's band filled with level 0 (not through the LUT, clipped) just before
- * its glyph or its noise is drawn — by phase, so a noise code 32 keeps it. */
+ * C4 F2X, the roles (Scramble): with role 1 or 2, the code at ordinal j of row i's record (i the band's index in the
+ * segment, r_i - aux0, never the table row q; j over the record's RUN codes from 0, codes 0 and 32 counted) has the place
+ * κ = (i << 16) | j, and `damage_rows_phase` gives what it shows at local step t: its code, the noise or nothing, role 1
+ * the first half of the place's one schedule and role 2 the second (§8.5's table). The noise is drawn in the RUN's font,
+ * at the glyph's pen, through the RUN's LUT; codes 0 and 32 draw nothing in every role. Role 1 draws no PIECE or FILL,
+ * role 2 every one. `box` (opt bit 3, role 1 alone): a code other than 0 and 32 at the steps role 1 draws at its place
+ * (t < h: its code or its half of the noise) with an advance above 0 gets [pen, pen + adv) x the row's band filled with
+ * level 0 (not through the LUT, clipped) just before its glyph or its noise is drawn — by phase, so a noise code 32 keeps
+ * it. */
 __attribute__((noinline)) static void damage_rows_paint(customCfwContext *ctx, const damage_instance *in, uint8_t *buf,
                                                         const damage_track *tr, uint32_t lens, const struct damage_eval_s *e) {
     const damage_seg *g = &e->g;
@@ -982,9 +986,9 @@ __attribute__((noinline)) static void damage_rows_paint(customCfwContext *ctx, c
                 uint32_t code = it[10u + 2u * u];
                 int32_t adv = (int8_t)it[11u + 2u * u];
                 if (code != 0u && code != 32u && role != 0u) {                         /* the roles' phases */
-                    uint32_t ph = damage_rows_phase(ctx, in, e, ((uint32_t)q << 16) | j);
+                    uint32_t ph = damage_rows_phase(ctx, in, e, (i << 16) | j);       /* the place: band i, ordinal j */
                     if ((g->opt & 0x08u) && ph < 0x200u && adv > 0) damage_rows_box(buf, &c, ix, adv, band, rc[3]);   /* `box` */
-                    code = ph == 0u ? (role == 1u ? code : 0u) : ph < 0x200u ? (ph & 0xFFu) : (role == 1u ? 0u : code);
+                    code = ph == 0u ? code : ph < 0x200u ? (ph & 0xFFu) : 0u;
                 }
                 if (code != 0u && code != 32u) {
                     const uint8_t *gr = damage_glyph_of(ctx, in, f4, code, &room);
