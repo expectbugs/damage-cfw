@@ -1022,6 +1022,17 @@ def apply_edits(text, entry):
     return text
 
 
+def end_group(p):
+    """End the gate script's whole process group and reap the script. (AFX-1: f9ba7c6 wrote it and C1's 4d4c6a5 removed
+    it while adding load and run_masked; from then a budget's expiry or a stop raised NameError and left the group
+    running — D60. Pinned by a host check that stops the tool on both paths: ANIM-AFX1-built.md.)"""
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass                                               # the group had already ended on its own
+    p.communicate()
+
+
 def run_gates(work, budget, wrap=()):
     """The three host gates against the copy. Returns (verdict, note), where the verdict is True
     (a gate reacted), False (none did), None (the mutant did not build), "hung", or "ran away" (C3 X3: `--wrap`'s
