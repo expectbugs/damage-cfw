@@ -51,7 +51,10 @@ flashed or sent to a device. It is display-rendering test tooling.
   stays balanced.
 - `run_self_test.py` runs the drawing vectors through the self-test path (mode 16) and checks that every
   step's scratch CRC and return code equal the normal path's expectations, on both lenses, with the live
-  shadow untouched and nothing presented.
+  shadow untouched and nothing presented. AFX-1: a vector whose `"features"` key does not name the build is not
+  run and FAILS the run unless `self_test_skips.json` names it with its reason (today `v5-pieces-old`, `v5-shrink`
+  and the two `v7-*-c4` files); the closing line counts the vectors run, those skipped by that list and those
+  skipped otherwise.
 - C1 F3, the runners (Damage `FIRMWARE.md` §5.10; the build's decisions A.1, A.3): `run_vectors.py` takes the
   `{"wake": true}` op (the shim's `wake`) and a vector's `"features"` key — such a vector runs only on a build
   whose DamageCaps feature bits (the shim's `features`) are the key's, else it is listed as NOT RUN and the

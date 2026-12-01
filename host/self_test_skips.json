@@ -1,0 +1,7 @@
+{
+  "_what": "The vectors run_self_test.py may skip because their \"features\" list does not name the build, each with its reason. A vector skipped for its features that is not named here fails the run (AFX-1; Damage decisions D62, D64 item 4): a gate that skips what it was given and still passes has run nothing.",
+  "v5-pieces-old": "sends src 16 as a refused value; bit 14 (FLOW) gives src 16 a meaning, so it keeps the sets of the builds without bit 14 (Damage FIRMWARE.md 12.13)",
+  "v5-shrink": "sends src 16 as a refused value; bit 14 (FLOW) gives src 16 a meaning, so it keeps the sets of the builds without bit 14 (Damage FIRMWARE.md 12.13)",
+  "v7-after-c4": "C4's own v7 case, kept at C4's sets [0xdff, 0x3dff] with its fill on the branch c4 (Damage decisions D60 (2)); not a case for anim1's builds",
+  "v7-order-c4": "C4's own v7 case, kept at C4's sets [0xdff, 0x3dff] with its fill on the branch c4 (Damage decisions D60 (2)); not a case for anim1's builds"
+}

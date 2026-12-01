@@ -15,8 +15,10 @@ Vectors that release the lease (v1-lease, v2-cachesize, v2-flags) are skipped: t
 needs the lease held throughout (an acquire inside a vector is fine: the runner holds one). C1 (Damage
 FIRMWARE.md §5.10): a vector carrying an engine wake ({"wake": true}) or a mode-26 message — alone or
 inside a batch — has no self-test form either (a step presents nothing, and a motion program in a step is
-refused, 8): it is skipped by that rule, by name, and counted; so is a vector whose "features" key is not
-this build's (run_vectors.py's rule). A cache write (mode 12, 19 or — C1, §5.9 — the deflated 25) inside a
+refused, 8): it is skipped by that rule, by name, and counted. A vector whose "features" key is not this build's is
+not run (run_vectors.py's rule) and FAILS the run unless self_test_skips.json beside this file names it with its reason
+(AFX-1, Damage decisions D62: the skip was silent, and a run that skipped everything it was given still passed); the
+closing line counts the vectors run, those skipped by that list and those skipped otherwise. A cache write (mode 12, 19 or — C1, §5.9 — the deflated 25) inside a
 vector is sent as a LIVE message, not a step — a step writing the cache
 is refused by design, and the draws that follow read the live cache (13/14/17/18 do) — so
 its return code is the normal path's and the scratch is untouched. The Phase 2 control ops
@@ -31,6 +33,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import run_vectors
 
+BY_DESIGN = {k: v for k, v in json.loads((HERE / "self_test_skips.json").read_text()).items() if not k.startswith("_")}
 SKIP = {"v1-lease"}          # the lapse inside it refuses the step itself, not the message: no self-test form
 LIVE = (12, 19, 25)          # the cache writes: sent live, never in a step (25: C1, Damage FIRMWARE.md §5.9)
 MOTION = 26                  # C1's mode 26: no self-test form (Damage FIRMWARE.md §5.10)
@@ -122,7 +125,8 @@ def main(argv):
     feats = run_vectors.build_features()
     bad = 0
     ran = 0
-    skips = {"by name": [], "engine (C1) or input (C2)": [], "features": [], "lease release": []}
+    skips = {"by name": [], "engine (C1) or input (C2)": [], "lease release": []}    # no self-test form, by rule
+    listed, otherwise = [], []                         # skipped for features: named in self_test_skips.json, or not
     for f in files:
         vec = json.loads(f.read_text())
         if vec["name"] in SKIP:
@@ -130,8 +134,13 @@ def main(argv):
             print(f"  skip  {vec['name']} (by name: the lapse inside it refuses the step itself)"); continue
         sets = run_vectors.feature_sets(vec)
         if sets is not None and feats not in sets:
-            skips["features"].append(vec["name"])
-            print(f"  skip  {vec['name']} (written for features {sets}, this build reports {feats})"); continue
+            if vec["name"] in BY_DESIGN:
+                listed.append(vec["name"])
+                print(f"  skip  {vec['name']} (written for features {sets}, this build reports {feats}; by design: "
+                      f"{BY_DESIGN[vec['name']]})"); continue
+            otherwise.append(vec["name"]); bad += 1
+            print(f"  FAIL  {vec['name']}: not run — written for features {sets}, this build reports {feats}, and "
+                  f"self_test_skips.json does not name it"); continue
         why = no_form(vec)
         if why:
             skips["engine (C1) or input (C2)"].append(vec["name"])
@@ -160,8 +169,10 @@ def main(argv):
         ran += 1
         if bad == bad_before: print(f"  PASS  {vec['name']}: {len(vec['steps'])} steps through the self-test, both lenses, nothing presented")
     if ran == 0: bad += 1; print("  FAIL  no vector ran through the self-test")
-    print(f"  skipped {sum(len(v) for v in skips.values())}: " + "; ".join(f"{k} {len(v)}" for k, v in skips.items()))
-    print(f"RESULT: {bad} mismatch(es)" if bad else f"RESULT: the self-test path agrees with the normal path ({ran} vectors)")
+    print(f"  no self-test form, by rule {sum(len(v) for v in skips.values())}: " + "; ".join(f"{k} {len(v)}" for k, v in skips.items()))
+    counts = (f"ran {ran}; skipped by self_test_skips.json {len(listed)}; skipped otherwise {len(otherwise)} (features not "
+              f"this build's, {feats:#x}); no self-test form {sum(len(v) for v in skips.values())}")
+    print(f"RESULT: {bad} mismatch(es) — {counts}" if bad else f"RESULT: the self-test path agrees with the normal path — {counts}")
     return 1 if bad else 0
 
 if __name__ == "__main__":
