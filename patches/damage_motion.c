@@ -561,18 +561,21 @@ static int damage_motion_seg2_ok(const damage_seg *g, uint32_t pflags) {
     uint32_t own = pflags & DMG_PROG_OWN, src = g->verb == DMG_VERB_DRAW || g->verb == DMG_VERB_REVEAL || g->verb == DMG_VERB_PIECES;
     uint32_t inplace = (g->verb == DMG_VERB_PIECES && g->kind == DMG_SRC_RECORD) || g->verb == DMG_VERB_SHRINK;
     /* C3 F4 (§7.2's table, §7.6): GLYPHS — kind 0 CELLS or 1 RAIN, h1, w0, w1 and aux1 0, RAIN's aux0 0, opt bit 7 only.
-     * C4 F1 (§8.4): kind 2 ROWS on this bit-12 build — w0 and w1 0; aux1 bits 0-5 m (1..32), bits 6-7 and 10-15 zero,
-     * bits 8-9 the role; h1 0 with role 0 (F2 adds N with roles 1 and 2). Each after substitution (§7.2): a SET decides
-     * them with every parameter 0, so an aux1 from a parameter has m = 0 there (5). */
+     * C4 (§8.4): kind 2 ROWS on this bit-12 build — w0 and w1 0; aux1 bits 0-5 m (1..32), bits 6-7 and 10-15 zero, bits
+     * 8-9 the role (0 plain, 1 out, 2 in; 3 refused); h1 bits 0-7 N, bits 8-15 zero, the whole h1 0 with role 0; opt bit 3
+     * `box` on ROWS with role 1 only (§8.5; on kinds 0 and 1 and with roles 0 and 2: 5). Each after substitution (§7.2): a
+     * SET decides them with every parameter 0, so an aux1 from a parameter has m = 0 there (5). */
     if (g->verb == DMG_VERB_GLYPHS && g->kind > 2u) return 0;
     if (g->verb == DMG_VERB_GLYPHS && g->kind < 2u && (g->h1 | g->w0 | g->w1 | g->aux1) != 0u) return 0;
     if (g->verb == DMG_VERB_GLYPHS && g->kind == 1u && g->aux0 != 0u) return 0;
-    if (g->verb == DMG_VERB_GLYPHS && (g->opt & ~0x80u) != 0u) return 0;
-    if (g->verb == DMG_VERB_GLYPHS && g->kind == 2u && (g->h1 | g->w0 | g->w1) != 0u) return 0;
+    if (g->verb == DMG_VERB_GLYPHS && (g->opt & ~0x88u) != 0u) return 0;                     /* opt bits 7 and 3 only */
+    if (g->verb == DMG_VERB_GLYPHS && (g->opt & 0x08u) != 0u && (g->kind != 2u || (g->aux1 & 0x300u) != 0x100u)) return 0;
+    if (g->verb == DMG_VERB_GLYPHS && g->kind == 2u && (g->w0 | g->w1) != 0u) return 0;
+    if (g->verb == DMG_VERB_GLYPHS && g->kind == 2u && (g->h1 & 0xFF00u) != 0u) return 0;                 /* h1 bits 8-15 */
+    if (g->verb == DMG_VERB_GLYPHS && g->kind == 2u && (g->aux1 & 0x300u) == 0u && g->h1 != 0u) return 0;   /* role 0: h1 0 */
     if (g->verb == DMG_VERB_GLYPHS && g->kind == 2u && (g->aux1 & 0xFCC0u) != 0u) return 0;          /* aux1's reserved bits */
     if (g->verb == DMG_VERB_GLYPHS && g->kind == 2u && ((g->aux1 & 63u) < 1u || (g->aux1 & 63u) > 32u)) return 0;   /* m */
-    if (g->verb == DMG_VERB_GLYPHS && g->kind == 2u && (g->aux1 & 0x300u) != 0u) return 0;   /* F1 STAGE LIMIT: roles 1 and 2
-                                                                    * are F2's (role 3 is 5 by the contract either way) */
+    if (g->verb == DMG_VERB_GLYPHS && g->kind == 2u && (g->aux1 & 0x300u) == 0x300u) return 0;                      /* role 3 */
     if (g->verb <= DMG_VERB_REVEAL && g->verb != DMG_VERB_DRAW && (g->w0 | g->w1 | g->aux0 | g->aux1) != 0u) return 0;
     /* C3 F3 (§7.2's table, §7.4, §7.5): PIECES — kind 0 old or 4 new, h1 0, opt bits 4, 6, 7 only (layer old: not 4 or 6),
      * model 0..2, aux1 bits 2-7 zero; SHRINK — kind 0, opt 0, x, y, dx, dy, aux0, aux1 all 0. An in-place segment only in an

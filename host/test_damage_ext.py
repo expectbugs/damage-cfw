@@ -4420,9 +4420,12 @@ def _rrec(top, h, items, extra=b"", ln=None):
     b = struct.pack("<HbB", 4 + len(body) if ln is None else ln, top, h) + body
     return b + bytes((-len(b)) % 4)
 
-def rows_model(base, area, X, Y, lvl, n, pitch, ring, entries, aux0, m, recs, pieces, two_stage=True):
+def rows_model(base, area, X, Y, lvl, n, pitch, ring, entries, aux0, m, recs, pieces, two_stage=True,
+               role=0, N=0, seed=0, steps=1, step=0, alpha=(), box=False):
     """§8.4-§8.5's draw at one step on one lens: recs maps an entry's off4 to (top, h, items), pieces a PIECE's off4 to
-    (w, h, pixels); the glyphs are GLYPHS_DEF's. Returns (the picture, the rows past the cull)."""
+    (w, h, pixels); the glyphs are GLYPHS_DEF's. C4 F2, the roles: role 1 or 2 with N noise steps of `steps`, the seed (h0,
+    the tag mixed in by the caller), local step `step`, the alphabet's codes and `box`. Returns (the picture, the rows past
+    the cull)."""
     l, t, w, h = area
     out, painted = dict(base), 0
     def put(x, y, v):
@@ -4436,8 +4439,10 @@ def rows_model(base, area, X, Y, lvl, n, pitch, ring, entries, aux0, m, recs, pi
         oy = Y + i * pitch
         if oy + top >= t + h or oy + top + bh <= t: continue
         painted += 1
+        j = 0
         for it in items:
             L = it[1]
+            if role == 1 and it[0] != "run": continue                      # role 1 draws no PIECE or FILL
             if it[0] == "fill":
                 _, _, x, y, fw, fh = it[:6]
                 for yy in range(max(oy + y, t), min(oy + y + fh, t + h)):
@@ -4453,15 +4458,29 @@ def rows_model(base, area, X, Y, lvl, n, pitch, ring, entries, aux0, m, recs, pi
             _, _, f4, x, y, gl = it[:6]
             p = x
             for c, adv in gl:
-                if c not in (0, 32):
-                    gw, gh = GLYPHS_DEF[c]
-                    for k, v in enumerate(glyph_pixels(c)):
+                show = c
+                if role and c not in (0, 32):                              # κ = (q << 16) | j, s = 1 + H2 mod (n - N)
+                    kap = (q << 16) | j
+                    s = 1 + H2(seed, kap) % (steps - N)
+                    if box and step < s + N and adv > 0:                   # by phase: a noise 32 keeps its box
+                        for yy in range(oy + top, oy + top + bh):
+                            for xx in range(X + p, X + p + adv): put(xx, yy, 0)
+                    show = ((c if role == 1 else 0) if step < s else alpha[H3(seed, kap, step) % len(alpha)] if step < s + N
+                            else (0 if role == 1 else c))
+                if show not in (0, 32):
+                    gw, gh = GLYPHS_DEF[show]
+                    for k, v in enumerate(glyph_pixels(show)):
                         if v: put(X + p + k % gw, oy + y + k // gw, lut[v])
                 p += adv
+                j += 1
     return out, painted
 
-def rows_term(n, ring, entries, aux0, m, recs, pieces, Wa, Ha):
-    """§8.5's GLYPHS ROWS term: Σ over the rows named (each time named; the cull not counted) of 64 + its items'"""
+def rows_term(n, ring, entries, aux0, m, recs, pieces, Wa, Ha, alpha=(), box=False):
+    """§8.5's GLYPHS ROWS term: Σ over the rows named (each time named; the cull not counted) of 64 + its items'. C4 F2:
+    `alpha` (roles 1 and 2 with N >= 1) joins each code's Lg and g; `box` adds min(max(adv, 0), Wa)·min(h, Ha) + 372 a code
+    other than 0 and 32, h the band"""
+    aL = max([len(rle1(glyph_pixels(a))) for a in alpha if a != 32], default=0)
+    aG = max([GLYPHS_DEF[a][0] * GLYPHS_DEF[a][1] for a in alpha if a != 32], default=0)
     s = 0
     for i in range(m):
         r = aux0 + i
@@ -4475,8 +4494,10 @@ def rows_term(n, ring, entries, aux0, m, recs, pieces, Wa, Ha):
                 pw, ph, pix = pieces[it[2]]
                 s += 16 * len(rle1(pix)) + 10 * pw * ph + 64
             else:
-                s += 64 + sum(16 * len(rle1(glyph_pixels(c))) + 10 * GLYPHS_DEF[c][0] * GLYPHS_DEF[c][1] + 64
-                              for c, _ in it[5] if c not in (0, 32))
+                bh = recs[entries[q]][1]
+                s += 64 + sum(16 * max(len(rle1(glyph_pixels(c))), aL) + 10 * max(GLYPHS_DEF[c][0] * GLYPHS_DEF[c][1], aG) + 64
+                              + ((min(max(a, 0), Wa) * min(bh, Ha) + 372) if box else 0)
+                              for c, a in it[5] if c not in (0, 32))
     return s
 
 def c4_rows_checks(check, kf):
@@ -4737,9 +4758,9 @@ def c4_rows_checks(check, kf):
            ref([], pr=PR(h1=1)), ref([], pr=PR(w0=1)), ref([], pr=PR(w1=1)), ref([], pr=PR(opt=0x40)), ref([], pr=PR(kind=3)),
            ref([], pr=PR(opt=0x80)), ref([], pr=PR(m=32)), ref([], pr=PR(m=1)), ref([], pr=PR(lvl1=16)),
            ref([], flags_=FLAG_DRAW2 | FLAG_ENGINE)]
-    check("the field rules: m 0, m 33, aux1 bit 6, bit 10, bit 15, role 3, role 1 and role 2 (F1's stage limit), h1 with"
-          " role 0, w0, w1, opt bit 6, kind 3: 5; opt bit 7, m 32, m 1 taken; an eased level 16: 12; version 2 without"
-          " EFFECTS: 5", got, [5] * 13 + [0, 0, 0, 12, 5])
+    check("the field rules: m 0, m 33, aux1 bit 6, bit 10, bit 15, role 3: 5; role 1 and role 2 with N 0 taken (C4 F2: F1's"
+          " stage limit lifted); h1 with role 0, w0, w1, opt bit 6, kind 3: 5; opt bit 7, m 32, m 1 taken; an eased level 16:"
+          " 12; version 2 without EFFECTS: 5", got, [5] * 6 + [0, 0] + [5] * 5 + [0, 0, 0, 12, 5])
     cmds, ents = setup(6, 12)
     lines = run(cmds + [m19(16, ROWS(30, 0, 3, xL=46, y=42)), "tick 1000", play(0), "tick 1034", "wake", retarget(0, (1, 0, 0, 0)), "dmg"])
     check("a RETARGET of a ROWS instance is 12", (rcs(lines)[-1], dmg(lines)["refReason"]), (-1, 12))
@@ -4791,8 +4812,258 @@ def c4_rows_checks(check, kf):
         pr = prog2(track([seg2(GLYPHS, 4, src=RT4, lvl0=15, lvl1=15, xL=46, y=42, **kw)], 3, (40, 40, 200, 60)))
         lines = run(st + [m19(16, pr), M(bset(0, ANY, 4, 0, 1, 0)), "dmg"])
         got.append(dmg(lines)["refReason"] if rcs(lines)[-1] else 0)
-    check("a SET of a ROWS program: m 3 taken; aux1 from pref 17 (m 0 at the SET) 5; aux0 from pref 16 taken; role 1 5 (F1);"
-          " a GLYPHS kind 3 (decided at the SET, nothing painted) 5", got, [0, 5, 0, 5, 5])
+    check("a SET of a ROWS program: m 3 taken; aux1 from pref 17 (m 0 at the SET) 5; aux0 from pref 16 taken; role 1 taken"
+          " (C4 F2); a GLYPHS kind 3 (decided at the SET, nothing painted) 5", got, [0, 5, 0, 0, 5])
+
+
+def c4_roles_checks(check, kf):
+    import random
+    print("-- C4 F2: Scramble's roles on ROWS (§8.4, §8.5) — the schedule κ = (q << 16) | j, the phases, the noise, PIECE and"
+          " FILL per role, `box`; the alphabet's field rules, walk, read range and budget")
+    ALL = FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf]
+    big = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_CACHE_SIZE, 256).hex(),
+           "settings " + control(OP_FLAGS_SET, ALL).hex(), "msg " + kf]
+    writes, F4, AA, AB = glyphs_setup()
+    ALA, ALB = [65, 66, 67, 68, 69, 70], [65, 32, 67, 70]
+    def val(lines, w): return [l.split()[1:] for l in lines if l.startswith(w + " ")]
+    def flat(g, area):
+        l, t, w, h = area
+        return "".join("%x" % g[(l + c, t + r)] for r in range(h) for c in range(w))
+    def costs(lines): return [int(l.split()[2]) for l in lines if l.startswith("cost ")]
+    RT4, REC4 = 20480 // 4, [(21504 + 192 * q) // 4 for q in range(16)]
+    P4, PW, PH = 28672 // 4, 9, 7
+    PPIX = [((x * 5 + y * 3) % 16) if (x * y + x) % 3 else 0 for y in range(PH) for x in range(PW)]
+    pieces = {P4: (PW, PH, PPIX)}
+    GL = [65, 66, 67, 68, 69, 70]
+    rnd = random.Random(0xC4F2)
+    def rand_run(L, y=1):
+        return ("run", L, F4, rnd.randint(-4, 6), y,
+                [(rnd.choice(GL + GL + [32, 0]), rnd.choice((6, 7, 8, 5, -2, 0))) for _ in range(rnd.randint(4, 9))])
+    recs = {}
+    for q in range(6):
+        items = [rand_run(rnd.choice((15, 12, 9)))]
+        if q % 3 == 1: items.append(("fill", rnd.choice((4, 11)), rnd.randint(0, 30), 2, rnd.randint(3, 20), 5))
+        if q % 3 == 2: items.insert(0, ("piece", 15, P4, rnd.randint(10, 40), 0))
+        if q % 2 == 1: items.append(rand_run(13, 2))
+        recs[REC4[q]] = (-1, 11, items)
+    base_w = writes + [m19(P4, struct.pack("<HH", PW, PH) + rle1(PPIX))] + [m19(r, _rrec(*recs[r])) for r in REC4[:6]]
+    def SEG(steps, aux0, m, role=0, N=0, opt=0, h0=0, **kw):
+        sd = dict(kind=2, src=RT4, lvl0=15, lvl1=15, aux0=aux0 & 0xFFFF, aux1=m | (role << 8), h1=N, opt=opt, h0=h0)
+        sd.update(kw)
+        return seg2(GLYPHS, steps, **sd)
+    def plays(cmds, pr, n, area, tag=0x1234):
+        rd = "fpx %d %d %d %d" % area
+        lines = run(cmds + [m19(16, pr), "tick 1000", play(0, tag=tag), rd] +
+                    [x for j in range(1, n) for x in (f"tick {1000 + 34 * j}", "wake", rd)] + ["cost 0", "dmg"])
+        return lines, [x[0] for x in val(lines, "fpx")]
+    def model(area, X, Y, ents, aux0, m, ring, pitch, layers, n, back=3, lvls=None):
+        """layers: (role, N, seed, alphabet, box) drawn in order over the backdrop at steps 1..n"""
+        out = []
+        for k in range(1, n + 1):
+            pic = {(area[0] + c, area[1] + r): back for r in range(area[3]) for c in range(area[2])}
+            for role, N, seed, alpha, bx in layers:
+                pic, _ = rows_model(pic, area, X, Y, 15 if lvls is None else lvls[k - 1], len(ents), pitch, ring, ents, aux0, m,
+                                    recs, pieces, role=role, N=N, seed=seed, steps=n, step=k, alpha=alpha, box=bx)
+            out.append(flat(pic, area))
+        return out
+
+    # the draw: each role, N >= 1 and N 0, the tag under opt bit 7, alphabet A and B (B holds 32: a noise 32 draws nothing)
+    A, n = (40, 40, 200, 60), 10
+    res, exp, notes = [], [], []
+    for role, N, opt, tag, alpha, a4 in ((1, 3, 0, 0x1234, ALA, AA), (2, 3, 0, 0x1234, ALA, AA), (1, 0, 0, 0x1234, (), 0xFFFF),
+                                         (2, 0, 0, 0x1234, (), 0xFFFF), (1, 2, 0x80, 0x4321, ALB, AB), (2, 4, 0x80, 0x4321, ALB, AB)):
+        cmds = lease + base_w + [m19(RT4, _rt(REC4[:6], 12, a4=a4))]
+        pr = prog2(track([SEG(n, 0, 5, role=role, N=N, opt=opt, h0=0x5A5A, xL=46, y=42)], 3, A))
+        lines, pics = plays(cmds, pr, n, A, tag=tag)
+        seed = 0x5A5A ^ (tag if opt & 0x80 else 0)
+        want = model(A, 46, 42, REC4[:6], 0, 5, 0, 12, [(role, N, seed, alpha, False)], n)
+        res.append((rcs(lines)[-1], pics == want)); exp.append((0, True))
+        notes.append(len(set(want)))
+    check("the roles on a plain table, rows 0..4 at pitch 12 (RUNs with codes 0 and 32, advances -2 and 0, PIECEs, FILLs): role 1"
+          " and role 2 with N 3 (alphabet A), N 0 (the table names no alphabet), N 2 and 4 with opt bit 7 and a tag (alphabet B,"
+          " holding 32): every step 1..10 equals the text's draw", res, exp)
+    print("  note  roles: distinct pictures a play %s" % notes)
+    no_tag = model(A, 46, 42, REC4[:6], 0, 5, 0, 12, [(1, 2, 0x5A5A, ALB, False)], n)
+    tagged = model(A, 46, 42, REC4[:6], 0, 5, 0, 12, [(1, 2, 0x5A5A ^ 0x4321, ALB, False)], n)
+    check("(the model) the tag changes the schedule: role 1 with opt bit 7 and without differ at some step", no_tag != tagged, True)
+
+    # κ's row part and the RING wrap: one record at table rows 0 and 1, rows named from -1 (q 2, 0, 1, 2, 0)
+    ents = [REC4[0], REC4[0], REC4[1]]
+    res = []
+    for role in (1, 2):
+        cmds = lease + base_w + [m19(RT4, _rt(ents, 12, flags=1, a4=AA))]
+        pr = prog2(track([SEG(n, -1, 5, role=role, N=3, h0=0x77, xL=46, y=42)], 3, A))
+        lines, pics = plays(cmds, pr, n, A)
+        res.append((rcs(lines)[-1], pics == model(A, 46, 42, ents, -1, 5, 1, 12, [(role, 3, 0x77, ALA, False)], n)))
+    one = {REC4[0]: recs[REC4[0]]}
+    def row_pics(q):
+        return [flat(rows_model({(40 + c, 40 + r): 3 for r in range(20) for c in range(200)}, (40, 40, 200, 20), 46, 42, 15, 3, 12,
+                                0, [REC4[0]] * 3, q, 1, one, pieces, role=1, N=3, seed=0x77, steps=n, step=k, alpha=ALA)[0],
+                     (40, 40, 200, 20)) for k in range(1, n + 1)]
+    check("a RING table naming one record at rows 0 and 1, rows from aux0 -1 (q 2, 0, 1, 2, 0; κ's q after the wrap), roles 1"
+          " and 2: every step equals the text's; and (the model) the record at q 0 and at q 1 shows different schedules",
+          (res, row_pics(0) != row_pics(1)), ([(0, True), (0, True)], True))
+
+    # `box`: the leaving rows (role 1, box) drawn over the arriving ones (role 2) at the same place, a per-lens track's
+    # right lens, the level eased 15 -> 5 (the box is 0 at every level), the last row cut by the area, with and without box
+    AR, n = (50, 40, 200, 54), 9
+    lv = [15 + _mul12(5 - 15, _E(1, n, k)) for k in range(1, n + 1)]
+    res, pics2 = [], []
+    for opt in (0x08, 0x00):
+        cmds = lease + base_w + [m19(RT4, _rt(REC4[:6], 12, a4=AB))]
+        tin = track([SEG(n, 1, 5, role=2, N=3, h0=0x31, xL=30, xR=44, y=42, lvl0=15, lvl1=5, ease=1)], 3, (40, 40, 200, 54), areaR=AR)
+        tout = track([SEG(n, 0, 5, role=1, N=3, opt=opt, h0=0x31, xL=30, xR=44, y=42, lvl0=15, lvl1=5, ease=1)], 0xFF,
+                     (40, 40, 200, 54), areaR=AR)
+        lines, pics = plays(cmds, prog2(tin, tout), n, AR)
+        # the two layers in order: the in rows over the backdrop, then the out rows (no backdrop) over them
+        lay = []
+        for k in range(1, n + 1):
+            pic = {(AR[0] + c, AR[1] + r): 3 for r in range(AR[3]) for c in range(AR[2])}
+            pic, _ = rows_model(pic, AR, 44, 42, lv[k - 1], 6, 12, 0, REC4[:6], 1, 5, recs, pieces, role=2, N=3, seed=0x31, steps=n,
+                                step=k, alpha=ALB)
+            pic, _ = rows_model(pic, AR, 44, 42, lv[k - 1], 6, 12, 0, REC4[:6], 0, 5, recs, pieces, role=1, N=3, seed=0x31, steps=n,
+                                step=k, alpha=ALB, box=opt != 0)
+            lay.append(flat(pic, AR))
+        res.append((rcs(lines)[-1], pics == lay)); pics2.append(lay)
+    check("`box`: role 1 with opt bit 3 drawn over role 2 at the same place (rows 0..4 over rows 1..5; kerned pairs, advances"
+          " -2 and 0, codes 0 and 32, alphabet B's noise 32, PIECEs and FILLs, the last row cut by the area) on a per-lens track's"
+          " right lens, the level eased 15 -> 5: every step equals the text's, with box and without; and the two plays differ",
+          (res, pics2[0] != pics2[1]), ([(0, True), (0, True)], True))
+
+    # the field rules (5), n - N (12), the alphabet's rules (5), the walk's band over the alphabet (5)
+    def ref(pr, extra=(), a4=AA, ents=None, st=None, flags_=0):
+        e = REC4[:6] if ents is None else ents
+        lines = run((st or lease) + base_w + [m19(RT4, _rt(e, 12, a4=a4))] + list(extra) + [m19(16, pr), "tick 1000", play(0), "dmg"])
+        r = rcs(lines)[-1]
+        return dmg(lines)["refReason"] if r else 0
+    PR = lambda steps=4, **kw: prog2(track([SEG(steps, 0, 3, **{**dict(xL=46, y=42), **kw})], 3, A))
+    check("n - N below 1 by more than one (N 5 of 4 steps, N 255 of 254): 12 (a pin that fails by a comparison: with N = n"
+          " the unguarded schedule divides by zero)", [ref(PR(role=1, N=5)), ref(PR(role=2, N=255, steps=254))], [12, 12])
+    got = [ref(PR(role=1, N=1)), ref(PR(role=2, N=1)), ref(PR(role=1, N=0)), ref(PR(role=2, N=0)), ref(PR(role=1, N=3)),
+           ref(PR(role=1, N=0x101)), ref(PR(role=2, N=0x8001)), ref(PR(role=1, N=0x100)), ref(PR(role=0, N=1)),
+           ref(PR(role=0, N=0x100)), ref(PR(role=3, N=1)), ref(PR(role=3)),
+           ref(PR(role=1, N=4)), ref(PR(role=2, N=5)), ref(PR(role=2, N=255, steps=255)), ref(PR(role=2, N=254, steps=255))]
+    check("the field rules: roles 1 and 2 with N 1 and N 0, role 1 with N 3 of 4 steps taken; h1 bits 8-15 (0x101, 0x8001, 0x100"
+          " with role 1 and 2), h1 with role 0 (N 1, and bit 8 alone), role 3 (N 1 and N 0): 5; n - N 0 and below (N 4 of 4,"
+          " N 5 of 4, N 255 of 255): 12; N 254 of 255 taken", got, [0] * 5 + [5] * 7 + [12] * 3 + [0])
+    CT, CL = 5888 // 4, 6000 // 4
+    cel = [m19(CT, struct.pack("<HHH", 1, 0, CL) + bytes(2)), m19(CL, _cells([(A[0], A[1], 9, 10, F4, 65, 66, 1, 15)], AA, 1))]
+    CEL = lambda opt: prog2(track([seg2(GLYPHS, 7, kind=0, src=CT, lvl0=15, lvl1=15, opt=opt)], 3, A))
+    RRAIN = 6400 // 4
+    rain = [m19(RRAIN, _rain(8, 3, 6, 9, F4, AB, 15, 4, 0, 1, 3, 2))]
+    RAI = lambda opt: prog2(track([seg2(GLYPHS, 7, kind=1, src=RRAIN, lvl0=15, lvl1=15, opt=opt)], 3, A))
+    got = [ref(PR(role=1, N=2, opt=0x08)), ref(PR(role=1, N=0, opt=0x88)), ref(PR(role=0, opt=0x08)), ref(PR(role=2, N=2, opt=0x08)),
+           ref(PR(role=1, N=2, opt=0x04)), ref(PR(role=1, N=2, opt=0x48)),
+           ref(CEL(0x00), cel), ref(CEL(0x08), cel), ref(RAI(0x00), rain), ref(RAI(0x08), rain)]
+    check("`box` (opt bit 3): ROWS role 1 taken (with N 2, and N 0 with opt bit 7); with role 0 and role 2: 5; opt bit 2, and"
+          " bit 6 beside bit 3: 5; CELLS and RAIN taken without it and 5 with it", got, [0, 0, 5, 5, 5, 5, 0, 5, 0, 5])
+    G4 = {}
+    at = 8192
+    for code in GLYPHS_DEF:
+        G4[code] = at // 4; at += (len(_glyph(*GLYPHS_DEF[code], glyph_pixels(code))) + 3) & ~3
+    AX = 30720 // 4
+    BAD = REC4[12]
+    tall = (-1, 9, [("run", 15, F4, 0, 1, [(65, 6), (32, 5), (70, 6)])])            # 65 is 7 high: rows 1..7 of -1..7
+    only32 = (-1, 11, [("run", 15, 0x3FFF, 0, 30, [(32, 6), (0, 4)])])            # names no glyph, its font past the cache
+    ea = [BAD] + REC4[1:6]
+    got = [ref(PR(role=1, N=1), a4=0xFFFF), ref(PR(role=2, N=1), a4=0xFFFF),
+           ref(PR(role=1, N=1), [m19(0xFFFF, bytes([3, 65, 66, 67]))], a4=0xFFFF, st=big),
+           ref(PR(role=1, N=1), [m19(AX, _alpha([]))], a4=AX), ref(PR(role=1, N=1), [m19(AX, _alpha([65, 31]))], a4=AX),
+           ref(PR(role=1, N=1), [m19(AX, _alpha([65, 0]))], a4=AX),
+           ref(PR(role=1, N=1), [m19(16383, bytes([5, 65, 66, 67])), "cachetail 0 " + bytes([68, 69, 0, 0]).hex()], a4=16383),
+           ref(PR(role=1, N=0), a4=16383), ref(PR(role=0), [m19(AX, _alpha([65, 31]))], a4=AX), ref(PR(role=1, N=0), [m19(AX, _alpha([]))], a4=AX),
+           ref(PR(role=1, N=1), [m19(AX, _alpha([65, 71]))], a4=AX), ref(PR(role=0), [m19(AX, _alpha([65, 71]))], a4=AX),
+           ref(PR(role=1, N=1), [m19(BAD, _rrec(*tall)), m19(AX, _alpha([65, 66, 68]))], a4=AX, ents=ea),
+           ref(PR(role=1, N=1), [m19(BAD, _rrec(*tall)), m19(AX, _alpha([65, 66, 67]))], a4=AX, ents=ea),
+           ref(PR(role=0), [m19(BAD, _rrec(*tall)), m19(AX, _alpha([65, 66, 68]))], a4=AX, ents=ea),
+           ref(PR(role=2, N=0), [m19(BAD, _rrec(*tall)), m19(AX, _alpha([65, 66, 68]))], a4=AX, ents=ea),
+           ref(PR(role=1, N=1), [m19(BAD, _rrec(*only32)), m19(AX, _alpha([65, 66]))], a4=AX, ents=ea)]
+    check("the alphabet (roles 1 and 2 with N >= 1): 0xFFFF 5 (role 1, role 2, and with a well-formed alphabet planted at off4"
+          " 0xFFFF of a 256-KiB cache); n 0, a code 31, a code 0, its bytes running past the cache's end (planted usable): 5; not"
+          " read with N 0 (off4 16383) nor with role 0 (a code 31 there), nor with N 0 (n 0 there): taken; an alphabet code"
+          " (71) whose glyph the RUN's font does not hold: 5 with N 1, taken with role 0; an alphabet glyph (68, 8 high) below"
+          " the band the RUN's own glyphs fit: 5 (a shorter alphabet taken; role 0 and role 2 with N 0 taken); a RUN of only"
+          " codes 32 and 0 (font past the cache, y outside the band) walks no alphabet: taken",
+          got, [5, 5, 5, 5, 5, 5, 5, 0, 0, 0, 5, 0, 5, 0, 0, 0, 0])
+    st_ = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, ALL | FLAG_BIND).hex(), "msg " + kf]
+    got = []
+    for kw in (dict(role=1, N=2), dict(role=2, N=2, opt=8), dict(role=1, N=0x102), dict(role=3), dict(role=1, N=2, opt=8)):
+        lines = run(st_ + [m19(16, PR(**kw)), M(bset(0, ANY, 4, 0, 1, 0)), "dmg"])
+        got.append(dmg(lines)["refReason"] if rcs(lines)[-1] else 0)
+    check("a SET (no record walked) decides the role's field rules: role 1 N 2 taken, role 2 with box 5, h1 bit 9 5, role 3 5,"
+          " role 1 with box taken", got, [0, 5, 5, 5, 0])
+
+    # the read range: the alphabet's n + 1 bytes and a glyph record only the alphabet names, each at the range's top
+    HIGH = 57344
+    F4C = 31744 // 4
+    def rng(top, role, N):
+        a_at = HIGH if top == "alpha" else 32768
+        g_at = HIGH if top == "glyph" else 33792
+        fontc = _font({**{c: G4[c] for c in GLYPHS_DEF}, 32: 0xFFFF, 69: g_at // 4})
+        alpha = _alpha([65, 69, 32])
+        rec = (-1, 11, [("run", 15, F4C, 0, 1, [(65, 6), (66, 6)])])
+        ends = {"alpha": a_at + 4, "glyph": g_at + 2 + len(rle1(glyph_pixels(69)))}
+        res = []
+        for w in (m19((ends[top] - 1) // 4, bytes(4)), m19((ends[top] + 3) // 4, bytes(4))):
+            lines = run(lease + base_w + [m19(F4C, fontc), m19(g_at // 4, _glyph(7, 7, glyph_pixels(69))), m19(a_at // 4, alpha),
+                                          m19(REC4[0], _rrec(*rec)), m19(RT4, _rt([REC4[0]], 12, a4=a_at // 4)),
+                                          m19(16, prog2(track([SEG(30, 0, 1, role=role, N=N, xL=46, y=42)], 3, A))),
+                                          "tick 1000", play(0), "tick 1034", "wake", w, "inst 0"])
+            res.append((rcs(lines)[-2], int(val(lines, "inst")[-1][1])))
+        return res
+    got = [rng("alpha", 1, 2), rng("glyph", 2, 2), rng("alpha", 0, 0), rng("glyph", 1, 0)]
+    check("the read range with role 1 or 2 and N >= 1: the alphabet (n + 1 B) and a glyph record only the alphabet names, each at"
+          " the range's top — the word holding its last byte closes the instance (EMPTY), the next word does not; with role 0,"
+          " and with N 0, neither is in it", got, [[(0, 0), (0, 1)], [(0, 0), (0, 1)], [(0, 1), (0, 1)], [(0, 1), (0, 1)]])
+
+    # the budget: the kept C against §8.5's term (the alphabet's Lg and g, `box`'s area + 372), then two cap pairs
+    brecs = {REC4[0]: (-1, 11, [("run", 15, F4, 0, 1, [(70, 6), (66, -2), (32, 5), (70, 0), (65, 9)])]),
+             REC4[1]: (0, 10, [("run", 12, F4, 3, 1, [(66, 7), (0, 3), (70, 300 - 256)]), ("fill", 3, 0, 0, 4, 4)])}
+    def cterm(role, N, box, alpha):
+        return 1024 + 200 * 60 + rows_term(2, 0, REC4[:2], 0, 2, brecs, pieces, 200, 60, alpha=alpha if role and N else (), box=box)
+    got, want = [], []
+    for role, N, opt, a4, alpha in ((0, 0, 0, AA, ALA), (1, 0, 0, AA, ALA), (1, 2, 0, AX, [69, 32]), (2, 2, 0, AX, [69, 32]),
+                                    (1, 2, 8, AX, [69, 32]), (1, 0, 8, AX, [69, 32]), (1, 1, 8, AA, ALA)):
+        lines = run(lease + base_w + [m19(r, _rrec(*brecs[r])) for r in REC4[:2]] + [m19(AX, _alpha([69, 32])),
+                    m19(RT4, _rt(REC4[:2], 12, a4=a4)), m19(16, prog2(track([SEG(4, 0, 2, role=role, N=N, opt=opt, xL=46, y=42)], 3, A))),
+                    "tick 1000", play(0), "cost 0"])
+        got.append((rcs(lines)[-1], costs(lines))); want.append((0, [cterm(role, N, opt != 0, alpha)]))
+    check("the kept C: role 0; role 1 N 0; roles 1 and 2 with N 2 and an alphabet of 69 (7 x 7, wider and longer than the codes')"
+          " and 32; role 1 with box and N 2, with N 0, and with alphabet A: each the text's (box: min(max(adv, 0), Wa)·min(h, Ha) +"
+          " 372 a code other than 0 and 32, advances -2 and 0 adding 372 alone)", got, want)
+    print("  note  budget: C %s" % [w[1][0] for w in want])
+    BW, BH = 640, 255
+    BIGPIX = [1 + (y // 40) % 15 for y in range(BH) for x in range(BW)]
+    BIG4 = 36864 // 4
+    bigw = m19(BIG4, struct.pack("<HH", BW, BH) + rle1(BIGPIX))
+    PCS = {BIG4: (BW, BH, BIGPIX)}
+    RA, RB, RC = REC4[13], REC4[14], REC4[15]
+    recA = (0, 255, [("piece", 15, BIG4, 0, 0), ("fill", 9, 0, 0, 640, 255)])
+    def recB(j, fh1, fw2): return (0, 255, [("fill", 7, 0, 0, 640, 255)] * j + [("fill", 7, 0, 0, 640, fh1), ("fill", 5, 0, 0, fw2, 1)])
+    def capcase(rc, alpha, box, N=1, solve=True, bump=0):
+        k = 3
+        ents = [RA] * k + [RB, RC]
+        def C_of(rb):
+            return 1024 + 640 * 480 + rows_term(k + 2, 0, ents, 0, k + 2, {RA: recA, RB: rb, RC: rc}, PCS, 640, 480, alpha=alpha, box=box)
+        j = 0
+        while 8000000 - C_of(recB(j, 1, 1)) >= 254 * 640: j += 1
+        D = 8000000 - C_of(recB(j, 1, 1))
+        fh1, fw2 = 1 + D // 640, 1 + D % 640 + bump
+        rb = recB(j, fh1, fw2)
+        pr = prog2(track([seg2(GLYPHS, 4, kind=2, src=RT4, lvl0=15, lvl1=15, aux1=(k + 2) | 0x100, h1=N, opt=8 if box else 0,
+                               xL=0, y=0)], 3, (0, 0, 640, 480)))
+        lines = run(lease + writes + [bigw, m19(AX, _alpha(alpha or [65])), m19(RA, _rrec(*recA)), m19(RB, _rrec(*rb)),
+                                      m19(RC, _rrec(*rc)), m19(RT4, _rt(ents, 0, a4=AX)), m19(16, pr), "tick 1000", play(0), "dmg", "cost 0"])
+        r = rcs(lines)[-1]
+        return (dmg(lines)["refReason"] if r else 0), C_of(rb), (costs(lines)[0] if not r else None)
+    rcbox = (0, 255, [("run", 15, F4, 0, 0, [(65, 0), (66, -3)])])                 # two boxes of no area: 372 each
+    rcal = (0, 255, [("run", 15, F4, 0, 0, [(70, 5)])])                           # 70 (5 x 5) against 69 (7 x 7)
+    got = [capcase(rcbox, (), True, N=0), capcase(rcbox, (), True, N=0, bump=1), capcase(rcal, [69], False),
+           capcase(rcal, [69], False, bump=1)]
+    check("the cap (8,000,000 u) decided by `box`'s term (two codes of advance 0 and -3: 372 each) and by the alphabet's (69's"
+          " Lg and g over the RUN's 70): at the cap taken with the text's C, one FILL pixel more 12",
+          [(g[0], g[1], g[2]) for g in got], [(0, 8000000, 8000000), (12, 8000001, None), (0, 8000000, 8000000), (12, 8000001, None)])
 
 
 def main():
@@ -5380,6 +5651,7 @@ def main():
     fx_after_close_hint_checks(check, kf)
     c4_walk_checks(check, kf)
     c4_rows_checks(check, kf)
+    c4_roles_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

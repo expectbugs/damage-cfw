@@ -494,6 +494,11 @@ static int damage_glyphs_glyph(customCfwContext *ctx, damage_glyph_font *m, uint
     return 1;
 }
 
+/* C4 (§8.4): code c's glyph record in the font m holds (c not 0 or 32; the font entry walked) */
+static const uint8_t *damage_glyphs_rec(customCfwContext *ctx, const damage_glyph_font *m, uint32_t c) {
+    return ctx->texture_cache + rd16(ctx->texture_cache + (uint32_t)m->f4 * 4u + 2u * (c - 32u)) * 4u;
+}
+
 /* C3 F5 (§7.12): a walked code's RLE length and w·h (its record's header) in the font m holds; 0 for codes 0 and 32 */
 static uint32_t damage_glyphs_L(const damage_glyph_font *m, uint32_t c) { return c == 0u || c == 32u ? 0u : m->len[c - 32u]; }
 static uint32_t damage_glyphs_wh(customCfwContext *ctx, const damage_glyph_font *m, uint32_t c) {
@@ -536,17 +541,24 @@ static int32_t damage_rows_q(const damage_seg *g, uint32_t i, uint32_t n, uint32
  * codes 0 and 32 reads no font); PIECE — opt bits 4-7 zero, a v2 record whose every token decodes inside the cache; FILL —
  * opt bits 4-7 zero, w and h at least 1, its reserved byte 0; and the band rule: each item's [y, y + ih) inside
  * [top, top + h). Everything it reads goes into the read range. `*term`: the GLYPHS ROWS term (§8.5), counted at every row
- * named (a RING row at each time it is named; the cull not counted). F1: role 0 alone (the field rules), so the alphabet
- * is never read. */
+ * named (a RING row at each time it is named; the cull not counted). C4 F2, roles 1 and 2 with N >= 1 (h1 bits 0-7): the
+ * table's alphabet named (0xFFFF: 5) and §7.6's form, its n + 1 bytes in the read range, and in every RUN that names a
+ * glyph each alphabet code's glyph record walked in the RUN's font, its height under the band rule and its RLE length and
+ * w·h in the codes' Lg and g; with `box` (opt bit 3, role 1) each code other than 0 and 32 adds
+ * min(max(adv, 0), Wa)·min(h, Ha) + 372, h the record's band height. With role 0 or N = 0 the alphabet is not read. */
 static int damage_rows_walk(customCfwContext *ctx, const damage_seg *g, uint64_t Wa, uint64_t Ha, uint32_t *lo, uint32_t *hi,
                             uint64_t *term) {
-    uint32_t size = damage_cache_size(ctx), off = (uint32_t)g->src * 4u, m = g->aux1 & 63u;
+    uint32_t size = damage_cache_size(ctx), off = (uint32_t)g->src * 4u, m = g->aux1 & 63u, box = (g->opt & 0x08u) != 0u;
     if (off > size || size - off < DMG_ROWS_HEAD) return 0;
-    const uint8_t *tb = ctx->texture_cache + off;
-    uint32_t n = rd16(tb);
+    const uint8_t *tb = ctx->texture_cache + off, *al = 0;
+    uint32_t n = rd16(tb), a4 = rd16(tb + 4);
     if (n < 1u || n > DMG_TABLE_MAX || (tb[6] & 0xFEu) != 0u || tb[7] != 0u) return 0;     /* n; flags bits 1-7; the byte */
     if (size - off - DMG_ROWS_HEAD < 2u * n) return 0;                                     /* the n entries */
     damage_range_fold(off, off + DMG_ROWS_HEAD + 2u * n, lo, hi);
+    if ((g->aux1 & 0x300u) != 0u && (g->h1 & 0xFFu) != 0u) {                               /* roles 1 and 2 with N >= 1 */
+        if (a4 == 0xFFFFu || !damage_glyphs_alphabet(ctx, a4, lo, hi)) return 0;           /* named; §7.6's form */
+        al = ctx->texture_cache + a4 * 4u;
+    }
     uint64_t sum = 0;
     for (uint32_t i = 0; i < m; i++) {
         int32_t q = damage_rows_q(g, i, n, tb[6] & DMG_ROWS_RING);
@@ -581,22 +593,34 @@ static int damage_rows_walk(customCfwContext *ctx, const damage_seg *g, uint64_t
                 sum += 16u * (uint64_t)img.rle_len + 10u * (uint64_t)img.width * img.height + 64u;
                 p += 8u;
             } else {                                                                       /* RUN */
-                uint32_t k = it[8], ih = 0;
+                uint32_t k = it[8], ih = 0, aL = 0, aG = 0;
                 int32_t y = (int16_t)rd16(it + 6);
                 if (k < 1u || it[9] != 0u || len - p - 10u < 2u * k) return 0;
                 damage_glyph_font *fm = 0;
-                sum += 64u;
                 for (uint32_t j = 0; j < k; j++) {
                     uint32_t c = it[10u + 2u * j];
                     if (c != 0u && c < 32u) return 0;                                      /* a code 0 or 32..255 */
                     if (c == 0u || c == 32u) continue;                                     /* names no glyph record */
                     if (fm == 0) fm = damage_glyphs_slot(ctx, rd16(it + 2));
                     if (!damage_glyphs_glyph(ctx, fm, c, lo, hi)) return 0;
-                    const uint8_t *gr = ctx->texture_cache + rd16(ctx->texture_cache + (uint32_t)fm->f4 * 4u + 2u * (c - 32u)) * 4u;
-                    if (gr[1] > ih) ih = gr[1];
-                    sum += 16u * (uint64_t)damage_glyphs_L(fm, c) + 10u * (uint64_t)gr[0] * gr[1] + 64u;
+                    if (damage_glyphs_rec(ctx, fm, c)[1] > ih) ih = damage_glyphs_rec(ctx, fm, c)[1];
+                }
+                if (fm != 0 && al != 0) {                     /* the alphabet in this RUN's font: walked, its heights banded */
+                    if (!damage_glyphs_alpha_in(ctx, fm, al, lo, hi, &aL, &aG)) return 0;
+                    for (uint32_t j = 1; j <= al[0]; j++)
+                        if (al[j] != 32u && damage_glyphs_rec(ctx, fm, al[j])[1] > ih) ih = damage_glyphs_rec(ctx, fm, al[j])[1];
                 }
                 if (ih != 0u && (y < top || y + (int32_t)ih > bot)) return 0;              /* the band (glyphs named) */
+                sum += 64u;
+                for (uint32_t j = 0; j < k; j++) {                     /* the term: each code other than 0 and 32 */
+                    uint32_t c = it[10u + 2u * j];
+                    if (c == 0u || c == 32u) continue;
+                    uint32_t l = damage_glyphs_L(fm, c), wh = damage_glyphs_wh(ctx, fm, c);
+                    int32_t adv = (int8_t)it[11u + 2u * j];
+                    uint64_t bw = adv > 0 ? (uint64_t)adv : 0u, bh = rc[3];
+                    sum += 16u * (uint64_t)(l > aL ? l : aL) + 10u * (uint64_t)(wh > aG ? wh : aG) + 64u;
+                    if (box) sum += (bw < Wa ? bw : Wa) * (bh < Ha ? bh : Ha) + 372u;      /* `box` (role 1) */
+                }
                 p += 10u + 2u * k;
             }
         }
@@ -680,9 +704,11 @@ static int damage_glyphs_walk(customCfwContext *ctx, const damage_seg *g, uint32
     return 1;
 }
 
-/* GLYPHS' values (12): the noise below the steps (CELLS: n - N >= 1); rain in place with still offsets; every eased level
- * 0..15 (C4 F1: ROWS' too). Called after the walk, so every record named is inside the cache and well formed. */
+/* GLYPHS' values (12): the noise below the steps (CELLS: n - N >= 1; C4, ROWS with role 1 or 2: n - N >= 1, N h1's bits
+ * 0-7); rain in place with still offsets; every eased level 0..15 (C4 F1: ROWS' too). Called after the walk, so every record
+ * named is inside the cache and well formed. */
 static int damage_glyphs_values(customCfwContext *ctx, const damage_seg *g) {
+    if (g->kind == 2u && (g->aux1 & 0x300u) != 0u && (g->h1 & 0xFFu) >= g->steps) return 0;          /* ROWS' n - N >= 1 */
     if (g->kind == 0u) {
         const uint8_t *L = damage_glyphs_at(ctx, rd16(damage_glyphs_at(ctx, g->src) + 4u + 2u * g->aux0));
         if (L[4] >= g->steps) return 0;                                                 /* n - N >= 1 */
@@ -878,7 +904,15 @@ __attribute__((noinline)) static void damage_glyphs_paint(customCfwContext *ctx,
  * the two-stage LUT lut[s] = ⌊⌊s·L/15⌋·lvl(t)/15⌋ (a source 0 never drawn), a FILL writing ⌊L·lvl(t)/15⌋ over its rect,
  * everything clipped to the area. The walk found the table, every named record and every glyph and PIECE record well formed
  * and inside the cache; a write over any of them closes the instance first (§5.6): a step reads the table's header once and
- * each named row's entry and record header once. Not inlined: its frame sits beside kind 0's, not on it. */
+ * each named row's entry and record header once. Not inlined: its frame sits beside kind 0's, not on it.
+ * C4 F2, the roles (Scramble): with role 1 or 2, the code at ordinal j of row q's record (j over the record's RUN codes from
+ * 0, codes 0 and 32 counted) has κ = (q << 16) | j and s = 1 + H2(seed, κ) mod (n - N), the seed h0 mixed with the tag under
+ * opt bit 7 as kind 0's; at local step t role 1 shows its code for t < s, the noise alphabet[H3(seed, κ, t) mod n_alpha] for
+ * s <= t < s + N and nothing after; role 2 nothing, the noise, then its code. The noise is drawn in the RUN's font, at the
+ * glyph's pen, through the RUN's LUT; codes 0 and 32 draw nothing in every role. Role 1 draws no PIECE or FILL, role 2
+ * every one. `box` (opt bit 3, role 1 alone): a code other than 0 and 32 that has not settled (t < s + N) and has an
+ * advance above 0 gets [pen, pen + adv) x the row's band filled with level 0 (not through the LUT, clipped) just before
+ * its glyph or its noise is drawn — by phase, so a noise code 32 keeps it. */
 __attribute__((noinline)) static void damage_rows_paint(customCfwContext *ctx, const damage_instance *in, uint8_t *buf,
                                                         const damage_track *tr, uint32_t lens, const struct damage_eval_s *e) {
     const damage_seg *g = &e->g;
@@ -887,8 +921,9 @@ __attribute__((noinline)) static void damage_rows_paint(customCfwContext *ctx, c
     c.l = a[0]; c.t = a[1]; c.r = (int32_t)a[0] + a[2]; c.b = (int32_t)a[1] + a[3];
     int32_t E = damage_motion_E(ctx->texture_cache, g, e->j);
     int32_t X = g->x[lens] + damage_mul12(g->dx[lens], E), Y = g->y + damage_mul12(g->dy, E);
-    uint32_t lvl = (uint32_t)e->lvl, m = g->aux1 & 63u;
-    const uint8_t *tb = damage_glyphs_at(ctx, g->src);
+    uint32_t lvl = (uint32_t)e->lvl, m = g->aux1 & 63u, t = e->j, role = (g->aux1 >> 8) & 3u, N = g->h1 & 0xFFu;
+    uint32_t seed = (uint32_t)g->h0 ^ ((g->opt & 0x80u) ? in->tag : 0u), box = (g->opt & 0x08u) != 0u;
+    const uint8_t *tb = damage_glyphs_at(ctx, g->src), *al = role != 0u && N != 0u ? damage_glyphs_at(ctx, rd16(tb + 4)) : 0;
     uint32_t n = rd16(tb), ring = tb[6] & DMG_ROWS_RING, pitch = rd16(tb + 2);
     uint8_t lut[16];
     lut[0] = 0;
@@ -899,10 +934,11 @@ __attribute__((noinline)) static void damage_rows_paint(customCfwContext *ctx, c
         int32_t oy = (int32_t)((uint32_t)Y + i * (uint32_t)(int32_t)(int16_t)pitch), band = oy + (int8_t)rc[2];
         if (band >= c.b || band + (int32_t)rc[3] <= c.t) continue;                     /* the cull */
         DMG_HOST_ROW();
-        uint32_t len = rd16(rc);
+        uint32_t len = rd16(rc), j = 0;
         for (uint32_t p = 4u; p < len;) {
             const uint8_t *it = rc + p;
             uint32_t L = it[1] & 15u, room;
+            if (it[0] != 1u && role == 1u) { p += it[0] == 2u ? 8u : 10u; continue; }   /* role 1: no PIECE, no FILL */
             if (it[0] == 3u) {                                                         /* FILL */
                 int32_t fx = X + (int16_t)rd16(it + 2), fy = oy + (int16_t)rd16(it + 4);
                 damage_motion_fill(buf, &c, fx, fy, fx + (int32_t)rd16(it + 6), fy + (int32_t)it[8], (uint8_t)((L * lvl) / 15u));
@@ -920,13 +956,20 @@ __attribute__((noinline)) static void damage_rows_paint(customCfwContext *ctx, c
                 continue;
             }
             uint32_t k = it[8], f4 = rd16(it + 2);                                     /* RUN: its glyphs in pen order */
-            for (uint32_t j = 0; j < k; j++) {
-                uint32_t code = it[10u + 2u * j];
+            for (uint32_t u = 0; u < k; u++, j++) {
+                uint32_t code = it[10u + 2u * u];
+                int32_t adv = (int8_t)it[11u + 2u * u];
+                if (code != 0u && code != 32u && role != 0u) {                         /* the roles' phases */
+                    uint32_t key = ((uint32_t)q << 16) | j, sk = 1u + damage_H2(seed, key) % ((uint32_t)g->steps - N);
+                    if (box && t < sk + N && adv > 0) damage_motion_fill(buf, &c, ix, band, ix + adv, band + rc[3], 0);
+                    code = t < sk ? (role == 1u ? code : 0u) : t < sk + N ? al[1u + damage_H3(seed, key, t) % al[0]]
+                                                                         : (role == 1u ? 0u : code);
+                }
                 if (code != 0u && code != 32u) {
                     const uint8_t *gr = damage_glyph_of(ctx, in, f4, code, &room);
                     damage_glyph_draw1(buf, &c, ix, iy, gr, room, lut);
                 }
-                ix += (int8_t)it[11u + 2u * j];
+                ix += adv;
             }
             p += 10u + 2u * k;
         }
