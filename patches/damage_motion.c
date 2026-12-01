@@ -66,6 +66,28 @@ static inline __attribute__((always_inline)) void damage_mask_restore(uint32_t o
 #endif
 }
 
+/* C4 F3 (Damage FIRMWARE.md §8.6): one write of Pulse's schedule — the generation byte + 1 (odd), the fields, the byte + 1
+ * (even). The byte is written with sequentially consistent atomics, as the busy word; the fields through volatile, after a
+ * release fence, so no field store moves before the odd store or after the even one. The two writers are serialized by the
+ * engine word (a PULSE's handling holds it; a release point's clear is made in damage_engine_decide's ending branch), so
+ * two writes never interleave. Inline, with no call: decide's masked section holds none. With count 0 the other fields
+ * are not written (no reader uses them then). */
+static inline __attribute__((always_inline)) void damage_pulse_put(customCfwContext *ctx, uint32_t count, uint32_t t0,
+                                                                   uint32_t period, uint32_t depth, uint32_t attack,
+                                                                   uint32_t decay) {
+    volatile customCfwContext *v = ctx;
+    uint8_t g = __atomic_load_n(&ctx->pulse_gen, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&ctx->pulse_gen, (uint8_t)(g + 1u), __ATOMIC_SEQ_CST);          /* odd: a write is under way */
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    if (count != 0u) {
+        v->pulse_t0 = t0; v->pulse_period = period; v->pulse_depth = (int8_t)depth;
+        v->pulse_attack = (uint8_t)attack; v->pulse_decay = (uint16_t)decay;
+    }
+    v->pulse_count = (uint16_t)count;
+    __atomic_store_n(&ctx->pulse_gen, (uint8_t)(g + 2u), __ATOMIC_SEQ_CST);          /* even: the write is whole */
+}
+static void damage_pulse_give(customCfwContext *ctx);
+
 #define DMG_ENG_KEEP   0u    /* a release point that keeps the cache (CACHE_KEEP latched) */
 #define DMG_ENG_CACHE  1u    /* a release point that releases the cache */
 #define DMG_ENG_SETTLE 2u    /* the holder's settlement of a PENDING word */
@@ -86,6 +108,7 @@ static __attribute__((noinline)) uint8_t *damage_engine_decide(customCfwContext 
         for (uint32_t i = 0; i < DMG_ENG_SLOTS; i++) ctx->eng_inst[i].state = DMG_INST_EMPTY;   /* every instance ends */
         ctx->bind_live = 0;                              /* C2 (FIRMWARE.md §6.3, §6.8): the table is not live, */
         ctx->bind_seq = 0;                               /* and S restarts — the stores beside the instances' */
+        damage_pulse_put(ctx, 0u, 0u, 0u, 0u, 0u, 0u);   /* C4 F3 (§8.6): Pulse's schedule is cleared (count 0), beside them */
         if (goes) {
             cache = __atomic_exchange_n(&ctx->texture_cache, (uint8_t *)0, __ATOMIC_SEQ_CST);
             ctx->dmg_cache_bytes = 0;                    /* after the pointer is withdrawn (damage_draw.c) */
@@ -110,6 +133,7 @@ static void damage_engine_letdown(customCfwContext *ctx) {
     if (seen != DMG_BUSY_PENDING) return;                /* not held: nothing to let down */
     uint8_t *cache = damage_engine_decide(ctx, DMG_ENG_SETTLE);
     if (cache) cfw_heap13_free(cache);                   /* after IDLE: never while the word is held */
+    damage_pulse_give(ctx);                              /* C4 F3 (§8.6): the settlement cleared Pulse's schedule */
 }
 
 /* Every lease release point and mode 11 (C1-decisions A.7): every instance ends, nothing is drawn
@@ -119,6 +143,7 @@ static void damage_engine_release_point(customCfwContext *ctx, int cache_goes) {
     if (ctx == 0) return;
     uint8_t *cache = damage_engine_decide(ctx, cache_goes ? DMG_ENG_CACHE : DMG_ENG_KEEP);
     if (cache) cfw_heap13_free(cache);
+    damage_pulse_give(ctx);                              /* C4 F3 (§8.6): after the section (a held word's clear: its settlement) */
 }
 
 
@@ -146,6 +171,7 @@ static void damage_engine_release_point(customCfwContext *ctx, int cache_goes) {
 #define DMG_MOTION_DISCARD     4u              /* C2: it does not */
 #define DMG_MOTION_SETTLE      5u              /* C2: ends local pictures held longer than `age` */
 #define DMG_MOTION_PLAY_AFTER  8u              /* C3 F5, FIRMWARE.md §7.7: an OWN PLAY timed after an owner's last step */
+#define DMG_MOTION_PULSE       9u              /* C4 F3, FIRMWARE.md §8.6: the beat schedule the panel's brightness follows */
 #define DMG_MOTION_ALL         0xFFu
 #define DMG_MOTION_NO_LIST     0xFFu           /* DISCARD's and SETTLE's "no list" */
 #define DMG_MOTION_FIELD       114u            /* notify field 114 DamageMotion (§5.8) */
@@ -156,6 +182,7 @@ static void damage_engine_release_point(customCfwContext *ctx, int cache_goes) {
 #define DMG_MOTION_DISCARD_LEN 8u
 #define DMG_MOTION_SETTLE_LEN  10u
 #define DMG_MOTION_PLAY_AFTER_LEN 17u           /* slot · period · prog u16 · tag u16 · after · P0..P3 (§7.7) */
+#define DMG_MOTION_PULSE_LEN    16u           /* t0 s32 · period u32 · count u16 · depth s8 · attack u8 · decay u16 (§8.6) */
 #define DMG_PERIOD_MIN         16u
 #define DMG_PERIOD_MAX         128u
 #define DMG_STEPS_MAX          255u
@@ -223,6 +250,13 @@ typedef uint32_t (*dmg_flags_wait_fn)(uint32_t id, uint32_t flags, uint32_t opti
 #define DMG_ENG_STACK     2048u
 
 static const char damage_engine_name[] = "dmg_engine";
+
+/* C4 F3 (§8.6): the wake a release point gives after its masked section, and a holder's settlement after its own, so the
+ * engine thread evaluates the cleared schedule (the restore). With no thread there is no schedule to clear. From a task
+ * the set does not go through a queue (§5.2, V). */
+static void damage_pulse_give(customCfwContext *ctx) {
+    if (ctx->eng_flags != 0u) DMG_OS_FLAGS_SET(ctx->eng_flags, DMG_ENG_FLAG_BIT);
+}
 
 /* The reads C1-decisions A.21 asks for, at instruction level with research/fwread.py dis (2026-11-15,
  * C1 F2b), each by the address it was read at:
@@ -1399,6 +1433,7 @@ static uint32_t damage_motion_need(const uint8_t *src, uint32_t srclen) {
     if (src[1] == DMG_MOTION_DISCARD) return DMG_MOTION_DISCARD_LEN;
     if (src[1] == DMG_MOTION_SETTLE) return DMG_MOTION_SETTLE_LEN;
     if (src[1] == DMG_MOTION_PLAY_AFTER) return DMG_MOTION_PLAY_AFTER_LEN;   /* C3 F5 */
+    if (src[1] == DMG_MOTION_PULSE) return DMG_MOTION_PULSE_LEN;             /* C4 F3 */
     return DMG_MOTION_CLOSE_LEN;
 }
 
@@ -1545,6 +1580,51 @@ static int damage_motion_check_answer(customCfwContext *ctx, const uint8_t *src,
     return 0;
 }
 
+/* ---- C4 F3 (Damage FIRMWARE.md §8.6): PULSE, mode 26 sub 9 ---------------------------------------------------------------
+ *   [26][9] t0 s32 · period u32 · count u16 · depth s8 · attack u8 · decay u16   (16 B with the header, little-endian)
+ * After mode 26's prefix (8, 4, 1, 3, 14, 9, 15): flag bit 7 PULSE (15, from the flags read once under the word) -> the
+ * values (12) -> the thread and its flags at first use (11), as a PLAY's. Count 0 clears the schedule and its other fields
+ * are not read. The values: count 0..256; t0 -65,536..65,536 ticks; period 87,552..1,048,576 (ticks x 256: 342..4,096
+ * ticks a beat, at most three beats a second); depth -25..-1 or 1..25; decay >= 1; attack + decay <= period / 256 (a swell
+ * ends before the next beat); and t0 + (count - 1)·period / 256 + attack + decay <= 90,000 — a schedule ends within one
+ * lease period (the firmware's 90,000-tick expiry, FIRMWARE.md §8.6; FORK.md §3.1: a phone that is gone leaves stock
+ * behaviour within 90 s), so the engine thread reads no lease. (count - 1)·period <= 255·2^20 fits u32. */
+#define DMG_PULSE_COUNT_MAX   256u
+#define DMG_PULSE_T0_MAX      65536
+#define DMG_PULSE_PERIOD_MIN  87552u           /* 342 ticks x 256 */
+#define DMG_PULSE_PERIOD_MAX  1048576u         /* 4,096 ticks x 256 */
+#define DMG_PULSE_DEPTH_MAX   25
+#define DMG_PULSE_END_MAX     90000            /* ticks: one lease period (op 5's 90,000-tick expiry) */
+
+static int damage_pulse_values(const uint8_t *src) {
+    uint32_t count = rd16(src + 10);
+    if (count > DMG_PULSE_COUNT_MAX) return 0;
+    if (count == 0u) return 1;                                                /* the other fields are not read */
+    int32_t t0 = (int32_t)rd32(src + 2), depth = (int8_t)src[12];
+    uint32_t period = rd32(src + 6), attack = src[13], decay = rd16(src + 14);
+    if (t0 < -DMG_PULSE_T0_MAX || t0 > DMG_PULSE_T0_MAX) return 0;
+    if (period < DMG_PULSE_PERIOD_MIN || period > DMG_PULSE_PERIOD_MAX) return 0;
+    if (depth == 0 || depth < -DMG_PULSE_DEPTH_MAX || depth > DMG_PULSE_DEPTH_MAX) return 0;
+    if (decay < 1u) return 0;
+    if (attack + decay > period / 256u) return 0;
+    if (t0 + (int32_t)((count - 1u) * period / 256u) + (int32_t)(attack + decay) > DMG_PULSE_END_MAX) return 0;
+    return 1;
+}
+
+static int damage_pulse_check(customCfwContext *ctx, const uint8_t *src, uint32_t flags) {
+    if (!(flags & DMG_FLAG_PULSE)) { damage_refuse(src, DMG_REF_FLAG); return -1; }
+    if (!damage_pulse_values(src)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
+    /* 11; written apart from the PLAY's line, which tools/mutate.py's order entries name */
+    if (damage_engine_start(ctx) == 0) { damage_refuse(src, DMG_REF_NO_MEMORY); return -1; }
+    return 0;
+}
+
+/* Accepted, under the word: count >= 1 replaces the schedule whole, T0 = this handling's tick + t0 (u32, wrapping); count
+ * 0 clears it. PULSE draws nothing and asks for no present; the thread's wake follows the let-down (damage_op_motion). */
+static void damage_pulse_take(customCfwContext *ctx, const uint8_t *src) {
+    damage_pulse_put(ctx, rd16(src + 10), FW_MS_TICK + rd32(src + 2), rd32(src + 6), src[12], src[13], rd16(src + 14));
+}
+
 /* Under the word: DRAW2 (9) -> ENGINE (15) -> slot, period (12; an unknown sub too; no range on P0..P3,
  * A.10) -> RETARGET of an empty slot (16) -> RETARGET's shape, from the instance's program (12, C1-R1
  * item 9) -> the record walk (5) -> areas (2) -> `none` backdrops (2) ->
@@ -1555,6 +1635,7 @@ static int damage_motion_check(customCfwContext *ctx, const uint8_t *src, damage
     uint32_t flags = ctx->dmg_flags;                     /* read once per message (§5.8) */
     if (!(flags & DMG_FLAG_DRAW2)) { damage_refuse(src, DMG_REF_DRAW2); return -1; }
     if (!(flags & DMG_FLAG_ENGINE)) { damage_refuse(src, DMG_REF_FLAG); return -1; }
+    if (m->sub == DMG_MOTION_PULSE) return damage_pulse_check(ctx, src, flags);   /* C4 F3 (§8.6): 15, 12, 11 */
     uint32_t after = m->sub == DMG_MOTION_PLAY_AFTER;    /* C3 F5 (§7.7) */
     if (m->sub > DMG_MOTION_SETTLE && !after) { damage_refuse(src, DMG_REF_VALUE); return -1; }
     if (m->sub == DMG_MOTION_CLOSE && m->slot >= DMG_ENG_SLOTS && m->slot != DMG_MOTION_ALL) { damage_refuse(src, DMG_REF_VALUE); return -1; }
@@ -1759,12 +1840,19 @@ static int damage_op_motion(uint8_t *state, const uint8_t *src, uint32_t srclen,
     if (m.sub == DMG_MOTION_COMMIT) damage_motion_commit(ctx, shadow, &m, rl);
     else if (m.sub == DMG_MOTION_DISCARD) damage_motion_discard(ctx, &m);
     else if (m.sub == DMG_MOTION_SETTLE) show = damage_motion_settle(ctx, &m);
+    else if (m.sub == DMG_MOTION_PULSE) {                   /* C4 F3: no present (§8.6); F3X: at the top level, no stale mark */
+        damage_pulse_take(ctx, src);
+        show = 0;
+        if (present) rl->draws_nothing = 1;
+    }
     else damage_motion_apply(ctx, shadow, &m, rl);
     damage_engine_letdown(ctx);
     /* a PLAY or RETARGET opened an instance: the thread replans whether or not this message's own present
      * is queued (§5.2); from a task the set does not go through a queue and cannot fail for one (V, §5.2).
      * A CLOSE, COMMIT, DISCARD or SETTLE opened nothing (and may come before any PLAY made the flags). */
     if (m.sub == DMG_MOTION_PLAY || m.sub == DMG_MOTION_RETARGET || m.sub == DMG_MOTION_PLAY_AFTER) DMG_OS_FLAGS_SET(ctx->eng_flags, DMG_ENG_FLAG_BIT);
+    /* C4 F3 (§8.6): a PULSE (count 0 too) wrote the schedule; the thread evaluates it at the wake this gives */
+    if (m.sub == DMG_MOTION_PULSE) DMG_OS_FLAGS_SET(ctx->eng_flags, DMG_ENG_FLAG_BIT);
     /* a SETTLE that stopped nothing queues no present: the image worker marks the panel stale (§6.5) */
     if (present && show) present_shadow(state, PANEL_W, PANEL_H, rl);
     return 0;
@@ -1836,6 +1924,8 @@ typedef struct {
 typedef struct {
     damage_plan_slot slot[DMG_ENG_SLOTS];
     uint8_t outstanding;
+    uint8_t pulse_has;       /* C4 F3 (§8.6): Pulse has a due time (the one the thread's last wake computed) */
+    uint32_t pulse_due;
 } damage_plan_in;
 
 typedef struct {
@@ -1882,6 +1972,14 @@ static void damage_engine_plan(const damage_plan_in *in, uint32_t now, damage_pl
     } else {
         out->wait = DMG_OS_WAIT_FOREVER;
     }
+    /* C4 F3 (§8.6): Pulse's due time is one more due time of the plan — its part is the due time less now, a signed 32-bit
+     * difference, 0 when that is <= 0 — and the wait is the earliest over the slots and Pulse. No spin: every wake that
+     * evaluates Pulse gives it a due time after that wake's now. */
+    if (in->pulse_has) {
+        int32_t r = (int32_t)(in->pulse_due - now);
+        uint32_t pw = r < 0 ? 0u : (uint32_t)r;
+        if (pw < out->wait) out->wait = pw;
+    }
 }
 
 /* Each slot's state, t0, P, T and d read once, and the outstanding mark, without the word (§5.11 row 1). */
@@ -1894,6 +1992,93 @@ static void damage_engine_snapshot(const customCfwContext *ctx, damage_plan_in *
         p->waits = (uint8_t)damage_motion_waits(ctx, s, 0);
     }
     in->outstanding = ctx->eng_outstanding;
+    in->pulse_has = ctx->pulse_has_due;                  /* C4 F3: the engine thread's own fields (its one writer) */
+    in->pulse_due = ctx->pulse_due;
+}
+
+/* ---- C4 F3 (Damage FIRMWARE.md §8.6): Pulse's part of the engine thread's wake -------------------------------------------
+ * Run at every wake, after the survival check and before the slots' plan, so no early return of the plan or a fold skips it.
+ * It copies the schedule between two reads of its generation byte (the thread never takes the engine word): a first read
+ * that is odd, or two reads that differ, is a torn copy — that wake posts nothing, changes nothing, and Pulse is due again
+ * 32 ticks later. Otherwise, with u = now - T0 (signed): before T0 the level is b and Pulse is due at T0; from T0 on, the
+ * latest grid point t = T0 + 32·G not after now is evaluated (a late wake skips the points it missed). The end is decided
+ * first: at t >= s_(count-1) + attack + decay the schedule has ended (L = b, no due time). Before it, beat k is the latest
+ * with s_k = T0 + k·period / 256 <= t, v = t - s_k, the envelope (Q12) 4096·v / attack rising, 4096 - 4096·(v - attack) /
+ * decay falling, 0 after; L = b with env 0, else min(100, b + b·depth·env / 409,600) for depth > 0 and max(2, b -
+ * b·|depth|·env / 409,600) for depth < 0 (2: the lowest level 0x0046C1C8 passes, its clamp `movs r4,#2` at 0x0046C1D8).
+ * The post rule: E = the last posted level while the swelled mark is set, else b; L != E posts L (last := L, mark := L != b,
+ * telemetry 43 + 1); L = E = b clears the mark with no post. Only while the stock gate byte reads 1, else nothing of the
+ * mark or the last level changes (no retry: the panel's next INIT re-applies b). At most one post a wake. The due time:
+ * t_(G+1) while beat k's swell is under way, the first grid point at or after s_(k+1) between swells, none after the last.
+ * u < 155,536 before the end (t0 >= -65,536 and the end bound), so 256·u fits u32. */
+#define DMG_PULSE_GRID        32u              /* ticks between grid points; a torn copy's retry */
+#define DMG_PULSE_LEVEL_MAX   100u             /* 0x0046C1C8 clamps 2..100 (FIRMWARE.md §8.3, V) */
+#define DMG_PULSE_LEVEL_MIN   2u               /* its floor: `movs r4,#2` at 0x0046C1D8 */
+/* The stock byte b: the level 0x0046C1C8 stores (`strb r4,[r5,#1]` at 0x0046C208, literal 0x0046C6A8 = 0x20072DA8),
+ * read at each wake, never a copy, as a volatile byte at a constant address (as damage_input.c reads the UI context). */
+#define DMG_STOCK_BRIGHT (*(const volatile uint8_t *)0x20072DA9u)
+/* The stock gate: the stock display thread's byte 0x20074F2C (0 closed, 1 an app started to its close, 2 closing), the byte
+ * 0x00443484 tests before 0x0046C18C calls the entry (`ldr` of the literal at 0x004437D0, `ldrb`, compare with 1; FIRMWARE.md
+ * §8.6, V). Read here directly: no second stock call. */
+#define DMG_STOCK_GATE   (*(const volatile uint8_t *)0x20074F2Cu)
+/* The post: the stock display API table's entry +0x14, Async_GraphicsDev_BrightCtrl 0x00473FF6 (the table 0x0047394C
+ * returns is 0x00776A3C; its word at 0x00776A50 = 0x00473FF7, V): a type-4 message with the level in r0, put with the
+ * stock's own 1,000-tick put (0x0047400E) on the display task's queue; it returns nothing the caller uses. Called from the
+ * engine thread only (the display task drains that queue). tools/verify.py's Thumb-bit audit checks 0x00473FF7. */
+typedef void (*dmg_bright_post_fn)(uint32_t level);
+#define DMG_BRIGHT_POST ((dmg_bright_post_fn)0x00473FF7u)   /* FUN_00473FF6 Async_GraphicsDev_BrightCtrl */
+#ifdef CFW_HOST
+volatile uint32_t host_pulse_tear;     /* host only (cfw_host_shim.c `pulsetear`): a whole write lands between the next wake's
+                                        * two generation reads. Nothing on the glasses. */
+#define DMG_PULSE_TEAR(ctx) do { if (host_pulse_tear) { host_pulse_tear = 0u; (ctx)->pulse_gen = (uint8_t)((ctx)->pulse_gen + 2u); } } while (0)
+#else
+#define DMG_PULSE_TEAR(ctx) ((void)0)
+#endif
+
+static void damage_pulse_wake(customCfwContext *ctx) {
+    const volatile customCfwContext *v = ctx;
+    uint8_t g1 = __atomic_load_n(&ctx->pulse_gen, __ATOMIC_SEQ_CST);
+    uint32_t T0 = v->pulse_t0, period = v->pulse_period, count = v->pulse_count, attack = v->pulse_attack;
+    uint32_t decay = v->pulse_decay;
+    int32_t depth = v->pulse_depth;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);                    /* no load of the copy moves after the second read */
+    DMG_PULSE_TEAR(ctx);
+    uint8_t g2 = __atomic_load_n(&ctx->pulse_gen, __ATOMIC_SEQ_CST);
+    uint32_t now = FW_MS_TICK;
+    if (g1 != g2 || (g1 & 1u)) { ctx->pulse_due = now + DMG_PULSE_GRID; ctx->pulse_has_due = 1; return; }   /* torn */
+    uint32_t b = DMG_STOCK_BRIGHT, gate = DMG_STOCK_GATE, L = b, has = 0, due = 0;
+    int32_t u = (int32_t)(now - T0);
+    if (count != 0u && u < 0) { has = 1; due = T0; }                                   /* before T0: its grid point */
+    if (count != 0u && u >= 0) {
+        uint32_t t = (uint32_t)u / DMG_PULSE_GRID * DMG_PULSE_GRID;                    /* the latest grid point, from T0 */
+        uint32_t span = attack + decay;
+        if (t < (count - 1u) * period / 256u + span) {                                 /* the end first: not ended */
+            uint32_t k = (256u * t + 255u) / period;                                   /* the latest beat with s_k <= t */
+            if (k > count - 1u) k = count - 1u;
+            uint32_t w = t - k * period / 256u, env = 0;
+            if (w < attack) env = 4096u * w / attack;
+            else if (w < span) env = 4096u - 4096u * (w - attack) / decay;
+            uint32_t a = (uint32_t)(depth < 0 ? -depth : depth), d = b * a * env / 409600u;
+            if (env != 0u) L = depth > 0 ? (b + d > DMG_PULSE_LEVEL_MAX ? DMG_PULSE_LEVEL_MAX : b + d)
+                                         : (b - d < DMG_PULSE_LEVEL_MIN ? DMG_PULSE_LEVEL_MIN : b - d);
+            has = 1;
+            if (w < span) due = T0 + t + DMG_PULSE_GRID;                               /* the swell: the next grid point */
+            else if (k + 1u < count) due = T0 + ((k + 1u) * period / 256u + DMG_PULSE_GRID - 1u) / DMG_PULSE_GRID * DMG_PULSE_GRID;
+            else has = 0;
+        }
+    }
+    ctx->pulse_due = due;
+    ctx->pulse_has_due = (uint8_t)has;
+    uint32_t E = ctx->pulse_mark ? ctx->pulse_last : b;
+    if (gate != 1u) return;                                     /* the stock gate closed: nothing posted, nothing changed */
+    if (L != E) {
+        DMG_BRIGHT_POST(L);
+        ctx->pulse_last = (uint8_t)L;
+        ctx->pulse_mark = L != b;
+        ctx->pulse_posts++;                                     /* telemetry 43 (u32, wrapping); 42 is pulse_last */
+    } else if (L == b) {
+        ctx->pulse_mark = 0;                                    /* L = E = b: back at base with no post */
+    }
 }
 
 /* One iteration of the thread (§5.2, §5.11 rows 4-6): plan; with a step due and nothing outstanding, the
@@ -1906,6 +2091,7 @@ static void damage_engine_snapshot(const customCfwContext *ctx, damage_plan_in *
  * refused it, §5.9) is not this thread's to drive: its flag is never set again, so it waits for ever. */
 static uint32_t damage_engine_wake(customCfwContext *ctx) {
     if (peekCustomCfwContext() != ctx) return DMG_OS_WAIT_FOREVER;
+    damage_pulse_wake(ctx);                                     /* C4 F3 (§8.6): before the slots' plan; it posts at most once */
     uint32_t late = (ctx->dmg_flags & DMG_FLAG_EFFECTS) != 0u;  /* C3 F5 (§7.10): EFFECTS, read once, before the first plan */
     damage_plan_in in, in2;
     damage_plan_out out;

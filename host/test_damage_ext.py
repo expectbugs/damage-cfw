@@ -37,10 +37,10 @@ FC_RELEASE = bytes([0x08, 1, 0x10, 0]) + ldelim(101, b"FC" + bytes([1, 6, 1, 0])
 OP_TELEMETRY, OP_FLAGS_SET, OP_FLAGS_CLEAR, OP_CACHE_INFO, OP_CACHE_SIZE = 1, 2, 3, 4, 5
 FLAG_PRESENTED, FLAG_CACHE_KEEP, FLAG_DRAW2, FLAG_PROBE = 0x0001, 0x0002, 0x0004, 0x8000
 FLAG_ENGINE, FLAG_ZWRITE = 0x0008, 0x0020               # C1 (FIRMWARE.md §5.8)
-FEATURES = 0x1DFF                                       # telemetry, flags, presented, cache-keep, self-test, v2 drawing, the link,
+FEATURES = 0x3DFF                                       # telemetry, flags, presented, cache-keep, self-test, v2 drawing, the link,
                                                         # C1's engine (bit 7) and riders (bit 8), C2's local input (bit 10),
-                                                        # C3's effects (bit 11), C4's ROWS (bit 12); bit 9 (the link item) is
-                                                        # not in C1 to C4
+                                                        # C3's effects (bit 11), C4's ROWS (bit 12) and Pulse (bit 13); bit 9
+                                                        # (the link item) is not in C1 to C4
 FLAG_BIND = 0x0010                                      # C2 (FIRMWARE.md §6.8)
 FLAG_EFFECTS = 0x0040                                   # C3 (FIRMWARE.md §7.9)
 CONTRACT = 2
@@ -48,7 +48,8 @@ CACHE_SIZE = 65536
 
 def telemetry(req, tick, flags, status, lease_left, lens, worker=0, transfer=0, presents=0, gen=0,
               cache=False, crc=None, st=None, size=CACHE_SIZE, ref=None, path=0, panel=0x70b024,
-              free=None, big=None, diag=0, eng=(0, 0, 0, 0), step_us=None, local=(0, 0, 0, 0), fire_us=None, effects=0):
+              free=None, big=None, diag=0, eng=(0, 0, 0, 0), step_us=None, local=(0, 0, 0, 0), fire_us=None, effects=0,
+              pulse=(0, 0)):
     # §3: 1 id · 2 uptime · 3 flags · 4 the status register · 5 worker µs · 6 copy µs · 10 the panel
     # record (the host's modeled JBD4010 one) · 11 diagnostics ·
     # 12 lease ms left · (13 boot count: not sent by this build) · 14 lens · 15 last transfer µs ·
@@ -65,7 +66,9 @@ def telemetry(req, tick, flags, status, lease_left, lens, worker=0, transfer=0, 
     # step was drawn this boot. `eng` = (30, 31, 32, 33). C2 (§6.8): 35 matched events since boot · 36 the lens's S ·
     # 38 reports whose send returned non-zero · 39 the event ids with a live entry — always sent; 37 the last fire that
     # drew (µs), once one did this boot. `local` = (35, 36, 38, 39), `fire_us` = 37. C3 (§7.9): 40, always — bits 0-3 the
-    # slots that own, bits 4-7 the slots a PLAY-AFTER opened that have drawn nothing; `effects` = 40.
+    # slots that own, bits 4-7 the slots a PLAY-AFTER opened that have drawn nothing; `effects` = 40. C4 F3 (§8.7): 42 the
+    # last level this lens posted (0: none this boot), 43 its posts since boot — always; `pulse` = (42, 43). (41, the display
+    # task's stack margin, is sent once read and is not modeled here.)
     free, big = free or {}, big or {}
     body = (field(1, req) + field(2, tick) + field(3, flags) + field(4, status) + field(5, worker) + field(6, 0)
             + b"".join(field(7 + i, free[a]) for i, a in enumerate((13, 20, 27)) if a in free)
@@ -85,6 +88,7 @@ def telemetry(req, tick, flags, status, lease_left, lens, worker=0, transfer=0, 
     if fire_us is not None: body += field(37, fire_us)
     body += field(38, local[2]) + field(39, local[3])
     body += field(40, effects)
+    body += field(42, pulse[0]) + field(43, pulse[1])
     return bytes([0x08, 3, 0x10, 0]) + ldelim(111, body)
 
 def presented(seq, worker, transfer, lens=1, path=0):
@@ -843,6 +847,230 @@ def fx3_checks(check, kf):
           ([[0, 0, 0, 1, (G + (1 << 31) + 1) & 0xFFFFFFFF]], tel(9, (G + (1 << 31) + 1) & 0xFFFFFFFF, 0, 0, 0, 1), 0))
 
 # ---- C1 instruments: the guards tools/mutate.py's sweep found that no gate pinned (each test names its site) ----
+# ---- C4 F3: PULSE, mode 26 sub 9 (Damage FIRMWARE.md §8.6, §8.7, §8.10) — written from the contract text ----
+# The pins §8.10 gives to a host test (the thread at first use, the stock gate, the generation's retry, telemetry 42-43)
+# and, until K1's v6-pulse-* inputs exist, each of those vectors' subjects (play, replace, release, fail). Every expected
+# level below is worked by hand from §8.6: b = 50 (the harness's start), T0 = 1100, grid 32, a beat 512 ticks. The
+# generation byte reads 4 after `arm`: its FB_ACQUIRE is a fresh acquire, two release points (each clears: + 2).
+FLAG_PULSE = 0x0080                                     # C4 F3 (FIRMWARE.md §8.7)
+def pulse(t0=100, period=512 * 256, count=2, depth=20, attack=64, decay=128):
+    return bytes([26, 9]) + struct.pack("<iIHbBH", t0, period, count, depth, attack, decay)
+
+def pulse_checks(check, kf):
+    arm = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(),
+           "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE | FLAG_PULSE).hex(), "msg " + kf]
+    P = lambda **kw: "msg " + pulse(**kw).hex()
+    def val(lines, word): return [l.split()[1:] for l in lines if l.startswith(word + " ")]
+    def ps(lines): return [[int(v) for v in x] for x in val(lines, "pulse")]   # COUNT GEN MARK LAST HASDUE DUE POSTS T0 ...
+    def plans(lines): return [[int(v) for v in x] for x in val(lines, "plan")]
+    def engos(lines): return [[int(v) for v in x] for x in val(lines, "engos")]
+    def refs(lines): return [(dmg([l])["refMode"], dmg([l])["refReason"]) for l in lines if l.startswith("dmg ")]
+    def msends(lines): return [l for l in sends(lines) if l.split()[3][8:12] == "9207"]   # field 114's tag
+    def per_wake(lines):
+        """The levels posted at each wake, in order (each "bright" line comes before its wake's answer)."""
+        out, cur = [], []
+        for l in lines:
+            if l.startswith("bright "): cur.append(int(l.split()[1]))
+            elif l.startswith("wake "): out.append(cur); cur = []
+        return out
+    def tels(lines, nums): return [tel1(l, nums) for l in sends(lines) if "fa06" in l]
+    def tel(lines, nums): return tels(lines, nums)[-1]
+    def tel1(line, nums):
+        pkg = bytes.fromhex(line.split()[3])
+        def varint_at(b, i):
+            v = sh = 0
+            while True:
+                x, i = b[i], i + 1
+                v |= (x & 0x7F) << sh; sh += 7
+                if not x & 0x80: return v, i
+        n, i = varint_at(pkg, 6)
+        body, i, out = pkg[i:i + n], 0, {}
+        while i < len(body):
+            tag, i = varint_at(body, i)
+            v, i = varint_at(body, i)
+            out[tag >> 3] = v
+        return [out.get(k) for k in nums]
+    T = lambda n: "settings " + control(OP_TELEMETRY, n).hex()
+
+    print("-- C4 F3: PULSE (§8.6): the thread at first use, as a PLAY's (§8.10's host pin)")
+    lines = run(arm + [P(), "engos", "pulse"])
+    check("a PULSE as a boot's first engine message makes the flags and the thread (flags first, once) and gives the wake",
+          (rcs(lines)[-1], engos(lines)[-1][:3], ps(lines)[-1][0]), (0, [1, 1, 1], 2))
+    lines = run(arm + ["engnull 1", P(), "dmg", "pulse", "engos", "engnull 0", P(), "engos", "pulse"])
+    check("a null flags handle refuses it (11) and changes no schedule; the next PULSE makes both",
+          (rcs(lines)[-2:], refs(lines)[-1], ps(lines)[0][:2], engos(lines)[0][:3], engos(lines)[1][:3], ps(lines)[1][:2]),
+          ([-1, 0], (26, 11), [0, 4], [1, 0, 0], [2, 1, 1], [2, 6]))
+    lines = run(arm + ["engnull 2", P(), "dmg", "pulse", "engos", "engnull 0", P(), "engos", "pulse"])
+    check("a null thread handle refuses it (11) and changes no schedule, the flags it made kept; the next PULSE makes the thread",
+          (rcs(lines)[-2:], refs(lines)[-1], ps(lines)[0][:2], engos(lines)[0][:3], engos(lines)[1][:3], ps(lines)[1][:2]),
+          ([-1, 0], (26, 11), [0, 4], [1, 1, 0], [1, 2, 1], [2, 6]))
+
+    print("-- C4 F3: the timeline, the post rule and the plan (v6-pulse-play's subjects)")
+    lines = run(arm + [T(1), P(), "wake", "plan", "tick 1100", "wake", "tick 1132", "wake", "wake", "tick 1164", "wake",
+                       "tick 1200", "wake", "tick 1300", "wake", "plan", "tick 1612", "wake", "tick 1644", "wake",
+                       "tick 1900", "wake", "plan", "pulse", T(2)])
+    check("a two-beat swell (depth 20, attack 64, decay 128): before T0 nothing (due T0: W 100); on T0 env 0; 55 and 60 on"
+          " the grid, a second wake at one point posts nothing, a late wake off the grid evaluates its latest point (57);"
+          " between swells b (50) once, then due at the next beat (W 312); the second swell; past the end the restore (b)"
+          " once and no due time (W -1)",
+          (per_wake(lines), plans(lines), ps(lines)[-1][:7]),
+          ([[], [], [55], [], [60], [57], [50], [], [55], [50]], [[0, 100, 0], [0, 312, 0], [0, -1, 0]], [2, 6, 0, 50, 0, 0, 6]))
+    check("telemetry 42 (the last level posted, 0 before any) and 43 (the posts since boot) are always sent (the arm's"
+          " FLAGS_SET echo, before the PULSE, and after its six posts)", tels(lines, [42, 43]), [[0, 0], [0, 0], [50, 6]])
+    lines = run(arm + ["msg " + batch_hex(pulse()), "pulse", "tick 1132", "wake"])
+    check("a PULSE inside a batch is taken and gives the wake (55 at 1132)",
+          (rcs(lines)[-1], ps(lines)[0][:2], per_wake(lines)), (0, [2, 6], [[55]]))
+    lines = run(arm + ["brightness 100", P(depth=-20, count=1), "tick 1132", "wake", "tick 1164", "wake", "tick 1196", "wake",
+                       "tick 1300", "wake", "wake"])
+    check("a dip at brightness 100 (depth -20): 90, 80, 85 (the decay), then the restore 100 once at the end",
+          per_wake(lines), [[90], [80], [85], [100], []])
+    lines = run(arm + ["brightness 2", P(depth=-20, count=1), "tick 1132", "wake", "tick 1164", "wake", "tick 1300", "wake",
+                       "brightness 100", P(t0=0, depth=20, count=1), "tick 1332", "wake", "tick 1364", "wake"])
+    check("a dip at 2 posts nothing (2 - 2/4·env stays 2), and a swell at 100 posts nothing (capped at 100)",
+          per_wake(lines), [[], [], [], [], []])
+    for b in (0, 1):
+        lines = run(arm + [f"brightness {b}", P(depth=-20, count=1), "tick 1132", "wake", "tick 1164", "wake", "tick 1196",
+                           "wake", "tick 1300", "wake", "wake"])
+        check(f"F3X (V20): a dip with the stock byte at {b} (outside 2..100; the byte is stock's) is floored at 2: it posts 2"
+              f" once, holds it, then the restore posts {b} once at the end", per_wake(lines), [[2], [], [], [b], []])
+    lines = run(arm + [P(), "wake", "tick 1050", "plan", "engslot 0 1 1040 34 10 1", "plan", "engslot 0 1 1050 100 10 1", "plan",
+                       "engslot 0 0 0 0 0 0", "tick 1150", "plan"])
+    check("W with a schedule (Pulse due at T0 1100): its part is the due time less the step's clock (50 at 1050); with a"
+          " drawing instance the earlier of the two (the instance's 24, then Pulse's 50 before the instance's 100); 0 once"
+          " Pulse's time has passed (1150)", [p[:2] for p in plans(lines)], [[0, 50], [0, 24], [0, 50], [0, 0]])
+
+    lines = run(arm + [P(), "tick 1132", "wake", "tick 1300", "wake", "tick 1900", "wake", "plan",
+                       f"tick {1100 + (1 << 24) + 40}", "wake", "plan"])
+    check("the end is decided first: a wake 2^24 ticks after an ended schedule (where 256·u would no longer fit u32) posts"
+          " nothing and gives Pulse no due time (W -1, never a time already passed)",
+          (per_wake(lines)[-1], [p[:2] for p in plans(lines)]), ([], [[0, -1], [0, -1]]))
+
+    print("-- C4 F3: the stock gate (§8.6; §8.10's host pin: the gate's failing branch)")
+    lines = run(arm + [P(), "tick 1132", "wake", "stockgate 0", "tick 1164", "wake", "pulse", T(3), "stockgate 1", "wake",
+                       "msg " + pulse(count=0).hex(), "stockgate 2", "wake", "pulse", "stockgate 1", "wake", "pulse", T(4)])
+    check("while the stock display thread's byte is not 1 a wake posts nothing and changes neither the mark nor the last level"
+          " (60 held back, then posted with the gate back); a count 0's restore held back by a closing gate (2) keeps the"
+          " mark, and the next evaluation with the gate back posts b once",
+          (per_wake(lines), [p[2:4] for p in ps(lines)], tels(lines, [42, 43])),
+          ([[55], [], [60], [], [50]], [[1, 55], [1, 60], [0, 50]], [[0, 0], [55, 1], [50, 3]]))
+
+    print("-- C4 F3: the generation's retry (§8.6; §8.10's host pin: a door makes the first read odd, then the reads differ)")
+    lines = run(arm + [P(), "tick 1132", "pulsegen 7", "wake", "pulse", "plan", "pulsegen 6", "wake", "pulse"])
+    check("a first read that is odd (a writer in the middle of a write): no post, nothing changed, Pulse due 32 ticks later"
+          " (W 32); the next wake with the byte even posts",
+          (per_wake(lines), ps(lines)[0][2:6], plans(lines)[0][:2], ps(lines)[1][2:4]), ([[], [55]], [0, 0, 1, 1164], [0, 32], [1, 55]))
+    lines = run(arm + [P(), "tick 1132", "pulsetear", "wake", "pulse", "wake", "pulse", T(5)])
+    check("two reads that differ (a whole write between them): no post, nothing changed, due 32 ticks later; then the post",
+          (per_wake(lines), ps(lines)[0][1:6], ps(lines)[1][2:4], tel(lines, [42, 43])), ([[], [55]], [8, 0, 0, 1, 1164], [1, 55], [55, 1]))
+    lines = run(arm + [P(), "tick 1132", "pulseposts 4294967295", "wake", T(6)])
+    check("telemetry 43 wraps at 2^32 (u32)", tel(lines, [42, 43]), [55, 0])
+
+    print("-- C4 F3: replace, count 0, a brightness change (v6-pulse-replace's subjects)")
+    lines = run(arm + [P(), "tick 1132", "wake", "tick 1140", P(t0=100), "wake", "pulse", "tick 1272", "wake"])
+    check("a PULSE that replaces a schedule mid-swell, its T0 ahead: the panel goes back to b (50) while T0 is ahead, then"
+          " the new schedule's swell (T0 1240: 55 at 1272)",
+          (per_wake(lines), ps(lines)[0][7]), ([[55], [50], [55]], 1240))
+    lines = run(arm + [P(), "tick 1132", "wake", "tick 1150", P(t0=-80), "wake", "tick 1164", "wake", "tick 1196", "wake"])
+    check("a PULSE that replaces one mid-swell with its T0 behind (1070) continues from the panel's level (E = 55): 60 at"
+          " 1150 (its grid point 1134), nothing at 1164 (the same point), 57 at 1196",
+          per_wake(lines), [[55], [60], [], [57]])
+    lines = run(arm + [P(), "tick 1132", "wake", "msg " + pulse(count=0).hex(), "wake", "wake", "pulse", "plan"])
+    check("count 0 mid-swell clears the schedule; the restore (b) posts at the next wake, once; no due time",
+          (rcs(lines)[-1], per_wake(lines), ps(lines)[0][:5], plans(lines)[0][:2]), (0, [[55], [50], []], [0, 8, 0, 50, 0], [0, -1]))
+    lines = run(arm + [P(), "tick 1132", "wake", "brightness 80", "tick 1164", "wake", "tick 1300", "wake"])
+    check("a brightness change mid-swell is followed (b read at each wake): 80 + 80·20·4096/409600 = 96, then 80",
+          per_wake(lines), [[55], [96], [80]])
+
+    print("-- C4 F3: the release points (§8.6, §5.6; v6-pulse-release's subjects)")
+    mid = arm + [P(), "tick 1132", "wake", "engos"]
+    for label, ops in (("FB_RELEASE", ["settings " + FC_RELEASE.hex()]), ("mode 11", ["msg 0b"])):
+        lines = run(mid + ops + ["engos", "pulse", "dmg", "wake", "wake", "pulse"])
+        check(f"{label} ends the schedule (count 0) with the flags clear and gives the wake; that wake posts the restore once",
+              (ps(lines)[0][0], dmg(lines)["flags"], engos(lines)[-1][2] > engos(lines)[0][2], per_wake(lines)[-2:], ps(lines)[1][2:4]),
+              (0, 0, True, [[50], []], [0, 50]))
+    # a lapse: the lease acquired at 1000 runs to 91,000; a schedule handled at 50,000 reaches past it (beat 80 at 90,960)
+    lapse = arm + ["tick 50000", P(t0=0, count=81), "tick 90992", "wake", "engos", "tick 91100"]
+    lines = run(lapse + ["msg " + pulse().hex(), "dmg", "engos", "pulse", "wake", "wake", "pulse"])
+    check("a lapse noticed by a message (the PULSE it refuses, 3) ends the schedule and gives the wake; the restore once",
+          (rcs(lines)[-1], refs(lines)[-1], engos(lines)[-1][2] > engos(lines)[0][2], ps(lines)[0][0], per_wake(lines)[-2:], ps(lines)[1][2:4]),
+          (-1, (26, 3), True, 0, [[50], []], [0, 50]))
+    lines = run(lapse + ["settings " + FC_ACQUIRE.hex(), "engos", "pulse", "dmg", "wake", "pulse"])
+    check("a fresh acquire after a lapse nothing noticed ends the schedule (the flags clear); the restore once",
+          (engos(lines)[-1][2] > engos(lines)[0][2], ps(lines)[0][0], dmg(lines)["flags"], per_wake(lines)[-1], ps(lines)[1][2:4]),
+          (True, 0, 0, [50], [0, 50]))
+    lines = run(mid + ["eng claim", "settings " + FC_RELEASE.hex(), "pulse", "engos", "eng letdown", "pulse", "engos", "wake"])
+    check("a release point that finds the word held leaves the schedule to the holder's settlement, which clears it and"
+          " gives the wake; that wake posts the restore", (ps(lines)[0][0], ps(lines)[1][0],
+          engos(lines)[2][2] - engos(lines)[1][2], per_wake(lines)[-1]), (2, 0, 1, [50]))
+    lines = run(mid + ["tick 1150", "settings " + FC_ACQUIRE.hex(), "msg " + kf, "pulse", "tick 1164", "wake"])
+    check("a renewal and a page rebuild's live keyframe mid-schedule end nothing: it plays on (60 at 1164)",
+          (ps(lines)[0][:2], per_wake(lines)[-1]), ([2, 6], [60]))
+
+    print("-- C4 F3: refusals, flag bit 7 (v6-pulse-fail's subjects; §8.7)")
+    def answers(setup, msgs):
+        lines = run(setup + sum(([m, "dmg"] for m in msgs), []) + ["pulse"])
+        return [(r, x) for r, x in zip(rcs(lines)[-len(msgs):], refs(lines)[-len(msgs):])], ps(lines)[-1][:2]
+    got = answers(arm, ["msg " + pulse()[:15].hex(), "msg " + (pulse() + b"\x00").hex()])
+    check("length short and long (1), nothing changed", got, ([(-1, (26, 1))] * 2, [0, 4]))
+    for name, fl in (("ENGINE", FLAG_DRAW2 | FLAG_PULSE), ("PULSE", FLAG_DRAW2 | FLAG_ENGINE)):
+        got = answers(arm[:3] + ["settings " + control(OP_FLAGS_SET, fl).hex(), "msg " + kf], [P()])
+        check(f"{name} clear: 15", got, ([(-1, (26, 15))], [0, 4]))
+    got = answers(arm[:3] + ["settings " + control(OP_FLAGS_SET, FLAG_ENGINE | FLAG_PULSE).hex(), "msg " + kf], [P()])
+    check("DRAW2 clear: 9 (the prefix's)", got, ([(-1, (26, 9))], [0, 4]))
+    S = 512 * 256
+    bad = [dict(count=257), dict(t0=-65537), dict(t0=65537, count=1), dict(period=87551), dict(period=1048577),
+           dict(depth=0), dict(depth=26), dict(depth=-26), dict(decay=0), dict(attack=255, decay=258),
+           dict(t0=209, count=176), dict(period=87552 + 255, attack=342 - 128 + 1)]
+    good = [dict(count=256, period=87552, attack=1, decay=1, t0=-65536), dict(t0=-65536), dict(t0=65536, count=1),
+            dict(period=87552, attack=64, decay=128), dict(period=1048576), dict(depth=25), dict(depth=-25), dict(depth=-1),
+            dict(decay=1), dict(attack=255, decay=257), dict(t0=208, count=176), dict(period=87552 + 255, attack=342 - 128)]
+    got = answers(arm, ["msg " + pulse(**kw).hex() for kw in bad])
+    check("each value one past its limit (12): count 257, t0 -65,537 and 65,537, period 87,551 and 1,048,577, depth 0, 26,"
+          " -26, decay 0, attack + decay past period / 256 (twice: once with period / 256 rounded down), the end bound at"
+          " 90,001; nothing changed",
+          got, ([(-1, (26, 12))] * len(bad), [0, 4]))
+    got = answers(arm, ["msg " + pulse(**kw).hex() for kw in good])
+    check("each value at its limit is taken: count 256, t0 -65,536 and 65,536, period 87,552 and 1,048,576, depth 25, -25,"
+          " -1, decay 1, attack + decay = period / 256 (and with period / 256 rounded down), the end bound at 90,000",
+          got[0], [(0, (0, 0))] * len(good))
+    lines = run(arm + ["msg " + struct.pack("<BBiIHbBH", 26, 9, -70000, 5, 0, 0, 255, 0).hex(), "dmg", "pulse"])
+    check("count 0 with every other field out of range is taken (the fields are not read)",
+          (rcs(lines)[-1], ps(lines)[-1][:2]), (0, [0, 6]))
+    lines = run(arm + ["tick 6000", P(count=300), "dmg"])
+    check("a refusal is a 114 outcome 2 with its reason and no slot or tag (fields 1, 4, 10, 11)",
+          msends(lines), [motion(1, 2, 6000, reason=12)])
+    lines = run(arm + ["msg 1000", "msg " + (bytes([16, 1]) + pulse()).hex(), "dmg", "pulse"])
+    check("sub 9 in a self-test step is refused (8)", (rcs(lines)[-1], refs(lines)[-1], ps(lines)[-1][:2]), (-1, (26, 8), [0, 4]))
+    lines = run(["lens R", "tick 1000", "settings " + control(OP_FLAGS_SET, FLAG_PULSE).hex(), "dmg",
+                 "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, FLAG_PULSE).hex(), "dmg"])
+    d = [dmg([l]) for l in lines if l.startswith("dmg ")]
+    check("a FLAGS_SET of bit 7 without the lease: status 3; with it, alone, taken (status 0: ENGINE is checked where used)",
+          [(x["status"], x["flags"]) for x in d], [(3, 0), (0, FLAG_PULSE)])
+    lines = run(arm + [P(), "tick 1132", "wake", "settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE).hex(),
+                       "tick 1164", "wake", "tick 1300", "wake", "pulse"])
+    check("a disarm mid-schedule (bit 7 cleared) ends nothing: it plays on to its end",
+          (per_wake(lines), ps(lines)[-1][0]), ([[55], [60], [50]], 2))
+
+    print("-- C4 F3X: an accepted top-level PULSE draws nothing, so it leaves the panel-stale mark as it was (D18)")
+    hinted = "msg " + batch_hex(bytes([21]) + rect(0, 0, 8, 2) + bytes([3]), bytes([24, 0, 0, 1, 0]))
+    def paths(lines): return [dmg([l])["lastPath"] for l in lines if l.startswith("dmg ")]
+    lines = run(arm + [hinted, "dmg", hinted, "dmg", P(), hinted, "dmg", P(count=0), hinted, "dmg"])
+    check("a PULSE (count 2, then count 0) between hinted batches: each next hinted present keeps its hint (rows, 1)",
+          (rcs(lines)[-6:], paths(lines)[1:]), ([0, 0, 0, 0, 0, 0], [1, 1, 1]))
+    lines = run(arm + [hinted, "dmg", hinted, "dmg", "msg " + batch_hex(pulse(), bytes([24, 0, 0, 1, 0])), "dmg", hinted, "dmg"])
+    check("inside a batch the PULSE rides the batch's own present, which keeps the batch's hint, and the next hinted present"
+          " keeps its own (the batch path presents; nothing marks)", (rcs(lines)[-3:], paths(lines)[1:]), ([0, 0, 0], [1, 1, 1]))
+    lines = run(arm + [hinted, "dmg", hinted, "dmg", P(depth=0), hinted, "dmg", hinted, "dmg"])
+    check("a refused PULSE (12) is a gated message that ended without presenting: the panel is marked stale as for every"
+          " other refused mode-26 message, so the next hinted present goes whole (0) and the one after keeps its hint",
+          (rcs(lines)[-3:], paths(lines)[1:]), ([-1, 0, 0], [1, 0, 1]))
+    lines = run(arm + [hinted, "dmg", hinted, "dmg",
+                       "msg " + batch_hex(bytes([21]) + rect(0, 100, 8, 2) + bytes([3]), pulse(), pulse(depth=0)), "dmg",
+                       hinted, "dmg", hinted, "dmg"])
+    check("a batch refused part-way after an accepted PULSE (a fill, the PULSE, a PULSE refused 12) has changed the shadow"
+          " without a present: it marks the panel stale (the PULSE's note is top-level only), so the next hinted present"
+          " goes whole", (rcs(lines)[-3:], refs(lines)[-3], paths(lines)[1:]), ([-1, 0, 0], (26, 12), [1, 1, 0, 1]))
+
 def inst_checks(check, kf):
     REC = bytes([8, 0, 4, 0, 0xFF, 0xFF, 0x2F])                       # an 8x4 v2 record of level 15 at off4 4
     P1 = prog(track([seg(FILL, 4, kind=5)], 2, (10, 10, 20, 8)),
@@ -4586,8 +4814,8 @@ def main():
     print("-- §0 the capability field")
     caps = ldelim(110, b"\x0a\x03DMG" + field(2, CONTRACT) + field(3, FEATURES))
     out = sends(run(["lens R", "respond 08021005"]))
-    check("a settings READ response ends with field 110 DamageCaps (contract 2, twelve features: C1's bits 7 and 8, C2's 10,"
-          " C3's 11, C4's 12)",
+    check("a settings READ response ends with field 110 DamageCaps (contract 2, thirteen features: C1's bits 7 and 8, C2's 10,"
+          " C3's 11, C4's 12 and 13)",
           len(out) == 1 and out[0].split()[3].endswith(caps.hex()), True)
     check("the left lens appends the field too, but its response does not leave the glasses",
           sends(run(["lens L", "respond 08021005"])), [])
@@ -4837,7 +5065,7 @@ def main():
           [(x["lastPath"], x["partials"], x["transferUs"]) for x in d[3:5]], [(0, 1, 1234), (0, 1, 1234)])
     check("the presented notify carries the path as field 6; TELEMETRY the last one as field 26",
           (p[1], p[2], sends(lines)[-1].endswith((field(26, 0) + b"".join(field(30 + i, 0) for i in range(4))
-                                                  + b"".join(field(f, 0) for f in (35, 36, 38, 39, 40))).hex())),   # C3: 40
+                                                  + b"".join(field(f, 0) for f in (35, 36, 38, 39, 40, 42, 43))).hex())),   # C3: 40; C4 F3: 42, 43
           (f"send 1 9 {presented(2, 1234, 4300, path=1).hex()}", f"send 1 9 {presented(3, 4300, 1234).hex()}", True))
     lines = run(["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(), "settings " + control(OP_FLAGS_SET, FLAG_DRAW2).hex(),
                  "msg " + kf, "msg " + (bytes([23, 0, 0]) + bytes([0, 0, 100, 0, 0x80, 2, 40, 0])).hex(), "dmg",   # capture slot 0
@@ -4992,11 +5220,12 @@ def main():
     lines = run(["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex(),
                  "settings " + control(OP_FLAGS_SET, FLAG_ENGINE).hex(),
                  "settings " + control(OP_FLAGS_SET, FLAG_ZWRITE).hex(),
-                 "settings " + control(OP_FLAGS_SET, 0x0080).hex(),
+                 "settings " + control(OP_FLAGS_SET, 0x0100).hex(),
                  "settings " + FC_RELEASE.hex(), "settings " + control(OP_TELEMETRY, 6).hex()])
     # C2: bit 4 is BIND now (FIRMWARE.md §6.8), so the unimplemented bit this check named was bit 6; C3: bit 6 is EFFECTS
-    # (FIRMWARE.md §7.9), so it is bit 7 now (the build spec's F1: the sanctioned change)
-    check("FLAGS_SET ENGINE (bit 3) and ZWRITE (bit 5) arm with status 0; bit 7 is not implemented (status 2, the set"
+    # (FIRMWARE.md §7.9), so it is bit 7 now (the build spec's F1: the sanctioned change); C4 F3: bit 7 is PULSE (§8.7), so
+    # it is bit 8 now
+    check("FLAGS_SET ENGINE (bit 3) and ZWRITE (bit 5) arm with status 0; bit 8 is not implemented (status 2, the set"
           " stands); a release point clears them", sends(lines),
           [tel(0, 1000, FLAG_ENGINE, 0, 90000, 1), tel(0, 1000, FLAG_ZWRITE, 0, 90000, 1),
            tel(0, 1000, FLAG_ZWRITE, 2, 90000, 1), tel(6, 1000, 0, 2, 0, 1)])
@@ -5121,6 +5350,7 @@ def main():
     vscale_checks(check, kf)
     ownfree_checks(check, kf)
     effects_flag_checks(check, kf)
+    pulse_checks(check, kf)                 # C4 F3
     v2_walk_checks(check, kf)
     own_checks(check, kf)
     new_checks(check, kf)

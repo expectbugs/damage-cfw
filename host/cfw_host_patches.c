@@ -165,6 +165,30 @@ int host_engine_plan(uint32_t now, uint32_t *out) {
     return 1;
 }
 
+/* C4 F3 (Damage FIRMWARE.md §8.6): Pulse's fields as the context holds them: count, generation, mark, last posted level,
+ * has a due time, the due time, posts, T0, period, depth (sign-extended), attack, decay. Returns 0 with no context. */
+int host_pulse_state(uint32_t *out) {
+    customCfwContext *ctx = peekCustomCfwContext();
+    if (!ctx) return 0;
+    out[0] = ctx->pulse_count; out[1] = ctx->pulse_gen; out[2] = ctx->pulse_mark; out[3] = ctx->pulse_last;
+    out[4] = ctx->pulse_has_due; out[5] = ctx->pulse_due; out[6] = ctx->pulse_posts; out[7] = ctx->pulse_t0;
+    out[8] = ctx->pulse_period; out[9] = (uint32_t)(int32_t)ctx->pulse_depth; out[10] = ctx->pulse_attack;
+    out[11] = ctx->pulse_decay;
+    return 1;
+}
+
+/* The generation byte planted (an odd value: a writer in the middle of its write, as the engine thread would see it). */
+void host_pulse_gen(uint32_t v) {
+    customCfwContext *ctx = getCustomCfwContext();
+    if (ctx) ctx->pulse_gen = (uint8_t)v;
+}
+
+/* Telemetry 43's count planted (its u32 wrap). */
+void host_pulse_posts(uint32_t v) {
+    customCfwContext *ctx = getCustomCfwContext();
+    if (ctx) ctx->pulse_posts = v;
+}
+
 /* A slot planted as the thread reads it (state, t0, P, T, d), for the plan's table; nothing else of the
  * slot is written. */
 void host_engine_slot(uint32_t n, uint32_t state, uint32_t t0, uint32_t period, uint32_t T, uint32_t d) {

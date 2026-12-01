@@ -15,6 +15,9 @@ typedef struct {
      * present carries. Both live here, on the worker's stack, so they end with the batch. */
     uint8_t clip_on;
     uint8_t hint_on;
+    /* Damage C4 F3X (FIRMWARE.md §8.6): a top-level message accepted that draws nothing by its contract (a PULSE), so
+     * the image worker gives the gate back without marking the panel stale; never set inside a batch */
+    uint8_t draws_nothing;
     uint16_t clip_l, clip_t, clip_r, clip_b;   /* right and bottom exclusive */
     uint16_t hint_y0, hint_y1;                 /* rows, inclusive */
     cfw_rect r[CFW_RECT_MAX];

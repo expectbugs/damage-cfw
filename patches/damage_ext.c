@@ -151,7 +151,7 @@
  *
  * ---- C4 (Damage FIRMWARE.md §8): text rows ---------------------------------------------------------------
  * DamageCaps features bit 12 ROWS (GLYPHS kind 2: its walk, cull, two-stage LUT and budget term; gated by flag bit 6
- * EFFECTS as every C3 verb). F1's build reports 0x1dff: bit 13 PULSE is F3's, in its own tree, merged at F2.
+ * EFFECTS as every C3 verb) and bit 13 PULSE (mode 26 sub 9, flag bit 7, telemetry 42-43): features 0x3dff.
  */
 
 #define DMG_CAPS_FIELD        110u
@@ -170,9 +170,11 @@
 #define DMG_FEATURE_BIND      (1u << 10)     /* C2: local input (FIRMWARE.md §6.8); bit 9, the link item, is not in */
 #define DMG_FEATURE_EFFECTS   (1u << 11)     /* C3: effects (FIRMWARE.md §7.9) */
 #define DMG_FEATURE_ROWS      (1u << 12)     /* C4: text rows, GLYPHS kind 2 (FIRMWARE.md §8.7) */
+#define DMG_FEATURE_PULSE     (1u << 13)     /* C4 F3: mode 26 sub 9, flag bit 7, telemetry 42-43 (FIRMWARE.md §8.6, §8.7) */
 #define DMG_FEATURES (DMG_FEATURE_TELEMETRY | DMG_FEATURE_FLAGS | DMG_FEATURE_PRESENTED | \
                       DMG_FEATURE_CACHEKEEP | DMG_FEATURE_SELFTEST | DMG_FEATURE_DRAW2 | DMG_FEATURE_LINK | \
-                      DMG_FEATURE_ENGINE | DMG_FEATURE_RIDERS | DMG_FEATURE_BIND | DMG_FEATURE_EFFECTS | DMG_FEATURE_ROWS)
+                      DMG_FEATURE_ENGINE | DMG_FEATURE_RIDERS | DMG_FEATURE_BIND | DMG_FEATURE_EFFECTS | DMG_FEATURE_ROWS | \
+                      DMG_FEATURE_PULSE)
 #define DMG_FLAG_PRESENTED    (1u << 0)
 #define DMG_FLAG_CACHE_KEEP   (1u << 1)
 #define DMG_FLAG_DRAW2        (1u << 2)      /* the v2 drawing ops answer */
@@ -181,9 +183,11 @@
 #define DMG_FLAG_ZWRITE       (1u << 5)      /* C1: mode 25 answers (§5.9) */
 #define DMG_FLAG_EFFECTS      (1u << 6)      /* C3: version-2 programs, PLAY-AFTER, LIST-RING, kind 3 (§7.9; needs DRAW2 and
                                               * ENGINE, checked where each is used, so a FLAGS_SET of it alone is taken) */
+#define DMG_FLAG_PULSE        (1u << 7)      /* C4 F3: PULSE answers (needs ENGINE, checked where it is used, so a FLAGS_SET of
+                                              * it alone is taken; FIRMWARE.md §8.7); a disarm ends nothing */
 #define DMG_FLAG_PROBE        (1u << 15)
 #define DMG_FLAGS_IMPLEMENTED (DMG_FLAG_PRESENTED | DMG_FLAG_CACHE_KEEP | DMG_FLAG_DRAW2 | DMG_FLAG_ENGINE | \
-                               DMG_FLAG_BIND | DMG_FLAG_ZWRITE | DMG_FLAG_EFFECTS | DMG_FLAG_PROBE)
+                               DMG_FLAG_BIND | DMG_FLAG_ZWRITE | DMG_FLAG_EFFECTS | DMG_FLAG_PULSE | DMG_FLAG_PROBE)
 #define DMG_OP_TELEMETRY      1u
 #define DMG_OP_FLAGS_SET      2u
 #define DMG_OP_FLAGS_CLEAR    3u
@@ -536,6 +540,10 @@ static void damage_send_telemetry(customCfwContext *ctx, unsigned request_id, in
     /* C3 F5: 41, the display task's stack margin — the bytes at the bottom of its stack its 0xA5 fill still holds — once the
      * display task has read it (only while EFFECTS is armed: stage 5) */
     if (ctx->disp_stack_seen) n += damage_put_varint_field(body + n, 41, ctx->disp_stack_free);
+    /* C4 F3 (FIRMWARE.md §8.7): 42 the last level this lens posted (0: none this boot), 43 its posts since boot (u32,
+     * wrapping) — always sent; the engine thread writes both, read here without the word (a torn read: one stale value) */
+    n += damage_put_varint_field(body + n, 42, ctx->pulse_last);
+    n += damage_put_varint_field(body + n, 43, ctx->pulse_posts);
     damage_send_package(ctx->dmg_reply_buf, sizeof(ctx->dmg_reply_buf), DMG_TELEMETRY_FIELD, body, n);
 }
 
