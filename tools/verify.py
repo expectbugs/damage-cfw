@@ -555,15 +555,22 @@ NAMED_BYTE_CHANGES = {}
 # from 0x200007B8), and its call of the stock data-cache clean FUN_0047510E [r3] is new: r3 holds the context base (ctx,
 # reloaded from its stack slot), never ctx + 0xF18, and the callee, handed a descriptor in r0, never reads r3 on that path
 # and stores only to the SCB's cache registers and its own stack (read at instruction level, C3-X3F-built.md).
-# C4 FXa (the label moved to C4's 64919a51…, the head's set regenerated at code 5b5c8c0, once both changed entries were read):
-# still 92, one site swapped. In: damage_rows_paint's call of damage_rows_phase [r2] — r2 = r6 = [sp, #0xe4], the
-# paint's sixth argument `e`, handed down from damage_motion_paint through damage_effects_paint (whose passes of it are
+# C4 FXa (the label moved to C4's 64919a51…, the head's set regenerated at code 5b5c8c0, once every changed entry was read):
+# 96 — C3's 92, one site out and five in. In (a): damage_glyphs_walk now makes three calls each of damage_glyphs_alphabet
+# [r2] and [r3], damage_glyphs_alpha_in [r3] and damage_glyphs_glyph [r3] where C3 made two (C4 F1's walk and ROWS' walk
+# inlined; F1 and F2 listed them, C4-F2-built.md §4). Read at instruction level on the head's object, all nine calls (FXa,
+# C4-FXa-built.md; the glyph one also by F1, C4-F1-built.md §6): r2 and r3 are loaded (ldr, ldrd) from [sp, #0xa8] and
+# [sp, #0xac], past the walk's 168-B frame (push.w of nine registers, sub sp, #0x84): its fifth and sixth incoming
+# arguments `lo` and `hi`. No store in the function writes either slot (the stack reading's origins end at the frame's
+# sub sp), and its one caller (damage_motion.c:739, in damage_motion_walk_as) passes &lo and &hi, its own locals, which
+# the callees fold the read range into — never the busy word's address. In (b): damage_rows_paint's call of
+# damage_rows_phase [r2] — r2 = r6 = [sp, #0xe4], the paint's sixth argument `e`, handed down from damage_motion_paint through damage_effects_paint (whose passes of it are
 # in the record); damage_rows_phase holds no store (no str*/stm* in its body) and is a leaf (V on the object, read in
 # the first general review, FR1-b.md point 2). Out: damage_engine_present's call of damage_engine_note_done [r1] — the
 # call stands (one bl, r1 still read, every store still made), but r1 now holds the constants 0..7 or the loop's index
 # on every path, so the stack reading resolves it: register allocation, not inlining (C4-F3X-built.md §3 (a), this
 # file's Flow run on the C3 and C4 objects).
-UNREAD_ARGS = (92, "64919a51ad09acb85bc61632617241410a5088dfe348bee9a26a940fc2b44768", (
+UNREAD_ARGS = (96, "64919a51ad09acb85bc61632617241410a5088dfe348bee9a26a940fc2b44768", (
     'cfw_builtin_draw_string bl cfw_builtin_glyph [r0]',
     'cfw_builtin_draw_string bl cfw_builtin_glyph [r1]',
     'cfw_builtin_draw_string bl cfw_builtin_glyph [r1]',
@@ -583,10 +590,14 @@ UNREAD_ARGS = (92, "64919a51ad09acb85bc61632617241410a5088dfe348bee9a26a940fc2b4
     'damage_engine_thread blx 0x0044969d [r3]',
     'damage_glyphs_walk bl damage_glyphs_alpha_in [r3]',
     'damage_glyphs_walk bl damage_glyphs_alpha_in [r3]',
+    'damage_glyphs_walk bl damage_glyphs_alpha_in [r3]',
+    'damage_glyphs_walk bl damage_glyphs_alphabet [r2]',
     'damage_glyphs_walk bl damage_glyphs_alphabet [r2]',
     'damage_glyphs_walk bl damage_glyphs_alphabet [r2]',
     'damage_glyphs_walk bl damage_glyphs_alphabet [r3]',
     'damage_glyphs_walk bl damage_glyphs_alphabet [r3]',
+    'damage_glyphs_walk bl damage_glyphs_alphabet [r3]',
+    'damage_glyphs_walk bl damage_glyphs_glyph [r3]',
     'damage_glyphs_walk bl damage_glyphs_glyph [r3]',
     'damage_glyphs_walk bl damage_glyphs_glyph [r3]',
     'damage_motion_fast bl damage_row_blit [r2]',
