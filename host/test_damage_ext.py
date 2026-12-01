@@ -934,6 +934,12 @@ def pulse_checks(check, kf):
           " drawing instance the earlier of the two (the instance's 24, then Pulse's 50 before the instance's 100); 0 once"
           " Pulse's time has passed (1150)", [p[:2] for p in plans(lines)], [[0, 50], [0, 24], [0, 50], [0, 0]])
 
+    lines = run(arm + [P(), "tick 1132", "wake", "tick 1300", "wake", "tick 1900", "wake", "plan",
+                       f"tick {1100 + (1 << 24) + 40}", "wake", "plan"])
+    check("the end is decided first: a wake 2^24 ticks after an ended schedule (where 256·u would no longer fit u32) posts"
+          " nothing and gives Pulse no due time (W -1, never a time already passed)",
+          (per_wake(lines)[-1], [p[:2] for p in plans(lines)]), ([], [[0, -1], [0, -1]]))
+
     print("-- C4 F3: the stock gate (§8.6; §8.10's host pin: the gate's failing branch)")
     lines = run(arm + [P(), "tick 1132", "wake", "stockgate 0", "tick 1164", "wake", "pulse", T(3), "stockgate 1", "wake",
                        "msg " + pulse(count=0).hex(), "stockgate 2", "wake", "pulse", "stockgate 1", "wake", "pulse", T(4)])
@@ -987,6 +993,10 @@ def pulse_checks(check, kf):
     check("a fresh acquire after a lapse nothing noticed ends the schedule (the flags clear); the restore once",
           (engos(lines)[-1][2] > engos(lines)[0][2], ps(lines)[0][0], dmg(lines)["flags"], per_wake(lines)[-1], ps(lines)[1][2:4]),
           (True, 0, 0, [50], [0, 50]))
+    lines = run(mid + ["eng claim", "settings " + FC_RELEASE.hex(), "pulse", "engos", "eng letdown", "pulse", "engos", "wake"])
+    check("a release point that finds the word held leaves the schedule to the holder's settlement, which clears it and"
+          " gives the wake; that wake posts the restore", (ps(lines)[0][0], ps(lines)[1][0],
+          engos(lines)[2][2] - engos(lines)[1][2], per_wake(lines)[-1]), (2, 0, 1, [50]))
     lines = run(mid + ["tick 1150", "settings " + FC_ACQUIRE.hex(), "msg " + kf, "pulse", "tick 1164", "wake"])
     check("a renewal and a page rebuild's live keyframe mid-schedule end nothing: it plays on (60 at 1164)",
           (ps(lines)[0][:2], per_wake(lines)[-1]), ([2, 6], [60]))

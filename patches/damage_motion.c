@@ -1606,7 +1606,8 @@ static int damage_pulse_values(const uint8_t *src) {
 static int damage_pulse_check(customCfwContext *ctx, const uint8_t *src, uint32_t flags) {
     if (!(flags & DMG_FLAG_PULSE)) { damage_refuse(src, DMG_REF_FLAG); return -1; }
     if (!damage_pulse_values(src)) { damage_refuse(src, DMG_REF_VALUE); return -1; }
-    if (!damage_engine_start(ctx)) { damage_refuse(src, DMG_REF_NO_MEMORY); return -1; }
+    /* 11; written apart from the PLAY's line, which tools/mutate.py's order entries name */
+    if (damage_engine_start(ctx) == 0) { damage_refuse(src, DMG_REF_NO_MEMORY); return -1; }
     return 0;
 }
 
