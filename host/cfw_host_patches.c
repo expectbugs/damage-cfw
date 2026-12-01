@@ -394,6 +394,70 @@ uint32_t host_fast_diff(uint32_t seed, uint32_t cases, uint32_t *first, uint32_t
     return bad;
 }
 
+/* C4 F1 (Damage FIRMWARE.md §8.8): the differential test of the tighter glyph walk against C3's. Each case: a glyph of
+ * v1 size (w, h 1..255, mostly small) or, one case in four, of v2 size (w 1..640, h 1..2048: ROWS' PIECE); a stream of
+ * random tokens (the 1-, 2- and 4-byte forms, level 0 often), which may end short of w x h pixels or run past them; the
+ * bytes the walk may read the stream's own, cut shorter, or longer with random bytes after; a random clip inside the panel
+ * (now and then the whole panel or an empty one); offsets above, below, left of and right of it; a random LUT. C3's walk
+ * draws into one framebuffer, the new one into a copy of it; any byte that differs is a mismatch. Returns the mismatches,
+ * *first the first one's case index (or N), *big the v2-sized cases, *above the cases with rows above the clip, *below the
+ * cases with rows at or below its bottom. The same xorshift generator as `fastdiff`. */
+uint32_t host_glyph_rand(uint32_t seed, uint32_t cases, uint32_t *first, uint32_t *big, uint32_t *above, uint32_t *below) {
+    diff_rng = seed ? seed : 1u;
+    uint32_t bad = 0;
+    *first = cases; *big = 0; *above = 0; *below = 0;
+    for (uint32_t n = 0; n < cases; n++) {
+        uint32_t v2 = diff_upto(4u) == 0u, w, h;
+        if (v2) { w = 1u + diff_upto(diff_upto(3u) ? 64u : 640u); h = 1u + diff_upto(diff_upto(3u) ? 96u : 2048u); }
+        else { w = 1u + diff_upto(diff_upto(4u) ? 24u : 255u); h = 1u + diff_upto(diff_upto(4u) ? 32u : 255u); }
+        uint32_t total = w * h, want = diff_upto(4u) == 0u ? total - diff_upto(total) : total + (diff_upto(4u) ? 0u : diff_upto(40u));
+        uint32_t idx = 0, pos = 0, cap = sizeof diff_rec - 64u;
+        uint8_t level = (uint8_t)diff_upto(16u);
+        while (idx < want && pos + 4u <= cap) {
+            uint32_t run, form = diff_upto(10u);
+            if (form < 6u) run = 1u + diff_upto(15u);
+            else if (form < 9u) run = 16u + diff_upto(240u);
+            else run = 256u + diff_upto(3000u);
+            if (run > want - idx && diff_upto(2u)) run = want - idx;
+            level = diff_upto(3u) == 0u ? 0u : diff_upto(2u) ? (uint8_t)diff_upto(16u) : level;
+            if (run < 16u) diff_rec[pos++] = (uint8_t)((run << 4) | level);
+            else if (run < 256u) { diff_rec[pos++] = level; diff_rec[pos++] = (uint8_t)run; }
+            else { diff_rec[pos++] = level; diff_rec[pos++] = 0; diff_rec[pos++] = (uint8_t)run; diff_rec[pos++] = (uint8_t)(run >> 8); }
+            idx += run;
+        }
+        uint32_t len = pos, how = diff_upto(5u);
+        if (how == 0u) len = diff_upto(pos + 1u);                                   /* cut shorter */
+        else if (how == 1u) { uint32_t k = diff_upto(48u); for (uint32_t i = 0; i < k; i++) diff_rec[pos + i] = (uint8_t)diff_next(); len = pos + k; }
+        damage_clip c;
+        uint32_t ck = diff_upto(12u);
+        if (ck == 0u) { c.l = 0; c.t = 0; c.r = 640; c.b = 480; }
+        else {
+            int32_t cl = (int32_t)diff_upto(640u), ct = (int32_t)diff_upto(480u);
+            c.l = cl; c.t = ct; c.r = cl + 1 + (int32_t)diff_upto(640u - (uint32_t)cl); c.b = ct + 1 + (int32_t)diff_upto(480u - (uint32_t)ct);
+            if (ck == 1u) c.b = c.t;
+            if (ck == 2u) c.r = c.l;
+        }
+        int32_t x = (int32_t)diff_upto(640u + w + 40u) - (int32_t)w - 20, y;
+        uint32_t yk = diff_upto(4u);
+        if (yk == 0u) y = c.t - (int32_t)diff_upto(h + 2u);                       /* straddling the clip's top */
+        else if (yk == 1u) y = c.b - (int32_t)diff_upto(h + 2u);                  /* straddling its bottom */
+        else y = (int32_t)diff_upto(480u + h + 40u) - (int32_t)h - 20;
+        uint8_t lut[16];
+        for (uint32_t i = 0; i < 16u; i++) lut[i] = (uint8_t)diff_upto(16u);
+        for (uint32_t i = 0; i < sizeof diff_fb_a; i++) diff_fb_a[i] = (uint8_t)diff_next();
+        for (uint32_t i = 0; i < sizeof diff_fb_a; i++) diff_fb_b[i] = diff_fb_a[i];
+        damage_glyph_draw_c3(diff_fb_a, &c, x, y, diff_rec, len, w, h, lut);
+        damage_glyph_draw(diff_fb_b, &c, x, y, diff_rec, len, w, h, lut);
+        int same = 1;
+        for (uint32_t i = 0; i < sizeof diff_fb_a && same; i++) same = diff_fb_a[i] == diff_fb_b[i];
+        if (!same) { if (bad == 0u) *first = n; bad++; }
+        *big += v2;
+        *above += y < c.t;
+        *below += (int64_t)y + h > c.b;
+    }
+    return bad;
+}
+
 /* The context's slot word holds a block (whatever peek says of it): did a get make one? */
 uint32_t host_ctx_present(void) {
     return *(customCfwContext **)CFW_CTX_SLOT != 0;

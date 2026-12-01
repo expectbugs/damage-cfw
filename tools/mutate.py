@@ -588,10 +588,13 @@ EXTRA = [
                                              "    if (!taken && ctx->direct_pending) {                                                    /* withdrawn")],
       "the destroy withdraws any pending job, whichever way its gate take went (V2F E-2)",
       "T 'the gate taken with a job still pending ...' (x3_destroy_checks; the shim's `gate pending 1`)"),
-    X("glyph-rows-past-clip", "damage_effects.c", [("            if (py >= c->b) return;\n", "")],
+    X("glyph-rows-past-clip", "damage_effects.c", [("                if (--rows == 0u || ++py >= c->b) return;\n",
+                                                    "                if (--rows == 0u) return;\n                ++py;\n")],
       "a glyph's draw ends at the first row at or below the clip's bottom: RAIN's loop stops at the cell (V2F F-1)",
-      "expected NOT CAUGHT by the gates: the pixels are the same by construction; the pin is the loop's count in an "
-      "instrumented copy (C3-X3F-built.md: 8,094,720 iterations a step without it, 63,488 with it)"),
+      "C4 F1 re-pointed it to the tighter walk's stop (the same intent). In C4's walk the stop is also the clip's bottom "
+      "(no per-piece row test), so without it the rows past the bottom are written: the walk's differential "
+      "(`glyphrand`, c4_walk_checks), its count pin (`glyphpieces`) and the vectors catch it. On C3's walk it was NOT "
+      "CAUGHT by the gates (the same pixels; C3-X3F-built.md: 8,094,720 iterations a step without it, 63,488 with it)"),
 ]
 
 

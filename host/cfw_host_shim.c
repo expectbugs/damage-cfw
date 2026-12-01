@@ -126,6 +126,8 @@
  *                    `fastdiff SEED N` (the renderers' differential test), and `own N` gains the path bit;
  *                    `destroy` (the C3 destroy site, then common_image_destroy's stand-in), `create`, `ctxcrc`;
  *   C3 F4: `glyphcut N` (every glyph's stream cut to N bytes), `glyphwalks` (glyph records walked; then reset)
+ *   C4 F1: `glyphdiff 1|0` and `glyphdiff` (C3's glyph walk and the new one on every glyph draw; the mismatches),
+ *                    `glyphrand SEED N` (the walk's random differential), `glyphpieces` (run pieces the walk visited)
  *   C3 F5: `ring N` (list N's RING flag), `puttick N` (the next display put's present takes N ticks), `cost N` (slot N's
  *                    kept step budget cost C), `stackplant USED` (a display-task TCB and stack: the 0xA5 fill below its top
  *                    USED bytes)
@@ -194,6 +196,8 @@ uint32_t host_keep(uint32_t n, uint32_t t, uint32_t s, uint32_t *out);
 void damage_container_destroy(void *handle);        /* zlib_glue.c's neighbour: the C3 destroy site (damage_motion.c) */
 uint32_t host_ctx_crc(void);
 extern volatile uint32_t host_glyph_cut, host_glyph_walks;   /* damage_effects.c, host only (C3 F4) */
+extern volatile uint32_t host_glyph_diff, host_glyph_diff_draws, host_glyph_diff_bad, host_glyph_pieces;   /* damage_effects.c, host only (C4 F1) */
+uint32_t host_glyph_rand(uint32_t seed, uint32_t cases, uint32_t *first, uint32_t *big, uint32_t *above, uint32_t *below);
 uint32_t host_bind_ring(uint32_t n);
 unsigned long long host_cost(uint32_t n);
 uint32_t host_fast_diff(uint32_t seed, uint32_t cases, uint32_t *first, uint32_t *scaled, uint32_t *rows);
@@ -931,6 +935,20 @@ int main(void) {
             host_fast_force = (uint32_t)strtoul(line + 10, 0, 10);   /* C3 F2: 1 the fast path at every opening walk, 2 C2's */
         } else if (!strncmp(line, "glyphcut ", 9)) {
             host_glyph_cut = (uint32_t)strtoul(line + 9, 0, 10);     /* C3 F4: every glyph's stream cut to N bytes (0: none) */
+        } else if (!strncmp(line, "glyphdiff", 9)) {
+            /* C4 F1: `glyphdiff 1|0` both walks on every glyph draw from now (counts reset); `glyphdiff` answers
+             * "glyphdiff DRAWS MISMATCHES" since the last set */
+            if (line[9] == ' ') { host_glyph_diff = line[10] != '0'; host_glyph_diff_draws = 0; host_glyph_diff_bad = 0; }
+            else printf("glyphdiff %u %u\n", host_glyph_diff_draws, host_glyph_diff_bad);
+        } else if (!strncmp(line, "glyphrand ", 10)) {
+            /* C4 F1: the walk's random differential, "glyphrand SEED N": answers "glyphrand N MISMATCHES FIRST BIG ABOVE BELOW" */
+            unsigned seed, cases;
+            if (sscanf(line + 10, "%u %u", &seed, &cases) != 2) { printf("error glyphrand\n"); continue; }
+            uint32_t first = 0, big = 0, above = 0, below = 0, bad = host_glyph_rand(seed, cases, &first, &big, &above, &below);
+            printf("glyphrand %u %u %u %u %u %u\n", cases, bad, first, big, above, below);
+        } else if (!strncmp(line, "glyphpieces", 11)) {
+            printf("glyphpieces %u\n", host_glyph_pieces);   /* C4 F1: run pieces the glyph walk visited; then reset */
+            host_glyph_pieces = 0;
         } else if (!strncmp(line, "glyphwalks", 10)) {
             printf("glyphwalks %u\n", host_glyph_walks);    /* C3 F4: glyph records walked since the last ask; then reset */
             host_glyph_walks = 0;

@@ -66,6 +66,8 @@ DEFAULT_DIR = (pathlib.Path(os.environ["DAMAGE_VECTORS"]) if os.environ.get("DAM
 LEASE_OP = {"acquire": 5, "release": 6}
 FAST_FORCE = 0              # C3 F2 (Damage FIRMWARE.md §7.13): `--fast on|off` — every opening walk forced onto the fast
                             # DRAW path (1) or C2's (2), the shim's `fastforce`; the twice-run of every engine vector
+GLYPH_DIFF = False          # C4 F1 (Damage FIRMWARE.md §8.8): `--glyphdiff` — C3's glyph walk and the new one run on every
+GLYPH_DRAWS = [0]           # glyph draw of every vector (the shim's `glyphdiff`); a byte that differs fails the vector
 
 def damage_control(op, arg):
     """A sid-0x09 request carrying field 112 ['D','M',1,op,argLo,argHi] (Damage FIRMWARE.md §3)."""
@@ -157,7 +159,7 @@ def run_lens(vec, lens):
     c1 = "features" in vec
     sets = feature_sets(vec)
     c2 = bool(sets) and all(s & FEATURE_BIND for s in sets)      # written for a bit-10 build only: "K"
-    lines = [f"lens {lens}"] + ([f"fastforce {FAST_FORCE}"] if FAST_FORCE else [])
+    lines = [f"lens {lens}"] + ([f"fastforce {FAST_FORCE}"] if FAST_FORCE else []) + (["glyphdiff 1"] if GLYPH_DIFF else [])
     per_step = []
     for st in vec["steps"]:
         msgs = wakes = inputs = 0
@@ -202,6 +204,7 @@ def run_lens(vec, lens):
         if c1: lines += ["plan", "kcount", "sendword"]
         per_step.append((msgs, wakes, inputs))
     if FAST_FORCE == 1: lines.append("fastfall")      # C3 F2: no draw found its kept start below its first row
+    if GLYPH_DIFF: lines.append("glyphdiff")          # C4 F1: the glyph draws both walks drew, and their mismatches
     r = subprocess.run([str(BIN)], input="\n".join(lines) + "\n", capture_output=True, text=True)
     if r.returncode != 0:
         sys.exit(f"{vec['name']} lens {lens}: harness exited {r.returncode}\n{r.stderr}")
@@ -210,6 +213,10 @@ def run_lens(vec, lens):
     if errors:
         sys.exit(f"{vec['name']} lens {lens}: {errors}")
     crcs, rcs, refs, panels, notes, extras = [], [], [], [], [], []
+    if GLYPH_DIFF:
+        gd = out.pop().split()
+        if gd[0] != "glyphdiff" or gd[2] != "0": notes.append(f"the two glyph walks drew different bytes ({' '.join(gd)})")
+        GLYPH_DRAWS[0] += int(gd[1])
     if FAST_FORCE == 1:
         ff = out.pop()
         if ff != "fastfall 0": notes.append(f"the fast path fell back to the stream's start ({ff}): a kept start below a shown row")
@@ -268,7 +275,10 @@ def main(argv):
     args = list(argv)
     write = "--write" in args
     if write: args.remove("--write")
-    global FAST_FORCE
+    global FAST_FORCE, GLYPH_DIFF
+    if "--glyphdiff" in args:
+        args.remove("--glyphdiff"); GLYPH_DIFF = True
+        if write: sys.exit("--glyphdiff checks the filled expectations; it never writes them")
     if "--fast" in args:
         i = args.index("--fast"); FAST_FORCE = {"on": 1, "off": 2}[args[i + 1]]; del args[i:i + 2]
         if write: sys.exit("--fast checks the filled expectations; it never writes them")
@@ -329,6 +339,7 @@ def main(argv):
               + ", ".join(not_run))
     if bad or not_run:
         print(f"RESULT: {bad} mismatch(es), {len(not_run)} not run"); return 1
+    if GLYPH_DIFF: print(f"  note  --glyphdiff: {GLYPH_DRAWS[0]} glyph draws on both lenses drawn by both walks, no byte different")
     print("RESULT: " + ("expectations written" if write else "every vector matches"))
     return 0
 

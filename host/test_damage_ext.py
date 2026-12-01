@@ -4137,6 +4137,40 @@ def ownfree_checks(check, kf):
         check("C3 F1, the first risk: every present's framebuffer CRC equals C2's (c2 at 785605d), a non-owning instance open"
               " or not, both lenses", got, OWNFREE_GOLD)
 
+# ---- C4 F1 (Damage FIRMWARE.md §8.8): the tighter glyph walk — C3's pixels, the rows above the clip passed by count ----
+def c4_walk_checks(check, kf):
+    print("-- C4 F1: the tighter glyph walk against C3's (the host differential), and its count pin")
+    lines = run(["glyphrand 1 20000", "glyphrand 1001 20000"])
+    d = [[int(v) for v in l.split()[1:]] for l in lines if l.startswith("glyphrand ")]
+    check("the walk's random differential against C3's walk: 2 x 20,000 random glyphs (v1 and v2 sizes; streams short of"
+          " w x h, past it, cut and followed by random bytes; clips, the whole panel, empty clips; offsets on every side;"
+          " random LUTs): no byte differs", [x[1] for x in d], [0, 0])
+    print("  note  glyphrand cases v2-sized %s, with rows above the clip %s, with rows at or below its bottom %s" % (
+          [x[3] for x in d], [x[4] for x in d], [x[5] for x in d]))
+    lease = ["lens R", "tick 1000", "settings " + FC_ACQUIRE.hex()]
+    arm = lease + ["settings " + control(OP_FLAGS_SET, FLAG_DRAW2 | FLAG_ENGINE | FLAG_EFFECTS).hex(), "msg " + kf]
+    # a 5 x 12 glyph, one token a row (each row one level, its neighbours' differ): a row is one run piece
+    G = bytes([5, 12]) + rle1([(r % 15) + 1 for r in range(12) for _ in range(5)])
+    F, AL = 12288 // 4, 12544 // 4
+    setup = [m19(12800 // 4, G), m19(F, _font({65: 12800 // 4})), m19(AL, _alpha([32])),
+             m19(5888 // 4, struct.pack("<HHH", 1, 0, 6000 // 4) + bytes(2))]
+    A = (40, 40, 96, 48)                                                        # rows 40..87
+    def pieces(by):
+        L = _cells([(50, by, 5, 12, F, 65, 65, 0xFF, 15)], AL, 0)
+        pr = prog2(track([seg2(GLYPHS, 2, kind=0, src=5888 // 4, lvl0=15, lvl1=15)], 3, A))
+        lines = run(arm + setup + [m19(6000 // 4, L), m19(16, pr), "glyphpieces", "tick 1000", play(0), "tick 1034", "wake",
+                                    "tick 1068", "wake", "glyphpieces"])
+        return rcs(lines)[-1], int([l for l in lines if l.startswith("glyphpieces ")][-1].split()[1])
+    got = {by: pieces(by) for by in (50, 35, 28, 20, 80, 88, 100)}
+    D = got[50][1] // 12
+    print("  note  glyph draws in each run %d; run pieces visited by the glyph's top row 50, 35, 28, 20, 80, 88, 100: %s" % (
+          D, [got[b][1] for b in (50, 35, 28, 20, 80, 88, 100)]))
+    check("the count pin: a 12-row glyph (one piece a row) visits a piece for each row it draws inside the area and none"
+          " other — all 12 inside; 7 with 5 rows above the area's top (rows above passed by a pixel count); none wholly above"
+          " (rows 28..39 and 20..31); 8 with 4 rows at or below the area's bottom (the early stop); none wholly below",
+          (D >= 1, got[50][1] % 12, [got[b] for b in (35, 28, 20, 80, 88, 100)]),
+          (True, 0, [(0, 7 * D), (0, 0), (0, 0), (0, 8 * D), (0, 0), (0, 0)]))
+
 def main():
     run_vectors.build()
     fails = 0
@@ -4718,6 +4752,7 @@ def main():
     x3_fastkeep_checks(check, kf)
     fx_fastkeep_past_end_checks(check, kf)
     fx_after_close_hint_checks(check, kf)
+    c4_walk_checks(check, kf)
 
     print("RESULT: " + ("all pass" if not fails else f"{fails} failure(s)"))
     return 1 if fails else 0

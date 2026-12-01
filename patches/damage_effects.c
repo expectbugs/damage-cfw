@@ -422,9 +422,13 @@ static int damage_effects_track_ok(customCfwContext *ctx, const damage_instance 
 #ifdef CFW_HOST
 volatile uint32_t host_glyph_cut;        /* a glyph's stream cut to this many bytes at the draw (0: none; F4's host door) */
 volatile uint32_t host_glyph_walks;      /* glyph records walked (F4's counting door: each (font, code) once a walk) */
+volatile uint32_t host_glyph_pieces;     /* C4 F1: run pieces the glyph walk visited (the count pin: rows above the clip
+                                          * are passed by a pixel count, no piece; nothing at or below its bottom) */
 #define DMG_HOST_GLYPH_WALK() (host_glyph_walks++)
+#define DMG_HOST_PIECE() (host_glyph_pieces++)
 #else
 #define DMG_HOST_GLYPH_WALK() ((void)0)
+#define DMG_HOST_PIECE() ((void)0)
 #endif
 
 static const uint8_t *damage_glyphs_at(customCfwContext *ctx, uint32_t off4) { return ctx->texture_cache + off4 * 4u; }
@@ -594,19 +598,65 @@ static int damage_glyphs_values(customCfwContext *ctx, const damage_seg *g) {
     return 1;
 }
 
-/* One v1 glyph record at (x, y) inside `c`, through `lut`, a source pixel of 0 not drawn; the stream read only inside the
- * `room` bytes from the record to the instance's read range's end (the record was walked whole at the opening walk, and a
- * write over it closes the instance) — a stream that runs out ends the draw. Rows only increase, so the draw ends at the
- * first row at or below the clip's bottom (V2F F-1: a glyph taller than a RAIN cell no longer walks its rows past the
- * cell; the pixels are the same, and the loop's work per cell is then the cell's rows and the tokens before them). */
-static void damage_glyph_draw(uint8_t *buf, const damage_clip *c, int32_t x, int32_t y, const uint8_t *rec, uint32_t room,
-                              const uint8_t *lut) {
-    if (room < 2u) return;
-    uint32_t w = rec[0], h = rec[1], pos = 0, idx = 0, total = w * h, len = room - 2u;
+/* One glyph's pixels at (x, y) inside `c`, through `lut`, a source pixel of 0 not drawn: w x h pixels from the RLE stream
+ * `p`, read only inside its `len` bytes (the bytes from the stream to the instance's read range's end: the record was walked
+ * whole at the opening walk, and a write over it closes the instance) — a stream that runs out ends the draw. C4 F1
+ * (Damage FIRMWARE.md §8.8): the row and the column are counters (no division a piece), the rows above the clip's top are
+ * passed by counting their pixels (no work a piece), and the draw ends at the first row at or below the clip's bottom (V2F
+ * F-1's early stop: a glyph below the area costs a compare). The pixels are C3's walk's (a host differential compares the
+ * two, `host_glyph_draw_both`). Serves CELLS and RAIN (v1 glyphs: u8 w, h) and ROWS (its glyphs, and PIECE's v2 record:
+ * u16 w, h). w and h are at least 1 on every walked record; the test keeps the counters' loop finite on any input. */
+static void damage_glyph_draw(uint8_t *buf, const damage_clip *c, int32_t x, int32_t y, const uint8_t *p, uint32_t len,
+                              uint32_t w, uint32_t h, const uint8_t *lut) {
 #ifdef CFW_HOST
     if (host_glyph_cut && len > host_glyph_cut) len = host_glyph_cut;
 #endif
-    const uint8_t *p = rec + 2;
+    if (w == 0u || h == 0u) return;
+    uint32_t pass = 0, rows = h, col = 0, pos = 0;
+    int32_t py = y;
+    if (y < c->t) {                                               /* rows above the clip: passed by a pixel count */
+        uint32_t above = (uint32_t)c->t - (uint32_t)y;
+        if (above >= h) return;
+        pass = above * w; rows = h - above; py = c->t;
+    }
+    if (py >= c->b) return;                                       /* nothing at or below the clip's bottom is drawn */
+    uint8_t *row = buf + (uint32_t)py * DMG_STRIDE;
+    for (;;) {
+        uint32_t used, count;
+        uint8_t color;
+        if (pos >= len || !cfw_texture_rle_token(p + pos, len - pos, &used, &count, &color)) return;
+        pos += used;
+        if (pass) {
+            if (count <= pass) { pass -= count; continue; }
+            count -= pass; pass = 0;
+        }
+        while (count) {
+            uint32_t take = w - col < count ? w - col : count;
+            DMG_HOST_PIECE();
+            if (color != 0u) {
+                int32_t lo = x + (int32_t)col, hi = lo + (int32_t)take;
+                if (lo < c->l) lo = c->l;
+                if (hi > c->r) hi = c->r;
+                if (lo < hi) { DMG_HOST_VISIT(hi - lo); damage_run_fill(row, lo, hi, lut[color]); }
+            }
+            col += take; count -= take;
+            if (col == w) {                                       /* a row ends: the next one, or the end of the draw */
+                col = 0; row += DMG_STRIDE;
+                if (--rows == 0u || ++py >= c->b) return;
+            }
+        }
+    }
+}
+
+#ifdef CFW_HOST
+/* C4 F1, host only (the image does not carry it): C3's walk as it stood at 40100be (damage_effects.c 602-626, its record's
+ * w, h and stream taken as arguments), and the door that runs both on every glyph draw (`glyphdiff 1`): the rows the
+ * glyph can touch are saved, C3's walk draws, its rows are kept and the saved rows put back, the new walk draws, and any
+ * byte that differs is counted. The final pixels are the new walk's; the visits C3's walk counted are taken back. */
+static void damage_glyph_draw_c3(uint8_t *buf, const damage_clip *c, int32_t x, int32_t y, const uint8_t *p, uint32_t len,
+                                 uint32_t w, uint32_t h, const uint8_t *lut) {
+    uint32_t pos = 0, idx = 0, total = w * h;
+    if (host_glyph_cut && len > host_glyph_cut) len = host_glyph_cut;
     while (idx < total) {
         uint32_t used, count;
         uint8_t color;
@@ -623,6 +673,36 @@ static void damage_glyph_draw(uint8_t *buf, const damage_clip *c, int32_t x, int
             idx += take; count -= take;
         }
     }
+}
+volatile uint32_t host_glyph_diff, host_glyph_diff_draws, host_glyph_diff_bad;
+static uint8_t host_glyph_save[480u * DMG_STRIDE], host_glyph_old[480u * DMG_STRIDE];
+static void host_glyph_draw_both(uint8_t *buf, const damage_clip *c, int32_t x, int32_t y, const uint8_t *p, uint32_t len,
+                                 uint32_t w, uint32_t h, const uint8_t *lut) {
+    int64_t r0 = y > c->t ? y : c->t, r1 = (int64_t)y + h < c->b ? (int64_t)y + h : c->b;
+    if (r0 < 0) r0 = 0;
+    if (r1 > 480) r1 = 480;
+    uint32_t a = r0 < r1 ? (uint32_t)r0 * DMG_STRIDE : 0u, n = r0 < r1 ? (uint32_t)(r1 - r0) * DMG_STRIDE : 0u;
+    uint32_t visits = host_visits;
+    for (uint32_t i = 0; i < n; i++) host_glyph_save[i] = buf[a + i];
+    damage_glyph_draw_c3(buf, c, x, y, p, len, w, h, lut);
+    host_visits = visits;
+    for (uint32_t i = 0; i < n; i++) { host_glyph_old[i] = buf[a + i]; buf[a + i] = host_glyph_save[i]; }
+    damage_glyph_draw(buf, c, x, y, p, len, w, h, lut);
+    uint32_t same = 1;
+    for (uint32_t i = 0; i < n; i++) same &= buf[a + i] == host_glyph_old[i];
+    host_glyph_diff_draws++;
+    host_glyph_diff_bad += !same;
+}
+#define DMG_GLYPH_DRAW(...) (host_glyph_diff ? host_glyph_draw_both(__VA_ARGS__) : damage_glyph_draw(__VA_ARGS__))
+#else
+#define DMG_GLYPH_DRAW(...) damage_glyph_draw(__VA_ARGS__)
+#endif
+
+/* A v1 glyph record ([w u8][h u8][RLE]) and the `room` bytes from it to the read range's end */
+static void damage_glyph_draw1(uint8_t *buf, const damage_clip *c, int32_t x, int32_t y, const uint8_t *rec, uint32_t room,
+                               const uint8_t *lut) {
+    if (room < 2u) return;
+    DMG_GLYPH_DRAW(buf, c, x, y, rec + 2, room - 2u, rec[0], rec[1], lut);
 }
 
 /* code c's glyph record of the font at f4 (c not 0 or 32), and the bytes of the read range from it on */
@@ -659,7 +739,7 @@ __attribute__((noinline)) static void damage_glyphs_paint(customCfwContext *ctx,
             cfw_texture_make_lut((uint8_t)((opt & 0x20u) | (((opt & 15u) * (uint32_t)lvl) / 15u)), lut);
             uint32_t room;
             const uint8_t *gr = damage_glyph_of(ctx, in, rd16(cl + 6), code, &room);
-            damage_glyph_draw(buf, &c, bx, by, gr, room, lut);
+            damage_glyph_draw1(buf, &c, bx, by, gr, room, lut);
         }
         return;
     }
@@ -691,7 +771,7 @@ __attribute__((noinline)) static void damage_glyphs_paint(customCfwContext *ctx,
             cfw_texture_make_lut((uint8_t)((Lu * (uint32_t)lvl) / 15u), lut);
             uint32_t room;
             const uint8_t *gr = damage_glyph_of(ctx, in, f4, code, &room);
-            damage_glyph_draw(buf, &cell, xc, yr, gr, room, lut);
+            damage_glyph_draw1(buf, &cell, xc, yr, gr, room, lut);
         }
     }
 }
