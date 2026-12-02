@@ -54,7 +54,9 @@ flashed or sent to a device. It is display-rendering test tooling.
   shadow untouched and nothing presented. AFX-1: a vector whose `"features"` key does not name the build is not
   run and FAILS the run unless `self_test_skips.json` names it with its reason (today `v5-pieces-old`, `v5-shrink`
   and the two `v7-*-c4` files); the closing line counts the vectors run, those skipped by that list and those
-  skipped otherwise.
+  skipped otherwise. AFX-2: `run_vectors.py` reads the same list (one list, both tools): a vector it names is
+  listed as not run by design and does not fail the run; any other NOT RUN fails as before; its closing line
+  counts the vectors run, those not run by design and those not run otherwise.
 - C1 F3, the runners (Damage `FIRMWARE.md` §5.10; the build's decisions A.1, A.3): `run_vectors.py` takes the
   `{"wake": true}` op (the shim's `wake`) and a vector's `"features"` key — such a vector runs only on a build
   whose DamageCaps feature bits (the shim's `features`) are the key's, else it is listed as NOT RUN and the

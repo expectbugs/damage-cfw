@@ -33,7 +33,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import run_vectors
 
-BY_DESIGN = {k: v for k, v in json.loads((HERE / "self_test_skips.json").read_text()).items() if not k.startswith("_")}
+BY_DESIGN = run_vectors.BY_DESIGN   # self_test_skips.json: one list, read by run_vectors.py for both tools (AFX-2)
 SKIP = {"v1-lease"}          # the lapse inside it refuses the step itself, not the message: no self-test form
 LIVE = (12, 19, 25)          # the cache writes: sent live, never in a step (25: C1, Damage FIRMWARE.md §5.9)
 MOTION = 26                  # C1's mode 26: no self-test form (Damage FIRMWARE.md §5.10)

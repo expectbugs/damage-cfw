@@ -30,7 +30,10 @@ at the clock the last tick op set (the thread's plan, its gate try and queue put
 task's copy hook and refresh, synchronously). A vector may carry a "features" key: the DamageCaps
 feature bits (field 110's 3) it was written for. Such a vector runs only on a build reporting exactly
 those bits (asked of the harness: `features`); on any other build it is not run, it is listed, and the
-exit is non-zero (with --write its file is not written). Every step of a vector with the key gains:
+exit is non-zero (with --write its file is not written) — unless self_test_skips.json beside this file names
+it with its reason (AFX-2, Damage decisions D65 item 1: one list, read by this script and run_self_test.py):
+then it is listed as not run by design and does not fail the run. The closing line counts the vectors run,
+those not run by design and those not run otherwise. Every step of a vector with the key gains:
     "N": ["<hex>", ...]   RIGHT's notify-114 bodies sent during the step, in send order, each with
                           fields 9 (µs) and 11 (uptime) dropped before the hex (a varint's length
                           varies, so zeroing would not be byte-stable); the left lens sends nothing
@@ -78,6 +81,9 @@ BIN = OBJ / "cfw_host"
 DEFAULT_DIR = (pathlib.Path(os.environ["DAMAGE_VECTORS"]) if os.environ.get("DAMAGE_VECTORS")
                else pathlib.Path.home() / "damagewm/firmware/vectors")
 LEASE_OP = {"acquire": 5, "release": 6}
+# AFX-2 (D65 item 1): the vectors that are not run on a build their "features" list does not name BY DESIGN, each with
+# its reason; one list, read here and by run_self_test.py. Any other vector not run for its features fails the run.
+BY_DESIGN = {k: v for k, v in json.loads((HERE / "self_test_skips.json").read_text()).items() if not k.startswith("_")}
 FAST_FORCE = 0              # C3 F2 (Damage FIRMWARE.md §7.13): `--fast on|off` — every opening walk forced onto the fast
                             # DRAW path (1) or C2's (2), the shim's `fastforce`; the twice-run of every engine vector
 SHRINK_OLD = False          # AF1 (Damage FIRMWARE.md §12.5): `--shrink old` — every SHRINK's kept columns written by C3's
@@ -341,16 +347,24 @@ def main(argv):
     build()
     feats = build_features()
     bad = 0
-    not_run = []
+    ran = 0
+    not_run, by_design = [], []
     for f in files:
         bad_before = bad
         vec = json.loads(f.read_text())
         sets = feature_sets(vec)
         if sets is not None and feats not in sets:
-            # a vector written for other feature bits is neither filled nor compared here: not a pass
+            # a vector written for other feature bits is neither filled nor compared here: not a pass — unless
+            # self_test_skips.json names it, with its reason (AFX-2): then it is not run by design and fails nothing
+            if vec["name"] in BY_DESIGN:
+                by_design.append(vec["name"])
+                print(f"  not run by design  {vec['name']}: written for features {sets}, this build reports {feats}; "
+                      f"{BY_DESIGN[vec['name']]}")
+                continue
             not_run.append(vec["name"])
             print(f"  NOT RUN  {vec['name']}: written for features {sets}, this build reports {feats}")
             continue
+        ran += 1
         same_pairs(vec)                                   # C4: a malformed "same" key stops the run before it runs
         res = {lens: run_lens(vec, lens) for lens in ("L", "R")}
         gots = []
@@ -398,10 +412,12 @@ def main(argv):
     if not_run:
         print(f"  {len(not_run)} vector(s) NOT RUN (written for other feature bits than this build's {feats}): "
               + ", ".join(not_run))
+    counts = (f"ran {ran}; not run by design {len(by_design)} (self_test_skips.json); not run otherwise {len(not_run)} "
+              f"(features not this build's, {feats:#x})")
     if bad or not_run:
-        print(f"RESULT: {bad} mismatch(es), {len(not_run)} not run"); return 1
+        print(f"RESULT: {bad} mismatch(es), {len(not_run)} not run — {counts}"); return 1
     if GLYPH_DIFF: print(f"  note  --glyphdiff: {GLYPH_DRAWS[0]} glyph draws on both lenses drawn by both walks, no byte different")
-    print("RESULT: " + ("expectations written" if write else "every vector matches"))
+    print("RESULT: " + ("expectations written" if write else "every vector matches") + f" — {counts}")
     return 0
 
 if __name__ == "__main__":

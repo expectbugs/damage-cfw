@@ -5195,6 +5195,53 @@ def c4_place_checks(check, kf):
     check("every play of this group (%d) taken and equal to the text's draw (rows_model) at every step" % len(mres), mres,
           [(0, True)] * len(mres))
 
+def skip_list_checks(check, kf):
+    """AFX-2 (Damage decisions D65 item 1): run_vectors.py and run_self_test.py read one list of the vectors not run by
+    design (self_test_skips.json). In a temporary directory: the committed v1-keyframe (no "features" key, so it runs on
+    every build) beside a vector written for features no build reports (1), named once as a vector the list names and
+    once as one it does not. Named: both tools leave it not run by design, count it in their closing line and exit 0.
+    Not named: both list it as not run and exit 1. No committed vector is touched."""
+    import contextlib, io, tempfile
+    import run_self_test
+    print("-- AFX-2: the list of vectors not run by design, in both tools (D65 item 1)")
+    kfv = json.loads((run_vectors.DEFAULT_DIR / "v1-keyframe.json").read_text())
+    listed = sorted(k for k in json.loads((HERE / "self_test_skips.json").read_text()) if not k.startswith("_"))[0]
+    def tools(name):
+        """(run_vectors' status, its closing line, run_self_test's status, its closing line) over the keyframe and a
+        vector called `name` written for features [1]."""
+        with tempfile.TemporaryDirectory() as td:
+            (pathlib.Path(td) / "v1-keyframe.json").write_text(json.dumps(kfv))
+            (pathlib.Path(td) / f"{name}.json").write_text(json.dumps(dict(kfv, name=name, features=[1])))
+            saved = run_vectors.build, run_vectors.DEFAULT_DIR
+            run_vectors.build = lambda: None             # built once, at this file's start
+            run_vectors.DEFAULT_DIR = pathlib.Path(td)   # run_self_test.py reads its vectors from here
+            try:
+                got = []
+                for m in (lambda: run_vectors.main(["--dir", td]), lambda: run_self_test.main([])):
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        try: rc = m()
+                        except SystemExit as e: rc = "harness error: " + str(e)
+                    got += [rc, [l for l in out.getvalue().splitlines() if l.startswith("RESULT")][-1:]]
+            finally:
+                run_vectors.build, run_vectors.DEFAULT_DIR = saved
+        return got
+    rv, rvl, st, stl = tools(listed)
+    check(f"skip list: a vector the list names ({listed}), not run for its features — run_vectors.py runs the rest, counts"
+          " it not run by design and exits 0",
+          (rv, rvl, ), (0, ["RESULT: every vector matches — ran 1; not run by design 1 (self_test_skips.json); not run "
+                             "otherwise 0 (features not this build's, %#x)" % FEATURES]))
+    check("skip list: the same vector — run_self_test.py counts it skipped by the list and exits 0",
+          (st, stl), (0, ["RESULT: the self-test path agrees with the normal path — ran 1; skipped by self_test_skips.json 1;"
+                          " skipped otherwise 0 (features not this build's, %#x); no self-test form 0" % FEATURES]))
+    rv, rvl, st, stl = tools("afx2-not-listed")
+    check("skip list: a vector the list does not name, not run for its features — run_vectors.py lists it NOT RUN and exits 1",
+          (rv, rvl), (1, ["RESULT: 0 mismatch(es), 1 not run — ran 1; not run by design 0 (self_test_skips.json); not run "
+                          "otherwise 1 (features not this build's, %#x)" % FEATURES]))
+    check("skip list: the same vector — run_self_test.py fails it and exits 1",
+          (st, stl), (1, ["RESULT: 1 mismatch(es) — ran 1; skipped by self_test_skips.json 0; skipped otherwise 1 (features"
+                          " not this build's, %#x); no self-test form 0" % FEATURES]))
+
 def same_key_checks(check, kf):
     """C4 FXa (Damage FIRMWARE.md §8.10): run_vectors.py's "same" key on a small vector of this file's own, in a temporary
     directory, filled by the runner (no committed vector is touched). Steps: keyframe A; a tick; keyframe B; A again; the
@@ -6812,6 +6859,7 @@ def main():
     c4_roles_checks(check, kf)
     c4_place_checks(check, kf)
     same_key_checks(check, kf)              # C4 FXa
+    skip_list_checks(check, kf)             # AFX-2 (D65 item 1)
     af1_caps_checks(check, kf)              # ANIM AF1 (FIRMWARE.md §12.2-§12.5, §12.8-§12.10)
     af1_flow_checks(check, kf)
     af1_shrink_checks(check, kf)
