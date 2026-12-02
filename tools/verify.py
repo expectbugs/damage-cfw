@@ -585,6 +585,10 @@ NAMED_BYTE_CHANGES = {}
 # (the mover, b, k, lens, rl_, e), the context, an instance, track or eval pointer, a stack local written once, an
 # out-parameter a named callee writes with an integer, a zero-extended byte or halfword, or a leftover the callee never reads
 # as a pointer — never the busy word's address (formed only in the claim, the let-down and damage_engine_decide).
+# AFX-3 (the image stage's review, ANIM-AFXR.md finding 2): "stands by tool" compares the function that holds the call, not
+# its callers, so an entry whose reading ends at a stacked argument — damage_glyphs_walk's lo and hi, damage_rows_paint's e,
+# damage_pieces_new's and damage_flow_old's m, b and k, damage_motion_source's c and x — rests on its callers (of which
+# damage_motion_walk_as, damage_effects_paint and damage_motion_paint changed): at the next re-read the callers are compared too.
 UNREAD_ARGS = (109, "7c856db89c3416d76d9d32b154680b2948e28442db9720cbee7b1eb51e3501b5", (
     'cfw_builtin_draw_string bl cfw_builtin_glyph [r0]',
     'cfw_builtin_draw_string bl cfw_builtin_glyph [r1]',
@@ -715,7 +719,14 @@ UNREAD_ARGS = (109, "7c856db89c3416d76d9d32b154680b2948e28442db9720cbee7b1eb51e3
 # at 0x007A065E) with r2 holding the word's address. The callee at instruction level (research/fwread.py dis 0x45a568):
 # `ldr.w r0, [pc, #0xb88]; ldrb r0, [r0]; bx lr` — it reads one byte, never r2, and stores nothing (V: C4-F3-built.md
 # step 8, read again in the first general review, FR1-b.md point 1). damage_engine_present's flush call stands as C3 read it.
-WORD_ARGS_READ = (2, "64919a51ad09acb85bc61632617241410a5088dfe348bee9a26a940fc2b44768",
+# AFX-3 (the label moved to anim1's 7c856db8…; both read again on the candidate image, whose bytes of the two callees are
+# stock's; ANIM-AFX3-built.md): the same two. damage_engine_present's blx r1 at 0x00795894 (r1 = 0x0047510F; r3 may hold
+# ctx + 0xF24, the word): FUN_0047510E, handed the descriptor at sp+0x80 in r0, takes its by-address path (0x00475168 on), which
+# never reads r3; its other path (r0 = 0) writes r3 at 0x0047513A before it reads it at 0x0047514E; its stores besides the push
+# go through r1, r4 and r0 loaded from literals (0xE000ED84, 0xE000EF6C, 0xE000EF68: 0x0047512C, 0x0047514C, 0x0047517C).
+# present_shadow's blx r0 at 0x007A065E (r0 = 0x0045A569; r2 may hold the word's address): 0x0045A568 is `ldr.w r0,
+# [0x0045B0F4]; ldrb r0, [r0]; bx lr` — it reads no r2 and stores nothing.
+WORD_ARGS_READ = (2, "7c856db89c3416d76d9d32b154680b2948e28442db9720cbee7b1eb51e3501b5",
                   ("damage_engine_present blx 0x0047510f [r3]", "present_shadow blx 0x0045a569 [r2]"))
 
 # C3 F5: the stores of the word's width (1 B) at offset 0 that step 8's reading cannot place (the register they go through
@@ -726,7 +737,17 @@ WORD_ARGS_READ = (2, "64919a51ad09acb85bc61632617241410a5088dfe348bee9a26a940fc2
 # stacked fifth argument, a damage_seg: a caller's local, an eval's on a stack, or ctx->eng_eval.g at ctx + 0x2754).
 # C4 FXa: C4's head (the set regenerated at 5b5c8c0) leaves the same three unplaced (this check passed there in F3X's and
 # the first general review's runs); they were not read again by hand at C4, so the label stays at C3's pin.
-STORES_READ = (3, "58741c4a70719f167202281afe7b3470f32c57e1fb9403fed527904bb004030b",
+# AFX-3 (the label moved to anim1's 7c856db8…; the three read again on the candidate image, each register followed back on
+# every path: ANIM-AFX3-built.md). The word is at ctx + 0xF24 now, and two bases are others than C3's text above:
+# 0x00795126 `strbeq r2, [r0]`: r0 = r10 + after·r9 (the smlabb at 0x007950F8), r10 = ctx + 0x4D4 and r9 = 0x294 on every path
+# (restored at 0x007954DE and 0x007954EA), after below 4 tested at 0x007950EC-EE: eng_inst[after]'s state byte, at most
+# ctx + 0xC90. 0x0079C398 `strb r1, [r2]`: r2 = [sp,#0x10], stored once (0x0079C02A) as r8 = ctx + 0x1868 (0x0079BFAA):
+# eng_owed_mask. 0x007AA430 `strb.w r6, [r12]`: r12 = damage_motion_seg's stacked fifth argument, over its nine callers:
+# sp + a constant on every path in seven (0x007A796A, 0x007A865C, 0x007A8AB8, 0x007A8CAA, 0x007A8EAC, 0x007ABA90, 0x007ACC08);
+# damage_motion_value's e->g (0x007AC6F2, offset 0 of its stacked seventh argument), over its four callers a stack eval
+# (0x007A7710, 0x007ABB3A) or ctx + 0x26C0, the context's eng_eval (0x007AE02E, 0x007AE322); damage_mover_of's m->g
+# (0x007ACCFA, offset 0 of its r3), over its three callers a stack mover (0x007A988E, 0x007ACA2E, 0x007AF150).
+STORES_READ = (3, "7c856db89c3416d76d9d32b154680b2948e28442db9720cbee7b1eb51e3501b5",
                ("damage_engine_present strbeq r2, [r0]",
                 "damage_motion_seg strb.w r6, [r12]",
                 "damage_refresh_hook strb r1, [r2]"))
