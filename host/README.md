@@ -118,6 +118,7 @@ python3 host/run_vectors.py --write     # after Damage's make_vectors.py changes
 python3 host/run_vectors.py             # check
 python3 host/run_self_test.py           # the same vectors through the self-test path
 python3 host/test_damage_ext.py         # the settings extension against the contract
+python3 host/test_mutate_stop.py        # tools/mutate.py's stop path only (--wrap "LIMITER 6 120"): after a change to it
 ```
 
 Needs clang, a 32-bit libc and a 32-bit zlib (Gentoo multilib: present on beardos).

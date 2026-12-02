@@ -38,10 +38,12 @@ nothing). Where a condition contains a call, the site is also run as `if ((COND)
 made, its answer ignored — and both verdicts are printed; `--list` marks those sites. The call-kept
 verdict is the one that says whether the REFUSAL is pinned.
 
-The budget ends the whole gate run: each gate script starts in its own process group and the group
-is ended when the budget runs out, so the `cfw_host` a hung mutant left spinning goes with it (the
-2026-11-10 sweep left one on a core for three hours: ending the script alone left its child). The
-group is ended the same way when this tool stops on Ctrl-C, SIGTERM or SIGHUP.
+The budget ends the whole gate run: each gate script starts in its own session and every process of
+that session is ended when the budget runs out, so the `cfw_host` a hung mutant left spinning goes with
+it (the 2026-11-10 sweep left one on a core for three hours: ending the script alone left its child).
+The session is ended the same way when this tool stops on Ctrl-C, SIGTERM or SIGHUP. By the session, not
+the process group (AFX-3): under a `--wrap` whose shell runs `timeout` the gate is in a group of
+`timeout`'s own. `host/test_mutate_stop.py` checks it; run it after any change to the stop path.
 
 C1 (Damage FIRMWARE.md §5; the build's instruments stage, 2026-11-16). Three kinds of mutant now:
   - `guard`  the one-line refusal guard above, matched more widely: the guard's block may run calls
@@ -64,7 +66,7 @@ gate the run uses (a red base would make every mutant "caught"); the run stops i
 `--tmp DIR` puts the temporary copy under DIR; `--json PATH` writes every verdict; the vectors are
 whatever `DAMAGE_VECTORS` names (host/run_vectors.py), printed at the start.
 """
-import argparse, contextlib, importlib.util, io, json, os, pathlib, re, shutil, signal, subprocess, sys, tempfile
+import argparse, contextlib, importlib.util, io, json, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SOURCES = ["damage_draw.c", "damage_ext.c", "texture_cache.c", "zlib_glue.c",
@@ -1022,14 +1024,37 @@ def apply_edits(text, entry):
     return text
 
 
-def end_group(p):
-    """End the gate script's whole process group and reap the script. (AFX-1: f9ba7c6 wrote it and C1's 4d4c6a5 removed
-    it while adding load and run_masked; from then a budget's expiry or a stop raised NameError and left the group
-    running — D60. Pinned by a host check that stops the tool on both paths: ANIM-AFX1-built.md.)"""
+def in_session(pid, sid):
+    """Is `pid` a live process (no zombie) whose session id is `sid`, now? /proc/<pid>/stat: after the last `)` come the
+    state, the parent, the process group and the session."""
     try:
-        os.killpg(p.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass                                               # the group had already ended on its own
+        f = pathlib.Path(f"/proc/{pid}/stat").read_bytes().rpartition(b")")[2].split()
+    except (FileNotFoundError, ProcessLookupError):
+        return False                                       # it has ended
+    return f[0] not in (b"Z", b"X") and int(f[3]) == sid
+
+
+def end_group(p):
+    """End every process of the gate's SESSION, wait until none is left, then reap the gate. The gate was started in a new
+    session, so the session's id is p.pid; a process is signalled by that id and nothing wider, read again at the signal:
+    the pidfd is taken first, so a pid reused in between cannot be the one that gets it. While the gate is not reaped its
+    number cannot belong to another process; once it is, its result was in, and nothing is signalled. (AFX-3: the process
+    group, ended until then, leaves what `--wrap`'s `timeout` runs: it makes a group of its own. A process that starts a
+    session of its own is not followed; no gate script does. AFX-1 had put this function back: D60.)"""
+    if p.returncode is not None: return
+    while left := [int(d) for d in os.listdir("/proc") if d.isdigit() and in_session(d, p.pid)]:
+        for pid in left:
+            try:
+                fd = os.pidfd_open(pid)
+            except ProcessLookupError:
+                continue                                   # ended since the listing
+            try:
+                if in_session(pid, p.pid): signal.pidfd_send_signal(fd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass                                       # ended since the reading
+            finally:
+                os.close(fd)
+        time.sleep(0.01)                                   # then listed again: one may have forked before its signal
     p.communicate()
 
 
@@ -1046,17 +1071,18 @@ def run_gates(work, budget, wrap=()):
     and a hung one is reported, not silently skipped.
     """
     for script in ("run_vectors.py", "run_self_test.py", "test_damage_ext.py"):
-        # its own process group: the harness it starts is in the group, and ending the group on
-        # expiry ends the harness too (ending the script alone left `cfw_host` running)
+        # its own session: the harness it starts is in it, whatever groups --wrap makes, and ending the
+        # session on expiry ends the harness too (ending the script alone left `cfw_host` running)
         p = subprocess.Popen([*wrap, sys.executable, str(work / "host" / script)], stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, cwd=work, start_new_session=True)
         try:
-            out, err = p.communicate(timeout=budget)
-        except subprocess.TimeoutExpired:
+            try:
+                out, err = p.communicate(timeout=budget)
+            except subprocess.TimeoutExpired:
+                end_group(p)
+                return "hung", f"{script} did not return in {budget}s; its session's processes were ended"
+        except BaseException:                              # a stop (main's handler), in a budget's expiry as well
             end_group(p)
-            return "hung", f"{script} did not return in {budget}s; its process group was ended"
-        except BaseException:
-            end_group(p)                                   # Ctrl-C, or SIGTERM/SIGHUP through main's handler
             raise
         if "host build failed" in out + err:
             return None, f"build failed ({script})"
@@ -1197,13 +1223,16 @@ def main():
               f"{'y' if len(extra) == 1 else 'ies'}, every one applying to the sources")
         return 0
 
-    # SIGTERM and SIGHUP become an exception, so the running gate's process group is ended and the
-    # temporary copy removed on the way out, as on Ctrl-C (a SIGHUP ignored at the start, `nohup`,
-    # stays ignored)
-    def stop(signum, _frame): raise SystemExit(128 + signum)
+    # SIGTERM, SIGINT and SIGHUP become an exception, so the running gate's session is ended and the
+    # temporary copy removed on the way out (a SIGHUP or SIGINT ignored at the start, `nohup` or a
+    # background shell, stays ignored). The first stop makes the later ones ignored (AFX-3): a second
+    # one cannot interrupt the ending or the removal
+    def stop(signum, _frame):
+        for x in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(x, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
     signal.signal(signal.SIGTERM, stop)
-    if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
-        signal.signal(signal.SIGHUP, stop)
+    for x in (signal.SIGINT, signal.SIGHUP):
+        if signal.getsignal(x) is not signal.SIG_IGN: signal.signal(x, stop)
 
     sys.path.insert(0, str(ROOT / "host"))
     import run_vectors                                      # only to print the vector directory the gates read
