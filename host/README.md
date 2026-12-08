@@ -52,8 +52,8 @@ flashed or sent to a device. It is display-rendering test tooling.
 - `run_self_test.py` runs the drawing vectors through the self-test path (mode 16) and checks that every
   step's scratch CRC and return code equal the normal path's expectations, on both lenses, with the live
   shadow untouched and nothing presented. AFX-1: a vector whose `"features"` key does not name the build is not
-  run and FAILS the run unless `self_test_skips.json` names it with its reason (today `v5-pieces-old`, `v5-shrink`
-  and the two `v7-*-c4` files); the closing line counts the vectors run, those skipped by that list and those
+  run and FAILS the run unless `self_test_skips.json` names it with its reason (today `v5-pieces-old`, `v5-shrink`,
+  the two `v7-*-c4` files and `v7-order-c5a`); the closing line counts the vectors run, those skipped by that list and those
   skipped otherwise. AFX-2: `run_vectors.py` reads the same list (one list, both tools): a vector it names is
   listed as not run by design and does not fail the run; any other NOT RUN fails as before; its closing line
   counts the vectors run, those not run by design and those not run otherwise.
